@@ -929,6 +929,22 @@ struct SemiconductorTerminalCurrentDomain
     end
 end
 
+"""A declared deterministic coefficient interval in inverse kelvin, stored in binary64."""
+struct MOSFETChannelCoefficientInterval
+    lower_per_k::Float64
+    upper_per_k::Float64
+    provenance::ParameterProvenance
+
+    function MOSFETChannelCoefficientInterval(lower_per_k::Real, upper_per_k::Real;
+                                               provenance::ParameterProvenance)
+        lower, upper = Float64(lower_per_k), Float64(upper_per_k)
+        isfinite(upper) && 0.0 <= lower <= upper ||
+            throw(ArgumentError("MOSFET coefficient bounds must be finite, nonnegative and ordered"))
+        _validate_semiconductor_provenance(provenance, "MOSFET coefficient interval")
+        return new(lower, upper, provenance)
+    end
+end
+
 """Declared nonnegative temperature coefficient for a closed ohmic MOSFET channel."""
 struct MOSFETChannelTemperatureLaw
     alpha_per_k::Float64
@@ -936,12 +952,14 @@ struct MOSFETChannelTemperatureLaw
     minimum_temperature_k::Float64
     maximum_temperature_k::Float64
     provenance::ParameterProvenance
+    coefficient_interval::Union{Nothing,MOSFETChannelCoefficientInterval}
 
     function MOSFETChannelTemperatureLaw(
         alpha_per_k::Real,
         reference_temperature_k::Real,
         temperature_domain_k::Tuple{<:Real,<:Real};
         provenance::ParameterProvenance,
+        coefficient_interval::Union{Nothing,MOSFETChannelCoefficientInterval}=nothing,
     )
         alpha, reference = Float64(alpha_per_k), Float64(reference_temperature_k)
         lower, upper = Float64.(temperature_domain_k)
@@ -955,7 +973,15 @@ struct MOSFETChannelTemperatureLaw
             "MOSFET channel resistance factor must stay finite and positive throughout its declared domain",
         ))
         _validate_semiconductor_provenance(provenance, "MOSFET channel temperature law")
-        return new(alpha, reference, lower, upper, provenance)
+        if coefficient_interval !== nothing
+            coefficient_interval.lower_per_k <= alpha <= coefficient_interval.upper_per_k ||
+                throw(ArgumentError("nominal MOSFET coefficient must lie inside its declared interval"))
+            for temperature in (lower, upper)
+                _mosfet_uncertain_factor(coefficient_interval.upper_per_k, temperature, reference) > 0 ||
+                    throw(ArgumentError("MOSFET coefficient interval includes nonpositive resistance"))
+            end
+        end
+        return new(alpha, reference, lower, upper, provenance, coefficient_interval)
     end
 end
 
@@ -981,6 +1007,78 @@ function mosfet_channel_at_temperature(law::MOSFETChannelTemperatureLaw, referen
     isfinite(resistance) && resistance > 0.0 && isfinite(conductance) && conductance > 0.0 ||
         throw(DomainError(reference, "declared MOSFET channel resistance and conductance must be finite and positive"))
     return (resistance_ohm=resistance, conductance_s=conductance)
+end
+
+_mosfet_uncertain_factor(alpha, temperature, reference) =
+    1 + Rational{BigInt}(alpha) * (Rational{BigInt}(temperature) - Rational{BigInt}(reference))
+
+function _validate_mosfet_coefficient_response(law, conductance)
+    interval = law.coefficient_interval
+    interval === nothing && return nothing
+    g = Rational{BigInt}(conductance)
+    smallest, largest = Rational{BigInt}(nextfloat(0.0)), Rational{BigInt}(floatmax(Float64))
+    # The extrema of the bilinear factor on a rectangle are attained at its corners.
+    for alpha in (interval.lower_per_k, interval.upper_per_k),
+        temperature in (law.minimum_temperature_k, law.maximum_temperature_k)
+        factor = _mosfet_uncertain_factor(alpha, temperature, law.reference_temperature_k)
+        smallest <= factor / g <= largest && smallest <= g / factor <= largest ||
+            throw(ArgumentError("MOSFET coefficient interval exceeds finite positive binary64 response limits"))
+    end
+    return nothing
+end
+
+"""Signed channel-current enclosure at held binary64 voltage and temperature, in SI units."""
+struct MOSFETConditionalCurrentEnvelope
+    voltage_ab_v::Float64
+    temperature_k::Float64
+    lower_current_a::Float64
+    upper_current_a::Float64
+    side::Symbol
+    coefficient_interval::MOSFETChannelCoefficientInterval
+end
+
+function _outward_mosfet_current(value, upward)
+    magnitude = abs(value)
+    magnitude <= Rational{BigInt}(floatmax(Float64)) ||
+        throw(DomainError(value,"conditional MOSFET current exceeds finite binary64 bounds"))
+    # Nonnegative finite binary64 encodings are ordered by their unsigned bits.
+    # Find the exact floor without depending on the ambient BigFloat precision.
+    low, high = UInt64(0), reinterpret(UInt64, floatmax(Float64))
+    while low < high
+        middle = low + ((high - low + UInt64(1)) >> 1)
+        if Rational{BigInt}(reinterpret(Float64,middle)) <= magnitude
+            low = middle
+        else
+            high = middle - UInt64(1)
+        end
+    end
+    floor = reinterpret(Float64,low)
+    round_magnitude_up = upward != (value < 0)
+    rounded = round_magnitude_up && Rational{BigInt}(floor) < magnitude ? nextfloat(floor) : floor
+    return value < 0 ? -rounded : rounded
+end
+
+"""Propagate a declared coefficient interval at held Vab and T. Nothing denotes an undeclared interval."""
+function mosfet_conditional_current_envelope(law::MOSFETChannelTemperatureLaw,
+                                            reference_conductance_s::Real,
+                                            voltage_ab_v::Real, temperature_k::Real)
+    return _mosfet_conditional_current_envelope(
+        law, Float64(reference_conductance_s), Float64(voltage_ab_v), Float64(temperature_k), :held_coordinates,
+    )
+end
+
+function _mosfet_conditional_current_envelope(law, g, voltage, temperature, side)
+    interval = law.coefficient_interval
+    interval === nothing && return nothing
+    mosfet_channel_at_temperature(law, g, temperature)
+    _validate_mosfet_coefficient_response(law,g)
+    isfinite(voltage) || throw(DomainError(voltage,"held MOSFET voltage must be finite"))
+    numerator = Rational{BigInt}(voltage) * Rational{BigInt}(g)
+    first = numerator / _mosfet_uncertain_factor(interval.lower_per_k, temperature, law.reference_temperature_k)
+    second = numerator / _mosfet_uncertain_factor(interval.upper_per_k, temperature, law.reference_temperature_k)
+    lower, upper = minmax(first,second)
+    return MOSFETConditionalCurrentEnvelope(voltage, temperature,
+        _outward_mosfet_current(lower,false), _outward_mosfet_current(upper,true), side, interval)
 end
 
 """Compositional extended fidelity attached to one accepted semiconductor owner."""

@@ -1011,6 +1011,14 @@ function _portable_semiconductor_channel_temperature_fields(fidelity, prefix)
         _portable_emt_state_field("$prefix.effective_conductance", owner, :output, "S", something(state.conductance_s, "unavailable")),
     ]
     append!(fields,_portable_semiconductor_provenance_fields(law.provenance,"$prefix.provenance",owner))
+    bounds = law.coefficient_interval
+    if bounds !== nothing
+        push!(fields,
+            _portable_emt_state_field("$prefix.coefficient_interval.lower", owner, :checkpoint, "K_inv", bounds.lower_per_k),
+            _portable_emt_state_field("$prefix.coefficient_interval.upper", owner, :checkpoint, "K_inv", bounds.upper_per_k))
+        append!(fields,_portable_semiconductor_provenance_fields(
+            bounds.provenance,"$prefix.coefficient_interval.provenance",owner))
+    end
     return fields
 end
 
@@ -1255,6 +1263,17 @@ function _restore_portable_semiconductor_channel_temperature(switch, fields, pre
         :model_mismatch, "portable MOSFET channel temperature law declaration changed",
     )
     declared || return nothing
+    bounds = law.coefficient_interval
+    has_bounds = any(key -> startswith(key, "$identity.coefficient_interval."), keys(fields))
+    has_bounds == (bounds !== nothing) || _portable_emt_fail(
+        :model_mismatch, "portable MOSFET coefficient interval declaration changed",
+    )
+    if bounds !== nothing
+        for (name,value) in (("lower",bounds.lower_per_k),("upper",bounds.upper_per_k))
+            isequal(_portable_emt_scalar(fields,"$identity.coefficient_interval.$name",:checkpoint,"K_inv",Float64),value) ||
+                _portable_emt_fail(:model_mismatch,"portable MOSFET coefficient interval changed")
+        end
+    end
     thermal = fidelity.thermal
     for (name, units, value) in (
         ("$identity.alpha", "K_inv", law.alpha_per_k),

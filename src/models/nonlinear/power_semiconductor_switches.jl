@@ -289,6 +289,7 @@ function _power_semiconductor_switch(
         K === MetalOxideSemiconductorFieldEffectTransistorJunction && iszero(forward_drop) && snubber === nothing ||
             throw(ArgumentError("declared channel temperature feedback requires the ohmic MOSFET owner without an owned RC snubber"))
         law = extended_fidelity.channel_temperature_law
+        _validate_mosfet_coefficient_response(law,on)
         mosfet_channel_at_temperature(law, on, law.minimum_temperature_k)
         mosfet_channel_at_temperature(law, on, law.maximum_temperature_k)
         temperature = only(extended_fidelity.thermal.node_temperature_k)
@@ -1644,6 +1645,17 @@ function power_semiconductor_channel_temperature(device::PowerSemiconductorSwitc
     law === nothing && return nothing
     return (; law, reference_conductance_s=device.on_conductance,
         state=fidelity.last_channel_temperature)
+end
+
+"""Conditional envelope at the last accepted closed electrical side, with its V and T held fixed."""
+function power_semiconductor_conditional_current_envelope(device::PowerSemiconductorSwitch)
+    report = power_semiconductor_channel_temperature(device)
+    report === nothing && return nothing
+    state = report.state
+    state.side === :accepted_electrical_right || return nothing
+    return _mosfet_conditional_current_envelope(
+        report.law, report.reference_conductance_s, device.last_voltage, state.temperature_used_k, state.side,
+    )
 end
 
 function _power_semiconductor_channel_current_jacobian(
