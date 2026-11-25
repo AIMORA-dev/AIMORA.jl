@@ -285,6 +285,18 @@ function _power_semiconductor_switch(
             "turn-off tail fidelity is admitted only for IGBT or GTO junctions",
         ))
     end
+    if extended_fidelity !== nothing && extended_fidelity.channel_temperature_law !== nothing
+        K === MetalOxideSemiconductorFieldEffectTransistorJunction && iszero(forward_drop) && snubber === nothing ||
+            throw(ArgumentError("declared channel temperature feedback requires the ohmic MOSFET owner without an owned RC snubber"))
+        law = extended_fidelity.channel_temperature_law
+        mosfet_channel_at_temperature(law, on, law.minimum_temperature_k)
+        mosfet_channel_at_temperature(law, on, law.maximum_temperature_k)
+        temperature = only(extended_fidelity.thermal.node_temperature_k)
+        effective = mosfet_channel_at_temperature(law, on, temperature)
+        extended_fidelity.last_channel_temperature = initially_closed ? MOSFETChannelTemperatureState(
+            :initialization, temperature, effective.resistance_ohm, effective.conductance_s,
+        ) : MOSFETChannelTemperatureState(:closed_channel_unused, nothing, nothing, nothing)
+    end
     if K === InsulatedGateBipolarTransistorJunction ||
        K === MetalOxideSemiconductorFieldEffectTransistorJunction
         gate_driver.applied_on == initially_closed || throw(ArgumentError(
@@ -1206,6 +1218,14 @@ function _stamp_power_semiconductor_gate_due!(
     return device
 end
 
+function _require_nonlinear_semiconductor_temperature_owner(device)
+    fidelity = device.extended_fidelity
+    fidelity === nothing || fidelity.channel_temperature_law === nothing || throw(ArgumentError(
+        "declared MOSFET channel temperature feedback requires the nonlinear companion owner",
+    ))
+    return nothing
+end
+
 function stamp!(
     admittance::AbstractMatrix{Float64},
     rhs::AbstractVector{Float64},
@@ -1213,6 +1233,7 @@ function stamp!(
     time_s::Float64,
     dt_s::Float64,
 )
+    _require_nonlinear_semiconductor_temperature_owner(device)
     _stamp_power_semiconductor_gate_due!(device, time_s)
     device.last_evaluation_time_s = time_s
     conductance = device.off_conductance
@@ -1261,6 +1282,7 @@ function stamp!(
     dt_s::Float64,
     ::Val{BackwardEulerCompanion},
 )
+    _require_nonlinear_semiconductor_temperature_owner(device)
     _stamp_power_semiconductor_gate_due!(device, time_s)
     device.last_evaluation_time_s = time_s
     conductance = device.off_conductance
@@ -1565,11 +1587,75 @@ function _power_semiconductor_channel_mode(device, voltage_v)
     return :blocking_channel
 end
 
+# Eliminate the one-stage thermal endpoint from the net electrical residual.
+# The Cauer owner's existing accepted recurrence is kept. Only its endpoint
+# power is replaced by the closed-channel power evaluated at that same T.
+function _mosfet_closed_channel_candidate(device, voltage_v)
+    fidelity = something(device.extended_fidelity)
+    law = something(fidelity.channel_temperature_law)
+    thermal = something(fidelity.thermal)
+    fidelity.candidate_prepared || throw(ArgumentError(
+        "declared MOSFET temperature feedback requires one prepared nonlinear companion",
+    ))
+    storage = only(thermal.capacitance_j_per_k) / fidelity.candidate_step_s
+    conductance_to_ambient = inv(only(thermal.resistance_k_per_w))
+    coefficient = storage + conductance_to_ambient
+    trapezoidal = fidelity.candidate_method === :trapezoidal
+    right_weight = trapezoidal ? 0.5 : 1.0
+    prior_forcing = trapezoidal ? 0.5 * device.previous_semiconductor_loss_w : 0.0
+    ambient = thermal.ambient_temperature_k
+    base_temperature = ambient + (
+        storage * (only(thermal.node_temperature_k) - ambient) + prior_forcing
+    ) / coefficient
+    reference = device.on_conductance
+    alpha = law.alpha_per_k
+    base_factor = 1.0 + alpha * (base_temperature - law.reference_temperature_k)
+    drive = right_weight * voltage_v^2 * reference / coefficient
+    isfinite(coefficient) && coefficient > 0.0 && isfinite(base_factor) && base_factor > 0.0 &&
+        isfinite(drive) || throw(DomainError(voltage_v,"closed MOSFET coupled thermal equation is outside its finite positive domain"))
+    temperature = if iszero(alpha)
+        base_temperature + drive
+    else
+        discriminant = base_factor^2 + 4.0 * alpha * drive
+        isfinite(discriminant) || throw(DomainError(voltage_v,"closed MOSFET thermal root is outside its finite domain"))
+        base_temperature + 2.0 * drive / (base_factor + sqrt(discriminant))
+    end
+    effective = mosfet_channel_at_temperature(law, reference, temperature)
+    conductance = effective.conductance_s
+    factor = 1.0 + alpha * (temperature - law.reference_temperature_k)
+    # I=VG(T). Combining its chain rule with the thermal equation gives a
+    # positive derivative without subtracting two nearly equal contributions.
+    feedback = right_weight * voltage_v^2 * conductance * alpha / factor
+    tangent = iszero(alpha) ? conductance :
+        conductance * (base_factor / factor) * (coefficient / (coefficient + feedback))
+    isfinite(tangent) && tangent > 0.0 || throw(DomainError(
+        voltage_v, "closed MOSFET coupled current tangent is outside its finite positive domain",
+    ))
+    return (current_a=conductance * voltage_v, tangent_s=tangent,
+        state=MOSFETChannelTemperatureState(:accepted_electrical_right,
+            temperature, effective.resistance_ohm, conductance))
+end
+
+"""Return the installed law and accepted channel temperature result, or nothing if undeclared."""
+function power_semiconductor_channel_temperature(device::PowerSemiconductorSwitch)
+    fidelity = device.extended_fidelity
+    fidelity === nothing && return nothing
+    law = fidelity.channel_temperature_law
+    law === nothing && return nothing
+    return (; law, reference_conductance_s=device.on_conductance,
+        state=fidelity.last_channel_temperature)
+end
+
 function _power_semiconductor_channel_current_jacobian(
     device::PowerSemiconductorSwitch,
     voltage_v::Float64,
 )
     if device.closed
+        fidelity = device.extended_fidelity
+        if fidelity !== nothing && fidelity.channel_temperature_law !== nothing
+            adjusted = _mosfet_closed_channel_candidate(device, voltage_v)
+            return adjusted.current_a, adjusted.tangent_s
+        end
         direction = device isa PowerSemiconductorSwitch{TriacJunction} ?
             Float64(device.conduction_direction) : 1.0
         return device.on_conductance * (
@@ -1862,8 +1948,11 @@ function _accept_power_semiconductor_state!(
     previous_snubber_dissipated_energy_j = device.snubber === nothing ? 0.0 :
         device.snubber.dissipated_energy_j
     previous_semiconductor_loss_w = device.previous_semiconductor_loss_w
-    channel_current_a, channel_jacobian_s =
-        _power_semiconductor_channel_current_jacobian(device, voltage_v)
+    adjusted_channel = device.closed && fidelity.channel_temperature_law !== nothing ?
+        _mosfet_closed_channel_candidate(device, voltage_v) : nothing
+    channel_current_a, channel_jacobian_s = adjusted_channel === nothing ?
+        _power_semiconductor_channel_current_jacobian(device, voltage_v) :
+        (adjusted_channel.current_a, adjusted_channel.tangent_s)
     tail = fidelity.turn_off_tail
     tail_was_active = tail !== nothing && tail.active
     evaluated_tail_current_a = if tail_was_active
@@ -2061,6 +2150,19 @@ function _accept_power_semiconductor_state!(
         delivered_energy_j=continuous_heat_j,
         endpoint_loss_power_w=instantaneous_loss_w,
     )
+    if fidelity.channel_temperature_law !== nothing
+        fidelity.last_channel_temperature = if adjusted_channel === nothing
+            MOSFETChannelTemperatureState(:closed_channel_unused, nothing, nothing, nothing)
+        else
+            state = adjusted_channel.state
+            accepted_temperature = only(thermal.node_temperature_k)
+            abs(accepted_temperature - state.temperature_used_k) <=
+                16.0 * eps(max(abs(accepted_temperature), 1.0)) || throw(DomainError(
+                    accepted_temperature, "closed MOSFET thermal endpoint disagrees with the coupled electrical evaluation",
+                ))
+            state
+        end
+    end
     # A sampled endpoint event uses the temperature after continuous integration.
     # An explicitly localized gate deposits on its own accepted event boundary.
     event_energy_j = _deposit_power_semiconductor_switching_energy!(
@@ -2356,6 +2458,7 @@ function _power_semiconductor_fidelity_components(
     fidelity.switching_energy === nothing || push!(components, :event_energy_map)
     fidelity.thermal === nothing || push!(components, :lumped_electrothermal)
     fidelity.declared_model === nothing || push!(components, :declared_compact_model)
+    fidelity.channel_temperature_law === nothing || push!(components, :declared_channel_temperature)
     return Tuple(components)
 end
 

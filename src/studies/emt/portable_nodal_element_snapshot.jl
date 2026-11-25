@@ -996,6 +996,24 @@ function _restore_portable_semiconductor_thermal!(thermal, fields, prefix)
     return thermal
 end
 
+function _portable_semiconductor_channel_temperature_fields(fidelity, prefix)
+    law = fidelity.channel_temperature_law
+    state = fidelity.last_channel_temperature
+    owner = "emt.mosfet_channel_temperature"
+    fields = PortableSnapshotStateField[
+        _portable_emt_state_field("$prefix.alpha", owner, :checkpoint, "K_inv", law.alpha_per_k),
+        _portable_emt_state_field("$prefix.reference_temperature", owner, :checkpoint, "K", law.reference_temperature_k),
+        _portable_emt_state_field("$prefix.minimum_temperature", owner, :checkpoint, "K", law.minimum_temperature_k),
+        _portable_emt_state_field("$prefix.maximum_temperature", owner, :checkpoint, "K", law.maximum_temperature_k),
+        _portable_emt_state_field("$prefix.side", owner, :output, "1", String(state.side)),
+        _portable_emt_state_field("$prefix.used_temperature", owner, :output, "K", something(state.temperature_used_k, "unavailable")),
+        _portable_emt_state_field("$prefix.effective_resistance", owner, :output, "ohm", something(state.resistance_ohm, "unavailable")),
+        _portable_emt_state_field("$prefix.effective_conductance", owner, :output, "S", something(state.conductance_s, "unavailable")),
+    ]
+    append!(fields,_portable_semiconductor_provenance_fields(law.provenance,"$prefix.provenance",owner))
+    return fields
+end
+
 function _portable_semiconductor_extended_fields(fidelity, prefix::AbstractString)
     owner = "emt.power_semiconductor_extended"
     fields = PortableSnapshotStateField[]
@@ -1054,6 +1072,8 @@ function _portable_semiconductor_extended_fields(fidelity, prefix::AbstractStrin
         _portable_emt_state_field("$prefix.pending_event_blocking_voltage", owner, :scheduler, "V", fidelity.pending_event_blocking_voltage_v),
         _portable_emt_state_field("$prefix.candidate_recovery_charge", owner, :reconstruction, "C", fidelity.candidate_recovery_charge_c),
     ])
+    fidelity.channel_temperature_law === nothing || append!(fields,
+        _portable_semiconductor_channel_temperature_fields(fidelity, "$prefix.channel_temperature_v1"))
     return fields
 end
 
@@ -1225,12 +1245,67 @@ function _validate_portable_semiconductor_energy_axes(switch, fields, prefix)
     return nothing
 end
 
+function _restore_portable_semiconductor_channel_temperature(switch, fields, prefix)
+    extended = "$prefix.extended_fidelity"
+    identity = "$extended.channel_temperature_v1"
+    fidelity = switch.extended_fidelity
+    law = fidelity === nothing ? nothing : fidelity.channel_temperature_law
+    declared = any(key -> startswith(key, "$identity."), keys(fields))
+    declared == (law !== nothing) || _portable_emt_fail(
+        :model_mismatch, "portable MOSFET channel temperature law declaration changed",
+    )
+    declared || return nothing
+    thermal = fidelity.thermal
+    for (name, units, value) in (
+        ("$identity.alpha", "K_inv", law.alpha_per_k),
+        ("$identity.reference_temperature", "K", law.reference_temperature_k),
+        ("$identity.minimum_temperature", "K", law.minimum_temperature_k),
+        ("$identity.maximum_temperature", "K", law.maximum_temperature_k),
+        ("$prefix.on_conductance", "S", switch.on_conductance),
+        ("$extended.thermal.ambient_temperature", "K", thermal.ambient_temperature_k),
+        ("$extended.thermal.minimum_temperature", "K", thermal.minimum_temperature_k),
+        ("$extended.thermal.maximum_temperature", "K", thermal.maximum_temperature_k),
+    )
+        isequal(_portable_emt_scalar(fields,name,:checkpoint,units,Float64),value) ||
+            _portable_emt_fail(:model_mismatch, "portable MOSFET channel temperature model changed")
+    end
+    for (name, units, value) in (
+        ("capacitance", "J_K", thermal.capacitance_j_per_k),
+        ("resistance", "K_W", thermal.resistance_k_per_w),
+    )
+        snapshot = _portable_emt_inventory_field(fields,"$extended.thermal.$name",:checkpoint,units).value
+        snapshot isa PortableSnapshotArray &&
+            isequal(portable_snapshot_array_values(snapshot),value) ||
+            _portable_emt_fail(:model_mismatch, "portable MOSFET Cauer model changed")
+    end
+    side = Symbol(_portable_emt_scalar(fields,"$identity.side",:output,"1",String))
+    temperature = _portable_emt_inventory_field(fields,"$identity.used_temperature",:output,"K").value
+    resistance = _portable_emt_inventory_field(fields,"$identity.effective_resistance",:output,"ohm").value
+    conductance = _portable_emt_inventory_field(fields,"$identity.effective_conductance",:output,"S").value
+    if side === :closed_channel_unused
+        temperature == resistance == conductance == "unavailable" || _portable_emt_fail(
+            :state_type_mismatch, "portable unused MOSFET channel carries a temperature adjustment",
+        )
+        return Nonlinear.MOSFETChannelTemperatureState(side,nothing,nothing,nothing)
+    end
+    side in (:initialization,:accepted_electrical_right) && temperature isa Float64 &&
+        law.minimum_temperature_k <= temperature <= law.maximum_temperature_k &&
+        resistance isa Float64 && conductance isa Float64 || _portable_emt_fail(
+            :state_type_mismatch,"portable MOSFET accepted channel temperature output is invalid",
+        )
+    expected = Nonlinear.mosfet_channel_at_temperature(law,switch.on_conductance,temperature)
+    isequal(resistance,expected.resistance_ohm) && isequal(conductance,expected.conductance_s) ||
+        _portable_emt_fail(:model_mismatch,"portable MOSFET channel temperature output is stale")
+    return Nonlinear.MOSFETChannelTemperatureState(side,temperature,resistance,conductance)
+end
+
 function _restore_portable_power_semiconductor_switch!(switch, fields, prefix)
     _validate_portable_semiconductor_current_domain(switch, fields, prefix)
     _portable_semiconductor_require_presence(fields, prefix, "gate_driver", switch.gate_driver)
     _portable_semiconductor_require_presence(fields, prefix, "antiparallel_diode", switch.antiparallel_diode)
     _portable_semiconductor_require_presence(fields, prefix, "snubber", switch.snubber)
     _portable_semiconductor_require_presence(fields, prefix, "extended_fidelity", switch.extended_fidelity)
+    channel_temperature = _restore_portable_semiconductor_channel_temperature(switch, fields, prefix)
     _validate_portable_semiconductor_provenance(switch, fields, prefix)
     _validate_portable_semiconductor_energy_axes(switch, fields, prefix)
     switch.gate_driver === nothing || _restore_portable_semiconductor_gate_driver!(
@@ -1242,6 +1317,9 @@ function _restore_portable_power_semiconductor_switch!(switch, fields, prefix)
     switch.extended_fidelity === nothing || _restore_portable_semiconductor_extended!(
         switch.extended_fidelity, fields, "$prefix.extended_fidelity",
     )
+    if switch.extended_fidelity !== nothing
+        switch.extended_fidelity.last_channel_temperature = channel_temperature
+    end
     for (field_name, identity, family, unit) in (
         (:last_voltage, :last_voltage, :algebraic, "V"),
         (:last_current, :last_current, :algebraic, "A"),

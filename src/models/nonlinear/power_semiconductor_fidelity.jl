@@ -929,6 +929,60 @@ struct SemiconductorTerminalCurrentDomain
     end
 end
 
+"""Declared nonnegative temperature coefficient for a closed ohmic MOSFET channel."""
+struct MOSFETChannelTemperatureLaw
+    alpha_per_k::Float64
+    reference_temperature_k::Float64
+    minimum_temperature_k::Float64
+    maximum_temperature_k::Float64
+    provenance::ParameterProvenance
+
+    function MOSFETChannelTemperatureLaw(
+        alpha_per_k::Real,
+        reference_temperature_k::Real,
+        temperature_domain_k::Tuple{<:Real,<:Real};
+        provenance::ParameterProvenance,
+    )
+        alpha, reference = Float64(alpha_per_k), Float64(reference_temperature_k)
+        lower, upper = Float64.(temperature_domain_k)
+        isfinite(alpha) && alpha >= 0.0 || throw(ArgumentError(
+            "MOSFET channel resistance coefficient must be finite and nonnegative",
+        ))
+        200.0 <= lower <= reference <= upper <= 600.0 && lower < upper ||
+            throw(ArgumentError("MOSFET channel temperature law requires an ordered 200–600 K domain containing its reference"))
+        factors = (1.0 + alpha * (lower-reference), 1.0 + alpha * (upper-reference))
+        all(factor -> isfinite(factor) && factor > 0.0, factors) || throw(ArgumentError(
+            "MOSFET channel resistance factor must stay finite and positive throughout its declared domain",
+        ))
+        _validate_semiconductor_provenance(provenance, "MOSFET channel temperature law")
+        return new(alpha, reference, lower, upper, provenance)
+    end
+end
+
+"""The temperature and effective parameters actually used at the recorded channel side."""
+struct MOSFETChannelTemperatureState
+    side::Symbol
+    temperature_used_k::Union{Nothing,Float64}
+    resistance_ohm::Union{Nothing,Float64}
+    conductance_s::Union{Nothing,Float64}
+end
+
+"""Evaluate the declared law at an assigned temperature, holding that temperature fixed."""
+function mosfet_channel_at_temperature(law::MOSFETChannelTemperatureLaw, reference_conductance_s::Real, temperature_k::Real)
+    reference = Float64(reference_conductance_s)
+    temperature = Float64(temperature_k)
+    law.minimum_temperature_k <= temperature <= law.maximum_temperature_k || throw(DomainError(
+        temperature, "closed MOSFET channel temperature is outside its declared law domain",
+    ))
+    factor = 1.0 + law.alpha_per_k * (temperature-law.reference_temperature_k)
+    # Preserve the authored conductance directly at the reference point and for zero coefficient.
+    resistance = factor / reference
+    conductance = reference / factor
+    isfinite(resistance) && resistance > 0.0 && isfinite(conductance) && conductance > 0.0 ||
+        throw(DomainError(reference, "declared MOSFET channel resistance and conductance must be finite and positive"))
+    return (resistance_ohm=resistance, conductance_s=conductance)
+end
+
 """Compositional extended fidelity attached to one accepted semiconductor owner."""
 mutable struct PowerSemiconductorExtendedFidelity
     recovered_charge::Union{Nothing,RecoveredChargeFidelity}
@@ -939,6 +993,8 @@ mutable struct PowerSemiconductorExtendedFidelity
     declared_model::Union{Nothing,DeclaredSemiconductorModelIdentity}
     provenance::NonlinearParameterProvenance
     terminal_current_domain::Union{Nothing,SemiconductorTerminalCurrentDomain}
+    channel_temperature_law::Union{Nothing,MOSFETChannelTemperatureLaw}
+    last_channel_temperature::Union{Nothing,MOSFETChannelTemperatureState}
     candidate_time_s::Float64
     candidate_step_s::Float64
     candidate_method::Symbol
@@ -960,6 +1016,7 @@ function PowerSemiconductorExtendedFidelity(;
     thermal::Union{Nothing,CauerThermalFidelity}=nothing,
     declared_model::Union{Nothing,DeclaredSemiconductorModelIdentity}=nothing,
     terminal_current_domain::Union{Nothing,SemiconductorTerminalCurrentDomain}=nothing,
+    channel_temperature_law::Union{Nothing,MOSFETChannelTemperatureLaw}=nothing,
     provenance::NonlinearParameterProvenance=_generic_semiconductor_provenance(
         "component-specific SI units",
         "composition of explicitly selected generic semiconductor fidelity components",
@@ -975,6 +1032,16 @@ function PowerSemiconductorExtendedFidelity(;
     )) || throw(ArgumentError(
         "extended semiconductor fidelity must select at least one component",
     ))
+    if channel_temperature_law !== nothing
+        thermal !== nothing && length(thermal.capacitance_j_per_k) == 1 || throw(ArgumentError(
+            "MOSFET channel temperature feedback requires a one-stage Cauer network",
+        ))
+        all(isnothing, (recovered_charge, junction_charge, turn_off_tail, switching_energy, declared_model)) ||
+            throw(ArgumentError("MOSFET channel temperature feedback does not support additional dynamic or mapped-energy components"))
+        channel_temperature_law.minimum_temperature_k <= thermal.minimum_temperature_k &&
+            thermal.maximum_temperature_k <= channel_temperature_law.maximum_temperature_k ||
+            throw(ArgumentError("Cauer temperature domain must fit the declared MOSFET channel law"))
+    end
     _validate_semiconductor_provenance(provenance, "extended-semiconductor")
     return PowerSemiconductorExtendedFidelity(
         recovered_charge,
@@ -985,6 +1052,8 @@ function PowerSemiconductorExtendedFidelity(;
         declared_model,
         provenance,
         terminal_current_domain,
+        channel_temperature_law,
+        nothing,
         0.0,
         0.0,
         :unprepared,
