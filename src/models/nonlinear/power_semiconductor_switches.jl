@@ -775,6 +775,7 @@ struct _SemiconductorEventLookupCapture
     records::Vector{PowerSemiconductorEventLookup}
     margins::Union{Nothing,Vector{PowerSemiconductorEventMargins}}
     resolutions::Union{Nothing,Vector{PowerSemiconductorTimestepResolution}}
+    component_work::Union{Nothing,Vector{PowerSemiconductorComponentWork}}
 end
 
 function _apply_power_semiconductor_gate_event!(
@@ -1555,6 +1556,15 @@ function _power_semiconductor_terminal_voltage(
     return voltage_a_v - voltage_b_v
 end
 
+function _power_semiconductor_channel_mode(device, voltage_v)
+    device.closed && return :closed_channel
+    device.reverse_diode_conducting && return :antiparallel_channel
+    recovery = device.extended_fidelity.recovered_charge
+    recovery !== nothing && recovery.stored_charge_c > 0.0 && voltage_v < 0.0 &&
+        return :stored_charge_channel
+    return :blocking_channel
+end
+
 function _power_semiconductor_channel_current_jacobian(
     device::PowerSemiconductorSwitch,
     voltage_v::Float64,
@@ -1820,6 +1830,8 @@ function _accept_power_semiconductor_state!(
         "extended semiconductor acceptance requires one prepared candidate step",
     ))
     voltage_v = _power_semiconductor_terminal_voltage(terminal_voltage_v)
+    report_work = event_lookups !== nothing && event_lookups.component_work !== nothing
+    channel_mode = report_work ? _power_semiconductor_channel_mode(device, voltage_v) : :not_recorded
     length(terminal_current_a) == 2 || throw(DimensionMismatch(
         "power semiconductor requires two accepted terminal currents",
     ))
@@ -1845,6 +1857,8 @@ function _accept_power_semiconductor_state!(
         device.snubber.last_current_a
     previous_snubber_stored_energy_j = device.snubber === nothing ? 0.0 :
         0.5 * device.snubber.capacitance_f * device.snubber.capacitor_voltage_v^2
+    prior_snubber_resistor_loss_w = report_work && device.snubber !== nothing ?
+        device.snubber.last_resistor_loss_w : 0.0
     previous_snubber_dissipated_energy_j = device.snubber === nothing ? 0.0 :
         device.snubber.dissipated_energy_j
     previous_semiconductor_loss_w = device.previous_semiconductor_loss_w
@@ -1918,10 +1932,10 @@ function _accept_power_semiconductor_state!(
             junction_work_j - (current_energy_j - previous_energy_j)
     end
     recovery = fidelity.recovered_charge
+    removed_charge_c = 0.0
     if recovery !== nothing
         previous_charge_c = recovery.stored_charge_c
         was_active = recovery.recovery_active
-        removed_charge_c = 0.0
         candidate_charge_c =
             (previous_charge_c + step_s * channel_current_a) /
             (1.0 + step_s / recovery.lifetime_s)
@@ -2082,6 +2096,49 @@ function _accept_power_semiconductor_state!(
     fidelity.previous_terminal_voltage_v = voltage_v
     fidelity.previous_terminal_current_a = current_a
     fidelity.accepted_topology_transition_count = device.topology_transition_count
+    if report_work
+        backward_euler = fidelity.candidate_method === :backward_euler
+        displacement = junction === nothing ? 0.0 : displacement_current_a
+        prior_displacement = junction === nothing ? 0.0 : previous_displacement_current_a
+        signed_channel_power = voltage_v * channel_current_a
+        signed_tail_power = voltage_v * accepted_tail_current_a
+        # The accepted left history binds the combined branch power across mode changes.
+        # BE uses only the current right operands, where both branches are identifiable.
+        separate_channel_work = backward_euler ? step_s * signed_channel_power :
+            tail === nothing ? channel_work_j : nothing
+        separate_tail_work = tail !== nothing && backward_euler ? step_s * signed_tail_power : nothing
+        signed_junction_work = junction === nothing ? 0.0 : junction_work_j
+        junction_storage_change = junction === nothing ? 0.0 : current_energy_j - previous_energy_j
+        snubber = device.snubber
+        signed_snubber_work = snubber === nothing ? 0.0 : snubber_work_j
+        snubber_heat = if snubber === nothing
+            0.0
+        elseif backward_euler
+            step_s * snubber.last_resistor_loss_w
+        else
+            0.5 * step_s * (prior_snubber_resistor_loss_w + snubber.last_resistor_loss_w)
+        end
+        snubber_storage_change = snubber === nothing ? 0.0 :
+            snubber_stored_energy_j - previous_snubber_stored_energy_j
+        push!(event_lookups.component_work, PowerSemiconductorComponentWork(
+            event_lookups.device_indices[device], time_s - step_s, time_s, step_s,
+            fidelity.candidate_method, event_lookups.interval_start_s, event_lookups.interval_end_s,
+            channel_mode, removed_charge_c > 0.0, voltage_v, current_a, channel_current_a,
+            accepted_tail_current_a, displacement, snubber_current_a, voltage_v * current_a,
+            signed_channel_power, signed_tail_power, voltage_v * displacement,
+            voltage_v * snubber_current_a,
+            previous_terminal_voltage_v * (
+                previous_terminal_current_a - prior_displacement - previous_snubber_current_a
+            ),
+            previous_terminal_voltage_v * prior_displacement,
+            previous_terminal_voltage_v * previous_snubber_current_a,
+            channel_work_j, separate_channel_work, separate_tail_work, signed_junction_work,
+            junction_storage_change, signed_junction_work - junction_storage_change,
+            signed_snubber_work, snubber_heat, snubber_storage_change,
+            signed_snubber_work - snubber_heat - snubber_storage_change,
+            channel_work_j + signed_junction_work + signed_snubber_work, continuous_heat_j,
+        ))
+    end
     if event_lookups !== nothing && event_lookups.resolutions !== nothing
         method = fidelity.candidate_method
         if recovery !== nothing

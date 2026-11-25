@@ -1101,3 +1101,42 @@ struct PowerSemiconductorTimestepResolution
     scale_over_step::Union{Nothing,Float64}
     meets_twenty_points::Union{Nothing,Bool}
 end
+
+"""Signed branch powers and accepted companion work for one positive-duration device substep."""
+struct PowerSemiconductorComponentWork
+    device_index::Int
+    interval_start_s::Float64
+    interval_end_s::Float64
+    step_s::Float64
+    method::Symbol
+    publication_start_s::Float64
+    publication_end_s::Float64
+    channel_mode::Symbol
+    reverse_charge_removed::Bool
+    terminal_voltage_v::Float64
+    terminal_current_a::Float64
+    channel_current_a::Float64
+    active_tail_current_a::Float64
+    junction_displacement_current_a::Float64
+    owned_snubber_current_a::Float64
+    terminal_power_w::Float64
+    channel_power_w::Float64
+    tail_power_w::Float64
+    junction_power_w::Float64
+    owned_snubber_power_w::Float64
+    prior_channel_tail_power_w::Float64
+    prior_junction_power_w::Float64
+    prior_owned_snubber_power_w::Float64
+    channel_tail_work_j::Float64
+    channel_work_j::Union{Nothing,Float64}
+    tail_work_j::Union{Nothing,Float64}
+    junction_work_j::Float64
+    junction_stored_energy_change_j::Float64
+    junction_numerical_work_j::Float64
+    owned_snubber_work_j::Float64
+    owned_snubber_resistor_heat_j::Float64
+    owned_snubber_stored_energy_change_j::Float64
+    owned_snubber_numerical_work_j::Float64
+    terminal_work_j::Float64
+    continuous_semiconductor_heat_j::Float64
+end
