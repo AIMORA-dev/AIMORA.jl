@@ -966,8 +966,12 @@ function apply_power_semiconductor_recovery_zero!(
     recovery.previous_stored_charge_c = 0.0
     recovery.recovery_active = false
     recovery.last_recovery_current_a = 0.0
-    recovery.last_recovery_duration_s = isfinite(recovery.recovery_start_time_s) ?
-        max(0.0, time - recovery.recovery_start_time_s) : 0.0
+    episode = recovery.episode
+    if episode !== nothing && episode.status in (:active, :unconfirmed) &&
+       episode.onset_s == recovery.recovery_start_time_s && episode.observed_time_s == time
+        recovery.episode = _power_semiconductor_recovery_episode(:completed, episode.onset_s, time)
+        recovery.last_recovery_duration_s = recovery.episode.duration_s
+    end
     recovery.recovery_zero_event_count += 1
     recovery.last_recovery_zero_time_s = time
     return device
@@ -1764,6 +1768,36 @@ function _record_semiconductor_timestep_resolution!(
     return nothing
 end
 
+function _legacy_power_semiconductor_recovery_episode(recovery, accepted_time_s)
+    onset = recovery.recovery_start_time_s
+    cutoff = recovery.last_recovery_zero_time_s
+    if recovery.recovery_active && recovery.stored_charge_c > 0 && isfinite(onset) &&
+       isfinite(accepted_time_s) && accepted_time_s >= onset &&
+       (recovery.recovery_zero_event_count == 0 || cutoff < onset)
+        return _power_semiconductor_recovery_episode(:active, onset, accepted_time_s)
+    end
+    if !recovery.recovery_active
+        if recovery.recovery_zero_event_count > 0 && isfinite(onset) &&
+           isfinite(cutoff) && onset < cutoff <= accepted_time_s
+            return _power_semiconductor_recovery_episode(:completed, onset, cutoff)
+        end
+        if onset == Inf && recovery.recovery_zero_event_count == 0
+            return PowerSemiconductorRecoveryEpisode(:never_started, nothing, nothing, nothing)
+        end
+    end
+    return PowerSemiconductorRecoveryEpisode(:unavailable, nothing, nothing, nothing)
+end
+
+"""Read the latest accepted reverse removal episode, or nothing when recovery is absent."""
+function power_semiconductor_recovery_episode(device::PowerSemiconductorSwitch)
+    fidelity = device.extended_fidelity
+    fidelity === nothing && return nothing
+    recovery = fidelity.recovered_charge
+    recovery === nothing && return nothing
+    recovery.episode !== nothing && return recovery.episode
+    return _legacy_power_semiconductor_recovery_episode(recovery, fidelity.candidate_time_s)
+end
+
 function _recovered_charge_participation(left_c, right_c, channel_current_a)
     left_c == 0.0 && right_c == 0.0 && return :inactive_zero_clamp
     right_c == 0.0 && return :exhausting
@@ -1886,6 +1920,8 @@ function _accept_power_semiconductor_state!(
     recovery = fidelity.recovered_charge
     if recovery !== nothing
         previous_charge_c = recovery.stored_charge_c
+        was_active = recovery.recovery_active
+        removed_charge_c = 0.0
         candidate_charge_c =
             (previous_charge_c + step_s * channel_current_a) /
             (1.0 + step_s / recovery.lifetime_s)
@@ -1896,19 +1932,32 @@ function _accept_power_semiconductor_state!(
             recovery.last_recovery_current_a = 0.0
             recovery.recovery_active = false
         else
-            recovered_charge_c = max(0.0, -charge_change_c)
+            removed_charge_c = max(0.0, -charge_change_c)
             recovery.last_recovery_current_a = min(0.0, channel_current_a)
-            if recovered_charge_c > 0.0 && !recovery.recovery_active
+            if removed_charge_c > 0.0 && !recovery.recovery_active
                 recovery.recovery_start_time_s = time_s
             end
-            recovery.recovery_active = accepted_charge_c > 0.0 && recovered_charge_c > 0.0
+            recovery.recovery_active = accepted_charge_c > 0.0 && removed_charge_c > 0.0
             recovery.peak_reverse_current_a = min(
                 recovery.peak_reverse_current_a,
                 recovery.last_recovery_current_a,
             )
-            recovery.cumulative_recovered_charge_c += recovered_charge_c
-            recovery.last_recovery_duration_s = isfinite(recovery.recovery_start_time_s) ?
-                max(0.0, time_s - recovery.recovery_start_time_s) : 0.0
+            recovery.cumulative_recovered_charge_c += removed_charge_c
+        end
+        if removed_charge_c > 0.0
+            status = recovery.recovery_active ? :active : :unconfirmed
+            onset = recovery.recovery_start_time_s
+            recovery.episode = _power_semiconductor_recovery_episode(status, onset, time_s)
+            recovery.last_recovery_duration_s = time_s - onset
+        elseif was_active && !recovery.recovery_active
+            recovery.episode = _power_semiconductor_recovery_episode(
+                :interrupted, recovery.recovery_start_time_s, time_s,
+            )
+        elseif recovery.episode === nothing
+            legacy = _legacy_power_semiconductor_recovery_episode(recovery, time_s)
+            if legacy.status === :completed
+                recovery.last_recovery_duration_s = legacy.duration_s
+            end
         end
         recovery.previous_stored_charge_c = previous_charge_c
         recovery.stored_charge_c = max(0.0, accepted_charge_c)

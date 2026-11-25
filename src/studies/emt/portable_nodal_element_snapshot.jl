@@ -780,11 +780,45 @@ function _portable_semiconductor_recovery_fields(recovery, prefix::AbstractStrin
         _portable_emt_state_field("$prefix.zero_event_count", owner, :discrete, "1", recovery.recovery_zero_event_count),
         _portable_emt_time_field("$prefix.last_zero_time", owner, :scheduler, recovery.last_recovery_zero_time_s),
     ]
+    episode = recovery.episode
+    if episode !== nothing
+        append!(fields, (
+            _portable_emt_state_field("$prefix.episode_v1.status", owner, :output, "1", String(episode.status)),
+            _portable_emt_state_field("$prefix.episode_v1.onset", owner, :output, "s", episode.onset_s),
+            _portable_emt_state_field("$prefix.episode_v1.observed_time", owner, :output, "s", episode.observed_time_s),
+        ))
+    end
     append!(fields, _portable_semiconductor_provenance_fields(recovery.provenance, "$prefix.provenance", owner))
     return fields
 end
 
+function _portable_semiconductor_recovery_episode(fields, prefix)
+    identities = ("$prefix.episode_v1.status", "$prefix.episode_v1.onset", "$prefix.episode_v1.observed_time")
+    present = map(identity -> haskey(fields, identity), identities)
+    any(present) || return nothing
+    all(present) || _portable_emt_fail(:missing_state_field, "portable semiconductor recovery episode is incomplete")
+    status = Symbol(_portable_emt_scalar(fields, identities[1], :output, "1", String))
+    onset = _portable_emt_scalar(fields, identities[2], :output, "s", Float64)
+    observed = _portable_emt_scalar(fields, identities[3], :output, "s", Float64)
+    clock = _portable_emt_time_scalar(fields, "$prefix.start_time", :scheduler)
+    active = _portable_emt_scalar(fields, "$prefix.active", :discrete, "1", Bool)
+    status in (:active, :completed, :interrupted, :unconfirmed) &&
+        isfinite(onset) && isfinite(observed) && onset == clock && onset <= observed &&
+        active == (status === :active) || _portable_emt_fail(
+            :state_type_mismatch, "portable semiconductor recovery episode disagrees with its clocks or mode",
+        )
+    if status === :completed
+        zero_count = _portable_emt_nonnegative_integer(fields, "$prefix.zero_event_count", :discrete)
+        zero_clock = _portable_emt_time_scalar(fields, "$prefix.last_zero_time", :scheduler)
+        zero_count > 0 && zero_clock == observed || _portable_emt_fail(
+            :state_type_mismatch, "portable semiconductor recovery completion lacks its matched zero clock",
+        )
+    end
+    return Nonlinear._power_semiconductor_recovery_episode(status, onset, observed)
+end
+
 function _restore_portable_semiconductor_recovery!(recovery, fields, prefix)
+    episode = _portable_semiconductor_recovery_episode(fields, prefix)
     for (field_name, identity, family, unit) in (
         (:stored_charge_c, :stored_charge, :continuous, "C"),
         (:previous_stored_charge_c, :previous_stored_charge, :history, "C"),
@@ -801,6 +835,7 @@ function _restore_portable_semiconductor_recovery!(recovery, fields, prefix)
     recovery.recovery_start_time_s = _portable_emt_time_scalar(fields, "$prefix.start_time", :scheduler)
     recovery.recovery_zero_event_count = _portable_emt_nonnegative_integer(fields, "$prefix.zero_event_count", :discrete)
     recovery.last_recovery_zero_time_s = _portable_emt_time_scalar(fields, "$prefix.last_zero_time", :scheduler)
+    recovery.episode = episode
     return recovery
 end
 

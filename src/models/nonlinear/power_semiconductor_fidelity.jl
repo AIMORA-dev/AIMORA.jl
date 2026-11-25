@@ -39,6 +39,19 @@ function _validate_semiconductor_provenance(
     return provenance
 end
 
+"""Latest observed reverse stored-charge removal episode, in seconds."""
+struct PowerSemiconductorRecoveryEpisode
+    status::Symbol
+    onset_s::Union{Nothing,Float64}
+    observed_time_s::Union{Nothing,Float64}
+    duration_s::Union{Nothing,Float64}
+end
+
+function _power_semiconductor_recovery_episode(status, onset, observed)
+    duration = status in (:active, :completed) ? observed - onset : nothing
+    return PowerSemiconductorRecoveryEpisode(status, onset, observed, duration)
+end
+
 """First-order stored-charge state for a diode or an explicitly selected antiparallel path."""
 mutable struct RecoveredChargeFidelity <: AbstractPowerSemiconductorFidelityComponent
     lifetime_s::Float64
@@ -52,6 +65,7 @@ mutable struct RecoveredChargeFidelity <: AbstractPowerSemiconductorFidelityComp
     last_recovery_duration_s::Float64
     recovery_zero_event_count::Int
     last_recovery_zero_time_s::Float64
+    episode::Union{Nothing,PowerSemiconductorRecoveryEpisode}
     provenance::NonlinearParameterProvenance
 end
 
@@ -84,6 +98,7 @@ function RecoveredChargeFidelity(
         0.0,
         0,
         -Inf,
+        nothing,
         provenance,
     )
 end
