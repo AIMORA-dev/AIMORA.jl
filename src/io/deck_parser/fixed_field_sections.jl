@@ -86,6 +86,7 @@ function push_bpa_fixed_switch_time_row!(
     systematic_close_spacing_s::Float64=0.0,
     systematic_reference_switch::Union{Nothing,Symbol}=nothing,
     systematic_target::Bool=false,
+    statistical_close::Bool=false,
 )::Bool
     if switch_type ∉ (0, 76)
         blocker = switch_type in (11, 12, 13) ?
@@ -132,7 +133,8 @@ function push_bpa_fixed_switch_time_row!(
     initially_closed = measuring_marker || closed_marker == "CLOSED" ||
         (!dependent_close && close_time < 0.0)
     accepted_close_time = measuring_marker ? 0.0 : max(close_time, 0.0)
-    accepted_open_time = measuring_marker || systematic_close_count > 0 || dependent_close ?
+    accepted_open_time = measuring_marker || systematic_close_count > 0 ||
+        dependent_close || statistical_close ?
         Inf : open_time
     name = bpa_fixed_owner_name(result, "switch")
     element_count_before = length(result.elements)
@@ -737,6 +739,20 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
     systematic_spacing_s = 0.0
     systematic_reference = nothing
     systematic_target = false
+    statistical_close = haskey(result.card_counts, :fixed_statistics_sampling) &&
+        uppercase(closed_text * marker_text) == "STATISTICS"
+    if statistical_close
+        open_option = fixed_float_or_default!(
+            result, image, line_no, 45, 54, "STATISTICS opening option", 0.0,
+        )
+        open_option === nothing && return true
+        if !(switch_type == 0 && iszero(open_option) && isempty(fixed_field(image, 65, 76)) &&
+             isfinite(close_time) && close_time >= 0.0 && isfinite(open_time) && open_time >= 0.0)
+            add_issue!(result.validation, invalid_value("line $line_no",
+                "fixed STATISTICS sampling requires an independent type-0 close with a finite center and deviation"))
+            return true
+        end
+    end
     if uppercase(closed_text * marker_text) == "SYSTEMATIC"
         option = fixed_float_or_default!(result, image, line_no, 45, 54, "SYSTEMATIC open option", 0.0)
         option === nothing && return true
@@ -799,6 +815,7 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
         systematic_close_spacing_s = systematic_spacing_s,
         systematic_reference_switch = systematic_reference,
         systematic_target = systematic_target,
+        statistical_close = statistical_close,
         output_code = output_code,
         critical_current_a = critical_current,
         random_opening_standard_deviation_s =

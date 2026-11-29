@@ -336,6 +336,64 @@ function _deck_systematic_switch_schedules(parsed::DeckParser.DeckParseResult, r
     return schedules
 end
 
+function _fixed_statistics_sampling_options(parsed::DeckParser.DeckParseResult)
+    index = findfirst(card -> card.kind == :fixed_statistics_sampling, parsed.control_cards)
+    index === nothing && return nothing
+    mode, limit = parsed.control_cards[index].tokens
+    return (mode = mode == "1" ? :uniform : :normal, clip_sigma = parse(Float64, limit))
+end
+
+function _fixed_statistics_timing_rules(parsed, options)
+    rows = DeckParser.deck_over5_switch_rows(parsed)
+    any(row -> row.random_opening_standard_deviation_s > 0.0, rows) &&
+        throw(ArgumentError("fixed STATISTICS sampling does not combine random opens with closes"))
+    rules = EMTSwitchTimingRule[]
+    for row in rows
+        uppercase(row.closed_marker * row.marker_text) == "STATISTICS" || continue
+        sigma = row.raw_open_time_s
+        spread = options.mode == :uniform ? sqrt(3.0) * sigma : sigma
+        support = options.mode == :uniform ? spread : options.clip_sigma * sigma
+        row.close_time_s >= support ||
+            throw(ArgumentError("fixed STATISTICS close support reaches negative time for $(row.name)"))
+        push!(rules, EMTSwitchTimingRule(row.name, :close; mode = options.mode,
+            center_time_s = row.close_time_s, spread_s = spread))
+    end
+    isempty(rules) && throw(ArgumentError("fixed STATISTICS sampling requires a STATISTICS switch card"))
+    return rules
+end
+
+function _fixed_statistics_normal_quantile(rng, clip_sigma)
+    u = rand(rng)
+    while u == 0.0 || u == 1.0
+        u = rand(rng)
+    end
+    tail = min(u, 1.0 - u)
+    h = sqrt(log(inv(tail * tail)))
+    numerator = 2.515517f0 + h * (0.802853f0 + h * 0.010328f0)
+    denominator = 1.0 + h * (1.432788f0 + h * (0.189269f0 + h * 0.001308f0))
+    quantile = min(clip_sigma, h - numerator / denominator)
+    return u < 0.5 ? -quantile : quantile
+end
+
+function _fixed_statistics_schedules(parsed, options, count, seed)
+    rules = _fixed_statistics_timing_rules(parsed, options)
+    rng = MersenneTwister(seed)
+    rand(rng) # OVER12 discards the draw returned by initialization.
+    names = [rule.switch_name for rule in rules]
+    events = fill(:close, length(rules))
+    schedules = EMTSwitchEventSchedule[]
+    for index in 1:count
+        times = Float64[]
+        for rule in rules
+            deviation = options.mode == :uniform ? 2.0 * rand(rng) - 1.0 :
+                _fixed_statistics_normal_quantile(rng, options.clip_sigma)
+            push!(times, something(rule.center_time_s) + rule.spread_s * deviation)
+        end
+        push!(schedules, EMTSwitchEventSchedule(index, copy(names), copy(events), times, true))
+    end
+    return schedules
+end
+
 function emt_switch_schedules(
     parsed::DeckParser.DeckParseResult;
     energization_count::Union{Nothing,Integer} = nothing,
@@ -357,6 +415,12 @@ function emt_switch_schedules(
     run_count = energization_count === nothing ? deck_count : Int(energization_count)
     run_count > 0 ||
         throw(ArgumentError("EMT ensemble energization_count must be positive"))
+    options = _fixed_statistics_sampling_options(parsed)
+    if options !== nothing
+        isempty(timing_rules) || throw(ArgumentError("fixed STATISTICS timing rules cannot be overridden"))
+        run_count == deck_count || throw(ArgumentError("fixed STATISTICS sampling requires the deck run count"))
+        return _fixed_statistics_schedules(parsed, options, run_count, seed)
+    end
     rules = isempty(timing_rules) ?
         _ensemble_default_timing_rules(parsed) :
         collect(timing_rules)
@@ -666,15 +730,20 @@ function run_deck_emt_ensemble(
     DeckParser.assert_deck_valid!(parsed)
     seed >= 0 ||
         throw(ArgumentError("EMT ensemble seed must be nonnegative"))
-    resolved_rules = isempty(timing_rules) ?
-        _ensemble_default_timing_rules(parsed) :
+    options = _fixed_statistics_sampling_options(parsed)
+    resolved_rules = if !isempty(timing_rules)
         collect(timing_rules)
+    elseif options !== nothing
+        _fixed_statistics_timing_rules(parsed, options)
+    else
+        _ensemble_default_timing_rules(parsed)
+    end
     resolved_schedules = schedules === nothing ?
         emt_switch_schedules(
             parsed;
             energization_count,
             seed,
-            timing_rules = resolved_rules,
+            timing_rules,
         ) :
         collect(schedules)
     !isempty(resolved_schedules) ||

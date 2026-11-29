@@ -1,9 +1,16 @@
 
-function parse_deck_file(path::AbstractString)
+"""
+    parse_deck_file(path; sample_fixed_statistics=false)
+
+Opt in to reproducible sampling of supported fixed-card STATISTICS closures.
+Use the parsed case with `run_deck_emt_ensemble` and an explicit seed.
+"""
+function parse_deck_file(path::AbstractString; sample_fixed_statistics::Bool=false)
     return parse_deck_lines(
         readlines(path);
         source = String(path),
         source_path = abspath(path),
+        sample_fixed_statistics,
     )
 end
 
@@ -11,6 +18,7 @@ function parse_deck_lines(
     lines;
     source::AbstractString="deck",
     source_path::Union{Nothing,AbstractString}=nothing,
+    sample_fixed_statistics::Bool=false,
 )
     backing_path = source_path === nothing ? nothing : abspath(source_path)
     result = DeckParseResult(String(source), backing_path,
@@ -724,7 +732,8 @@ function parse_deck_lines(
                 fixed_source_load_flow_requested ?
                 :fixed_source_load_flow : section_marker.next_section
             if section_marker.kind == :fixed_card_plot_section_end &&
-               deck_output_schedule_options(result).energization_count < 0
+               (deck_output_schedule_options(result).energization_count < 0 ||
+                haskey(result.card_counts, :fixed_statistics_sampling))
                 active_section = :blank_statistics
             end
             fixed_saturated_transformer_intake_active = false
@@ -811,6 +820,9 @@ function parse_deck_lines(
                     add_issue!(result.validation, invalid_value("line $line_no",
                         "SYSTEMATIC ITEST must be 0 or 1"))
                 end
+            elseif sample_fixed_statistics &&
+                   deck_output_schedule_options(result).energization_count > 0
+                record_fixed_statistics_sampling!(result, line, line_no)
             else
                 parse_fixed_card_miscellaneous_control!(result, tokens, line_no)
             end
@@ -1317,6 +1329,13 @@ function parse_deck_lines(
     validate_over5a_controlled_source_rows!(result)
     validate_fixed_source_load_flow_rows!(result)
     validate_coupled_line_rows!(result)
+    if sample_fixed_statistics && !haskey(result.card_counts, :fixed_statistics_sampling) &&
+       any(row -> uppercase(row.closed_marker * row.marker_text) == "STATISTICS",
+           result.over5_switch_rows)
+        add_issue!(result.validation, missing_data(
+            "end of deck", "fixed STATISTICS sampling requires its supported miscellaneous control card",
+        ))
+    end
     validate_coupled_phase_pi_section_rows!(result)
     validate_cascaded_pi_requests!(result)
     validate_steady_state_frequency_networks!(result)
@@ -1548,6 +1567,26 @@ function parse_fixed_voltage_statistics_request!(result, line, line_no)
         return
     end
     record_control_card!(result, :fixed_voltage_statistics_request, [string(base); nodes], line_no)
+end
+
+function record_fixed_statistics_sampling!(result, line, line_no)
+    image = fixed_image(line)
+    isw = fixed_int_or_default!(result, image, line_no, 1, 8, "STATISTICS ISW", 0)
+    itest = fixed_int_or_default!(result, image, line_no, 9, 16, "STATISTICS ITEST", 0)
+    idist = fixed_int_or_default!(result, image, line_no, 17, 24, "STATISTICS IDIST", 0)
+    increment = fixed_float_or_default!(result, image, line_no, 25, 32, "STATISTICS AINCR", 0.0)
+    maximum = fixed_float_or_default!(result, image, line_no, 33, 40, "STATISTICS XMAXMX", 0.0)
+    sigmax = fixed_float_or_default!(result, image, line_no, 65, 72, "STATISTICS SIGMAX", 0.0)
+    all(!isnothing, (isw, itest, idist, increment, maximum, sigmax)) || return
+    if !(isw in (0, 1) && itest == 1 && idist in (0, 1) &&
+         all(x -> isfinite(x) && x >= 0, (increment, maximum, sigmax)))
+        add_issue!(result.validation, invalid_value("line $line_no",
+            "fixed STATISTICS sampling requires ISW=0 or 1, ITEST=1, IDIST=0 or 1 and nonnegative AINCR, XMAXMX and SIGMAX"))
+        return
+    end
+    record_fixed_statistics_bins!(result, line, line_no)
+    return record_control_card!(result, :fixed_statistics_sampling,
+        [string(idist), string(iszero(sigmax) ? 4.0 : sigmax)], line_no)
 end
 
 function record_fixed_statistics_bins!(result, line, line_no)
