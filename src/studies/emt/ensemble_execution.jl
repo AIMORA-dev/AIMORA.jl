@@ -8,6 +8,7 @@ export EMTSwitchTimingRule,
        EMTEnsembleChannelStatistics,
        EMTEnsembleResult,
        EMTPeakVoltageDistribution,
+       EMTPeakCurrentDistribution,
        emt_switch_schedules,
        run_deck_emt_ensemble
 
@@ -137,6 +138,19 @@ struct EMTPeakVoltageDistribution
     grouped_sample_variance_pu2::Union{Nothing,Float64}
 end
 
+struct EMTPeakCurrentDistribution
+    branches::Vector{Tuple{Symbol,Symbol}}
+    base_current_a::Float64
+    signed_peak_samples_a::Vector{Float64}
+    lower_bin_edges_pu::Vector{Float64}
+    counts::Vector{Int}
+    cumulative_counts::Vector{Int}
+    ungrouped_mean_pu::Float64
+    ungrouped_sample_variance_pu2::Union{Nothing,Float64}
+    grouped_mean_pu::Float64
+    grouped_sample_variance_pu2::Union{Nothing,Float64}
+end
+
 struct EMTEnsembleResult
     source::String
     seed::UInt64
@@ -151,7 +165,11 @@ struct EMTEnsembleResult
     complete_emt_path::Bool
     physical_checks_passed::Bool
     peak_voltage_distributions::Vector{EMTPeakVoltageDistribution}
+    peak_current_distributions::Vector{EMTPeakCurrentDistribution}
 end
+
+EMTEnsembleResult(args::Vararg{Any,13}) =
+    EMTEnsembleResult(args..., EMTPeakCurrentDistribution[])
 
 function _ensemble_switch_rows_by_name(parsed::DeckParser.DeckParseResult)
     rows = Dict{Symbol,Any}()
@@ -788,11 +806,11 @@ function _ensemble_channel_statistics(
     )
 end
 
-function _peak_voltage_distribution(nodes, base, samples, increment, limit)
+function _peak_distribution_bins(samples, base, increment, limit, quantity)
     magnitudes = abs.(samples) ./ base
     raw_indices = magnitudes ./ increment .+ 1.0
     maximum(raw_indices) < limit + 1.0 ||
-        throw(ArgumentError("peak voltage is outside the statistics bin range"))
+        throw(ArgumentError("peak $quantity is outside the statistics bin range"))
     indices = trunc.(Int, raw_indices)
     counts = zeros(Int, maximum(indices))
     for index in indices
@@ -801,23 +819,26 @@ function _peak_voltage_distribution(nodes, base, samples, increment, limit)
     edges = increment .* (0:(length(counts) - 1))
     grouped = edges[indices]
     has_variance = length(samples) > 1
-    return EMTPeakVoltageDistribution(
-        nodes, base, samples, edges, counts, cumsum(counts),
+    return (
+        edges, counts, cumsum(counts),
         mean(magnitudes), has_variance ? var(magnitudes) : nothing,
         mean(grouped), has_variance ? var(grouped) : nothing,
     )
 end
 
-function _fixed_peak_voltage_distributions(parsed, node_names, runs)
-    distributions = EMTPeakVoltageDistribution[]
-    requests = filter(card -> card.kind == :fixed_voltage_statistics_request, parsed.control_cards)
-    isempty(requests) && return distributions
+function _peak_voltage_distribution(nodes, base, samples, increment, limit)
+    return EMTPeakVoltageDistribution(
+        nodes, base, samples, _peak_distribution_bins(samples, base, increment, limit, "voltage")...,
+    )
+end
+
+function _fixed_peak_distribution_limits(parsed)
     increment, maximum_voltage = 0.05, 2.0
     for card in parsed.control_cards
         card.kind == :fixed_statistics_bins || continue
         increment_input, maximum_input = DeckParser.tryparse_deck_float.(card.tokens)
         (increment_input === nothing || maximum_input === nothing) &&
-            throw(ArgumentError("invalid peak voltage bin options at line $(card.line_no)"))
+            throw(ArgumentError("invalid peak statistics bin options at line $(card.line_no)"))
         iszero(increment_input) || (increment = increment_input)
         iszero(maximum_input) || (maximum_voltage = abs(maximum_input))
     end
@@ -825,7 +846,15 @@ function _fixed_peak_voltage_distributions(parsed, node_names, runs)
     iszero(increment) && (increment = 0.05)
     limit = 5.0 * maximum_voltage / increment + 1.0
     isfinite(limit) && 1.0 <= limit < typemax(Int) && increment > 0.0 ||
-        throw(ArgumentError("peak voltage statistics require a positive fixed bin width and range"))
+        throw(ArgumentError("peak statistics require a positive fixed bin width and range"))
+    return increment, trunc(Int, limit)
+end
+
+function _fixed_peak_voltage_distributions(parsed, node_names, runs)
+    distributions = EMTPeakVoltageDistribution[]
+    requests = filter(card -> card.kind == :fixed_voltage_statistics_request, parsed.control_cards)
+    isempty(requests) && return distributions
+    increment, limit = _fixed_peak_distribution_limits(parsed)
     voltage_outputs = DeckParser.deck_over16_output_node_names(parsed)
     for request in requests
         base = parse(Float64, request.tokens[1])
@@ -842,14 +871,55 @@ function _fixed_peak_voltage_distributions(parsed, node_names, runs)
             end
             push!(peaks, samples)
             push!(distributions, _peak_voltage_distribution(
-                [node], base, samples, increment, trunc(Int, limit),
+                [node], base, samples, increment, limit,
             ))
         end
         if length(nodes) > 1
             aggregate = reduce((left, right) ->
                 map((x, y) -> abs(y) > abs(x) ? y : x, left, right), peaks)
             push!(distributions, _peak_voltage_distribution(
-                nodes, base, aggregate, increment, trunc(Int, limit),
+                nodes, base, aggregate, increment, limit,
+            ))
+        end
+    end
+    return distributions
+end
+
+function _fixed_peak_current_distributions(parsed, output_names, runs)
+    distributions = EMTPeakCurrentDistribution[]
+    requests = filter(card -> card.kind == :fixed_current_statistics_request, parsed.control_cards)
+    isempty(requests) && return distributions
+    increment, limit = _fixed_peak_distribution_limits(parsed)
+    rows = DeckParser.deck_over5_switch_rows(parsed)
+    for request in requests
+        base = parse(Float64, request.tokens[1])
+        endpoints = Symbol.(request.tokens[2:end])
+        branches = [(endpoints[i], endpoints[i + 1]) for i in 1:2:length(endpoints)]
+        peaks = Vector{Float64}[]
+        for branch in branches
+            matches = findall(row -> (row.from_node, row.to_node) == branch, rows)
+            length(matches) == 1 || throw(ArgumentError(
+                "statistics current branch $branch requires an unambiguous switch endpoint pair",
+            ))
+            names = _deck_switch_current_report_names([rows[only(matches)].name], [1])
+            channel = findfirst(==(only(names)), output_names)
+            channel === nothing && throw(ArgumentError(
+                "statistics current branch $branch requires a switch current output request",
+            ))
+            samples = map(runs) do run
+                upper = run.output_maximum_values[channel]
+                lower = run.output_minimum_values[channel]
+                abs(lower) > abs(upper) ? lower : upper
+            end
+            push!(peaks, samples)
+            push!(distributions, EMTPeakCurrentDistribution(
+                [branch], base, samples, _peak_distribution_bins(samples, base, increment, limit, "current")...,
+            ))
+        end
+        if length(branches) > 1
+            aggregate = reduce((left, right) -> map((x, y) -> abs(y) > abs(x) ? y : x, left, right), peaks)
+            push!(distributions, EMTPeakCurrentDistribution(
+                branches, base, aggregate, _peak_distribution_bins(aggregate, base, increment, limit, "current")...,
             ))
         end
     end
@@ -998,5 +1068,6 @@ function run_deck_emt_ensemble(
         complete_path,
         dependency_checks && extrema_checks && complete_path,
         _fixed_peak_voltage_distributions(parsed, node_names, runs),
+        _fixed_peak_current_distributions(parsed, output_names, runs),
     )
 end

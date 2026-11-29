@@ -743,7 +743,7 @@ function parse_deck_lines(
             continue
         end
         if active_section == :blank_statistics
-            parse_fixed_voltage_statistics_request!(result, line, line_no)
+            parse_fixed_statistics_output_request!(result, line, line_no)
             continue
         end
         if active_section == :fixed_source_load_flow
@@ -1601,17 +1601,31 @@ function fixed_card_section_marker(tokens)
     return nothing
 end
 
-function parse_fixed_voltage_statistics_request!(result, line, line_no)
+function parse_fixed_statistics_output_request!(result, line, line_no)
     image = fixed_image(line)
     option = fixed_int_or_default!(result, image, line_no, 1, 2, "statistics output option", 0)
-    base = fixed_float_or_default!(result, image, line_no, 3, 14, "statistics voltage base", 0.0)
+    base = fixed_float_or_default!(result, image, line_no, 3, 14, "statistics output base", 0.0)
     (option === nothing || base === nothing) && return
     raw_base = fixed_field(image, 3, 14)
     !occursin('.', raw_base) && (base *= 0.001) # OVER29 uses E12.3.
-    nodes = filter!(!isempty, [fixed_field(image, col, col + 5) for col in 15:6:75])
+    fields = [fixed_field(image, col, col + 5) for col in 15:6:75]
+    if option == -2
+        iszero(base) && (base = 1.0)
+        last_field = findlast(!isempty, fields)
+        if !isfinite(base) || base <= 0 || last_field === nothing ||
+           isodd(last_field) || any(isempty, fields[1:last_field]) || "CONT." in fields
+            add_issue!(result.validation, invalid_value("line $line_no",
+                "statistics current output requires a positive ampere base and complete branch endpoint pairs"))
+            return
+        end
+        record_control_card!(result, :fixed_current_statistics_request,
+            [string(base); fields[1:last_field]], line_no)
+        return
+    end
+    nodes = filter!(!isempty, fields)
     if option != 0 || !isfinite(base) || base <= 0.0 || isempty(nodes) || "CONT." in nodes
         add_issue!(result.validation, invalid_value("line $line_no",
-            "statistics output requires option 0, an explicit positive voltage base, and named nodes"))
+            "statistics output requires option 0 with named nodes or option -2 with named branch endpoint pairs"))
         return
     end
     record_control_card!(result, :fixed_voltage_statistics_request, [string(base); nodes], line_no)
