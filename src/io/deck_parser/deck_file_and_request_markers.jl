@@ -131,6 +131,7 @@ function parse_deck_lines(
     pending_rational_frequency_line = nothing
     semlyen_transform_imaginary_parts = true
     branch_unit_frequencies = nothing
+    distributed_rlc_unit_lines = Set{Int}()
     preceding_steady_state_branch_inputs = 0
     fixed_branch_vintage_mode = 0
     fixed_card_kc_lee_transform_active = false
@@ -817,10 +818,17 @@ function parse_deck_lines(
             coupled = length(result.coupled_line_rows) == previous_coupled_rows + 1 &&
                 last(result.coupled_line_rows).line_kind == :mutual_source_equivalent
             phase_pi = length(result.coupled_phase_pi_section_rows) == previous_phase_pi_rows + 1
-            if !accepted || !(scalar || coupled || phase_pi || continuation)
+            distributed = length(result.coupled_line_rows) == previous_coupled_rows + 1 &&
+                last(result.coupled_line_rows).line_kind == :distributed_transmission_line &&
+                !last(result.coupled_line_rows).sampled_frequency_data_requested &&
+                something(fixed_int_value(fixed_image(line), 51, 52), 0) == 0
+            if distributed
+                push!(distributed_rlc_unit_lines, line_no)
+            end
+            if !accepted || !(scalar || coupled || phase_pi || continuation || distributed)
                 add_issue!(result.validation, unknown_field(
                     "line $line_no",
-                    "\$UNITS is supported for direct scalar and fixed-field coupled R-L or phase PI branches",
+                    "\$UNITS is unsupported for this fixed-field branch layout",
                 ))
             end
             continue
@@ -1369,6 +1377,15 @@ function parse_deck_lines(
     ))
     validate_over5a_controlled_source_rows!(result)
     validate_fixed_source_load_flow_rows!(result)
+    if !isempty(distributed_rlc_unit_lines)
+        for row in _single_phase_distributed_line_rows(result.coupled_line_rows)
+            row.line_no in distributed_rlc_unit_lines || continue
+            add_issue!(result.validation, unknown_field(
+                "line $(row.line_no)",
+                "\$UNITS on distributed R-L-C rows requires a complete transposed group",
+            ))
+        end
+    end
     validate_coupled_line_rows!(result)
     if sample_fixed_statistics && !haskey(result.card_counts, :fixed_statistics_sampling) &&
        any(row -> uppercase(row.closed_marker * row.marker_text) == "STATISTICS",

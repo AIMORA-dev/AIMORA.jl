@@ -1610,7 +1610,24 @@ function _distributed_transposed_line_constants_from_rows(
     )
     explicit_third_sequence =
         any(value -> !ismissing(value) && Float64(value) != 0.0, third_sequence_values)
-    options = deck_fixed_time_horizon_options(result)
+    x_frequency, c_frequency = fixed_branch_unit_frequencies(result, first_row.line_no)
+    sequence_count = explicit_third_sequence ? 3 : 2
+    inductance_values = Vector{Float64}(undef, sequence_count)
+    capacitance_values = similar(inductance_values)
+    for index in 1:sequence_count
+        row = rows[index]
+        lx, cx = fixed_branch_unit_frequencies(result, row.line_no)
+        raw_l = _required_line_numeric_value(row.raw_inductance, row, :raw_inductance)
+        raw_c = _required_line_numeric_value(row.raw_capacitance, row, :raw_capacitance)
+        # OVER2 applies the active units to each modal row. Store all values
+        # in the first row's base for the shared phase-domain representation.
+        inductance_values[index] = lx == x_frequency ? raw_l :
+            fixed_card_branch_timestep_inductance(raw_l, lx) /
+            fixed_card_branch_timestep_inductance(1.0, x_frequency)
+        capacitance_values[index] = cx == c_frequency ? raw_c :
+            fixed_card_branch_timestep_capacitance(raw_c, cx) /
+            fixed_card_branch_timestep_capacitance(1.0, c_frequency)
+    end
     return distributed_transposed_line_constants(
         Symbol("distributed_transposed_line_constants_", group_index),
         [row.phase_index for row in rows],
@@ -1620,13 +1637,13 @@ function _distributed_transposed_line_constants_from_rows(
         [row.to_node_value for row in rows],
         _required_line_numeric_value(rows[1].raw_resistance, rows[1], :raw_resistance),
         _required_line_numeric_value(rows[2].raw_resistance, rows[2], :raw_resistance),
-        _required_line_numeric_value(rows[1].raw_inductance, rows[1], :raw_inductance),
-        _required_line_numeric_value(rows[2].raw_inductance, rows[2], :raw_inductance),
-        _required_line_numeric_value(rows[1].raw_capacitance, rows[1], :raw_capacitance),
-        _required_line_numeric_value(rows[2].raw_capacitance, rows[2], :raw_capacitance),
+        inductance_values[1],
+        inductance_values[2],
+        capacitance_values[1],
+        capacitance_values[2],
         _distributed_line_length(rows);
-        x_frequency_hz = options.x_frequency_hz,
-        c_frequency_hz = options.c_frequency_hz,
+        x_frequency_hz = x_frequency,
+        c_frequency_hz = c_frequency,
         line_numbers = [row.line_no for row in rows],
         third_sequence_resistance_per_length = explicit_third_sequence ?
                                                _required_line_numeric_value(
@@ -1634,18 +1651,8 @@ function _distributed_transposed_line_constants_from_rows(
             rows[3],
             :raw_resistance,
         ) : nothing,
-        third_sequence_inductance_input = explicit_third_sequence ?
-                                          _required_line_numeric_value(
-            rows[3].raw_inductance,
-            rows[3],
-            :raw_inductance,
-        ) : nothing,
-        third_sequence_capacitance_input = explicit_third_sequence ?
-                                           _required_line_numeric_value(
-            rows[3].raw_capacitance,
-            rows[3],
-            :raw_capacitance,
-        ) : nothing,
+        third_sequence_inductance_input = explicit_third_sequence ? inductance_values[3] : nothing,
+        third_sequence_capacitance_input = explicit_third_sequence ? capacitance_values[3] : nothing,
     )
 end
 
