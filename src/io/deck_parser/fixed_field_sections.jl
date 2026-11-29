@@ -89,6 +89,7 @@ function push_bpa_fixed_switch_time_row!(
     statistical_close::Bool=false,
     statistical_open::Bool=false,
     statistical_parent_switch::Union{Nothing,Symbol}=nothing,
+    statistical_parent_close_time_s::Float64=0.0,
 )::Bool
     if switch_type ∉ (0, 76)
         blocker = switch_type in (11, 12, 13) ?
@@ -134,7 +135,8 @@ function push_bpa_fixed_switch_time_row!(
     dependent_close = systematic_reference_switch !== nothing
     initially_closed = statistical_open || measuring_marker || closed_marker == "CLOSED" ||
         (!dependent_close && close_time < 0.0)
-    accepted_close_time = (statistical_open || measuring_marker) ? 0.0 : max(close_time, 0.0)
+    accepted_close_time = (statistical_open || measuring_marker) ? 0.0 :
+        max(close_time, 0.0) + statistical_parent_close_time_s
     accepted_open_time = if statistical_open
         close_time
     elseif measuring_marker || systematic_close_count > 0 || dependent_close || statistical_close
@@ -753,6 +755,7 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
         uppercase(closed_text * marker_text) == "STATISTICS"
     statistical_open = false
     statistical_parent_switch = nothing
+    statistical_parent_close_time_s = 0.0
     if statistical_close
         open_option = fixed_float_or_default!(
             result, image, line_no, 45, 54, "STATISTICS opening option", 0.0,
@@ -795,7 +798,14 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
                     "dependent STATISTICS close requires an unambiguous earlier statistical close endpoint pair"))
                 return true
             end
-            statistical_parent_switch = only(parents).name
+            parent = only(parents)
+            statistical_parent_switch = parent.name
+            statistical_parent_close_time_s = parent.close_time_s
+            if !isfinite(close_time + statistical_parent_close_time_s)
+                add_issue!(result.validation, invalid_value("line $line_no",
+                    "dependent STATISTICS absolute base close time must be finite"))
+                return true
+            end
         elseif !(valid_times && independent && iszero(open_option))
             add_issue!(result.validation, invalid_value("line $line_no",
                 "fixed STATISTICS requires an independent type-0 close or an admitted 3333 opening"))
@@ -867,6 +877,7 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
         statistical_close = statistical_close,
         statistical_open = statistical_open,
         statistical_parent_switch = statistical_parent_switch,
+        statistical_parent_close_time_s = statistical_parent_close_time_s,
         switch_layout_kind = statistical_open ? :statistical_current_margin_opening :
             statistical_parent_switch === nothing ? :fixed_field : :statistical_dependent_close,
         output_code = output_code,

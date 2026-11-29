@@ -367,7 +367,13 @@ function _fixed_statistics_timing_rules(parsed, options)
         uppercase(row.closed_marker * row.marker_text) == "STATISTICS" || continue
         opening = row.layout_kind === :statistical_current_margin_opening
         event = opening ? :open : :close
-        center = opening ? row.open_time_s : row.close_time_s
+        center = if opening
+            row.open_time_s
+        elseif row.layout_kind === :statistical_dependent_close
+            row.raw_close_time_s
+        else
+            row.close_time_s
+        end
         sigma = row.raw_open_time_s
         spread = options.mode == :uniform ? sqrt(3.0) * sigma : sigma
         support = if options.mode == :uniform
