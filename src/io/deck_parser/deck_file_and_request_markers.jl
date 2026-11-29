@@ -804,6 +804,7 @@ function parse_deck_lines(
            !study_option_request_card(tokens)
             previous_rows = length(result.over2_branch_rows)
             previous_coupled_rows = length(result.coupled_line_rows)
+            previous_phase_pi_rows = length(result.coupled_phase_pi_section_rows)
             continuation = coupled_lumped_numeric_continuation_row(result, fixed_image(line))
             accepted = parse_bpa_fixed_branch_card!(
                 result, line, line_no;
@@ -815,10 +816,11 @@ function parse_deck_lines(
                 last(result.over2_branch_rows).layout_kind != :free_field
             coupled = length(result.coupled_line_rows) == previous_coupled_rows + 1 &&
                 last(result.coupled_line_rows).line_kind == :mutual_source_equivalent
-            if !accepted || !(scalar || coupled || continuation)
+            phase_pi = length(result.coupled_phase_pi_section_rows) == previous_phase_pi_rows + 1
+            if !accepted || !(scalar || coupled || phase_pi || continuation)
                 add_issue!(result.validation, unknown_field(
                     "line $line_no",
-                    "\$UNITS is supported for direct scalar and fixed-field coupled R-L branches",
+                    "\$UNITS is supported for direct scalar and fixed-field coupled R-L or phase PI branches",
                 ))
             end
             continue

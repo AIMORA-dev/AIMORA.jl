@@ -408,6 +408,7 @@ function _coupled_phase_pi_section_from_rows(
             throw(ArgumentError("coupled phase PI COPY reference does not match a prior section"))
         return _copy_coupled_phase_pi_section(source, rows, group_index)
     end
+    x_frequency, c_frequency = fixed_branch_unit_frequencies(result, first_row.line_no)
     resistance = zeros(Float64, phase_count, phase_count)
     inductance = zeros(Float64, phase_count, phase_count)
     capacitance = zeros(Float64, phase_count, phase_count)
@@ -423,12 +424,10 @@ function _coupled_phase_pi_section_from_rows(
         for column in 1:row_index
             resistance_value = row.raw_resistance_values[column]
             inductance_value = fixed_card_branch_timestep_inductance(
-                result,
-                row.raw_inductance_values[column],
+                row.raw_inductance_values[column], x_frequency,
             )
             capacitance_value = fixed_card_branch_timestep_capacitance(
-                result,
-                row.raw_capacitance_values[column],
+                row.raw_capacitance_values[column], c_frequency,
             )
             resistance[row_index, column] = resistance_value
             resistance[column, row_index] = resistance_value
