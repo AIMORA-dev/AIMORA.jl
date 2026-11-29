@@ -136,7 +136,8 @@ _deck_has_coupled_lumped_impedance(parsed::DeckParser.DeckParseResult) =
 
 function _deck_uses_coupled_rl_ac_startup(parsed::DeckParser.DeckParseResult)
     return _deck_has_started_sinusoidal_voltage_sources(parsed) &&
-           isempty(parsed.node_initial_condition_rows) &&
+           all(row -> row.condition_kind == :node_voltage_initial_condition &&
+               row.node_index > 0, parsed.node_initial_condition_rows) &&
            _deck_has_coupled_lumped_impedance(parsed) &&
            all(row -> row.line_kind == :mutual_source_equivalent, parsed.coupled_line_rows) &&
            all(element -> element isa Union{ConductanceBranch,TheveninSource}, parsed.elements) &&

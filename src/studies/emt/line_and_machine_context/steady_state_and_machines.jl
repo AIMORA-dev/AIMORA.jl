@@ -557,6 +557,20 @@ function _seed_steady_state_network_state!(
                     sample, first(element.a), first(element.b), frequency_hz,
                 )
                 _seed_steady_state_coupled_series_rl_branch!(element, sample, element_frequency_hz)
+                if stage_imposed_branch_voltage &&
+                   hasproperty(sample, :stage_node_voltage_history) && sample.stage_node_voltage_history
+                    imposed_voltage = [
+                        _deck_node_voltage(context.system.v, from) - _deck_node_voltage(context.system.v, to)
+                        for (from, to) in zip(element.a, element.b)
+                    ]
+                    conductance = _coupled_series_rl_conductance_matrix!(
+                        element.conductance_workspace, element, context.dt_s,
+                    )
+                    # Keep the phasor-derived Norton source through the Type 2 overlay.
+                    element.previous_current .+= conductance * (imposed_voltage - element.previous_voltage)
+                    element.previous_voltage .= imposed_voltage
+                    element.last_current .= element.previous_current
+                end
                 continue
             end
         end
