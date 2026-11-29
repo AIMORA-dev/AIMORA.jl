@@ -370,12 +370,12 @@ function _fixed_statistics_timing_rules(parsed, options)
         uppercase(row.closed_marker * row.marker_text) == "STATISTICS" || continue
         opening = row.layout_kind === :statistical_current_margin_opening
         event = opening ? :open : :close
-        center = if target_center !== nothing
-            target_center
-        elseif opening
+        center = if opening
             row.open_time_s
         elseif row.layout_kind === :statistical_dependent_close
             row.raw_close_time_s
+        elseif target_center !== nothing
+            target_center
         else
             row.close_time_s
         end

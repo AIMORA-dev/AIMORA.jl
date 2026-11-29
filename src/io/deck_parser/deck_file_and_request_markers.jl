@@ -1359,19 +1359,39 @@ function _resolve_fixed_statistics_target!(result::DeckParseResult)
     targets = filter(card -> card.kind == :fixed_statistics_close_target, result.control_cards)
     isempty(targets) && return
     if length(targets) != 1 || any(
-        row -> row.layout_kind in (:statistical_dependent_close, :statistical_current_margin_opening),
+        row -> row.layout_kind === :statistical_current_margin_opening,
         result.over5_switch_rows,
     )
         add_issue!(result.validation, invalid_value("fixed STATISTICS",
-            "TARGET requires one selected switch and independent statistical closes"))
+            "TARGET requires one selected switch and statistical closes without random openings"))
         return
     end
     target = Symbol(only(only(targets).tokens))
     center = only(row.raw_close_time_s for row in result.over5_switch_rows if row.name == target)
-    for row in result.over5_switch_rows
+    dependencies = deck_fixed_statistics_close_dependencies(result)
+    nominal_times = Dict{Symbol,Float64}()
+    for (row_index, row) in enumerate(result.over5_switch_rows)
         row.closed_marker * row.marker_text == "STATISTICS" || continue
+        # OVER12 resolves each base command using an already processed parent.
+        parent = get(dependencies, row.name, nothing)
+        nominal = parent === nothing ? center : nominal_times[parent] + row.raw_close_time_s
+        if !isfinite(nominal)
+            add_issue!(result.validation, invalid_value("line $(row.line_no)",
+                "dependent STATISTICS absolute base close time must be finite"))
+            return
+        end
+        nominal_times[row.name] = nominal
         index = findfirst(==(row.name), result.element_names)
-        (result.elements[index]::TimeSwitch).close_time_s = center
+        (result.elements[index]::TimeSwitch).close_time_s = nominal
+        result.over5_switch_rows[row_index] = DeckOVER5SwitchRow(
+            row.name, row.from_node, row.to_node, row.from_node_value, row.to_node_value,
+            row.line_no, row.switch_type, row.output_code, row.layout_kind,
+            row.raw_close_time_s, row.raw_open_time_s, nominal, row.open_time_s,
+            row.initially_closed, row.measuring, row.closed_marker, row.marker_text,
+            row.critical_current_a, row.random_opening_standard_deviation_s,
+            row.on_conductance, row.off_conductance, row.systematic_close_count,
+            row.systematic_close_spacing_s,
+        )
     end
 end
 
