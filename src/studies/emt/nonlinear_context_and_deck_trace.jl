@@ -1910,7 +1910,7 @@ function _prepare_dynamic_deck_runtime(
     # prepared and ordinary EMT execution.
     deck_owned_time_switch_sparse_config =
         merge_deck_owned_step_configs && plan.switch_count > 0 &&
-        !current_zero_switching && !_deck_uses_resolved_statistical_switch_times(plan)
+        !current_zero_switching && !_deck_uses_resolved_switch_schedule(plan)
     deck_owned_saturated_transformer_current_config =
         merge_deck_owned_step_configs && saturated_transformer_current_config !== nothing
     deck_owned_nonlinear_current_config =

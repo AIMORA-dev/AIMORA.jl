@@ -2310,16 +2310,20 @@ function _deck_time_switch_sparse_node_group_config(
     )
 end
 
-function _deck_uses_resolved_statistical_switch_times(plan::DeckOVER16BoundaryPlan)
+function _deck_uses_resolved_switch_schedule(plan::DeckOVER16BoundaryPlan)
     return any(kind -> kind in (:statistical_dependent_close, :statistical_target_close),
-        plan.over5_switch_layout_kinds)
+        plan.over5_switch_layout_kinds) ||
+        any(eachindex(plan.over5_switch_marker_texts)) do index
+            plan.over5_switch_closed_markers[index] *
+                plan.over5_switch_marker_texts[index] == "SYSTEMATIC"
+        end
 end
 
 function _deck_current_zero_sparse_node_group_config(
     plan::DeckOVER16BoundaryPlan,
     context::EMTStepContext,
 )
-    if plan.switch_count == 0 || _deck_uses_resolved_statistical_switch_times(plan)
+    if plan.switch_count == 0 || _deck_uses_resolved_switch_schedule(plan)
         return NamedTuple()
     end
     closed_mask = falses(plan.switch_count)
