@@ -44,6 +44,14 @@ end
 
 function _terminal_switch_states(context::EMTStepContext)
     count = context.deck_time_switch_count
+    count == 0 && return EMTTerminalSwitchState[]
+    accepted_step = clamp(context.step_index - 1, 0, context.step_count)
+    report = _deck_time_switch_report_values(
+        context, context.system.v, accepted_step * context.dt_s,
+    )
+    powers = _deck_time_switch_final_power_values(
+        report.voltage_differences, report.current_values,
+    )
     rows = Vector{EMTTerminalSwitchState}(undef, count)
     for index in 1:count
         rows[index] = EMTTerminalSwitchState(
@@ -56,11 +64,11 @@ function _terminal_switch_states(context::EMTStepContext)
                 context.node_names,
                 context.deck_time_switch_to_node_indices[index],
             ),
-            context.switch_closed_step_flags[index] != 0,
-            context.switch_conductance_step_values[index],
-            context.switch_voltage_step_values[index],
-            context.switch_current_step_values[index],
-            context.switch_power_step_values[index],
+            report.closed_flags[index] != 0,
+            report.conductance_values[index],
+            report.voltage_differences[index],
+            report.current_values[index],
+            powers[index],
             index <= length(context.deck_over5_switch_output_codes) &&
             context.deck_over5_switch_output_codes[index] > 3 ?
                 context.switch_energy_values[index] : NaN,

@@ -936,7 +936,7 @@ function _deck_time_switch_report_current_values!(
     return current_values
 end
 
-function _deck_time_switch_report_current_values(
+function _deck_time_switch_report_values(
     boundary_run,
     voltage::AbstractVector{<:Real},
     time_s::Real,
@@ -993,7 +993,11 @@ function _deck_time_switch_report_current_values(
         grounded_current === nothing && continue
         current_values[index] = grounded_current
     end
-    return current_values
+    return (; closed_flags, conductance_values, voltage_differences, current_values)
+end
+
+function _deck_time_switch_report_current_values(boundary_run, voltage, time_s)
+    return _deck_time_switch_report_values(boundary_run, voltage, time_s).current_values
 end
 
 function _deck_time_switch_final_power_values(final_voltage_values::Vector{Float64},
