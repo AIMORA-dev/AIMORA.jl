@@ -2199,6 +2199,11 @@ deck_over5_switch_to_node_indices(result::DeckParseResult) =
 deck_over5_switch_layout_kinds(result::DeckParseResult) =
     Symbol[row.layout_kind for row in deck_over5_switch_rows(result)]
 
+function deck_fixed_statistics_close_target(result::DeckParseResult)
+    index = findfirst(card -> card.kind == :fixed_statistics_close_target, result.control_cards)
+    return index === nothing ? nothing : Symbol(only(result.control_cards[index].tokens))
+end
+
 function deck_fixed_statistics_close_dependencies(result::DeckParseResult)
     return Dict{Symbol,Symbol}(
         Symbol(card.tokens[1]) => Symbol(card.tokens[2])

@@ -362,12 +362,17 @@ function _fixed_statistics_timing_rules(parsed, options)
     elseif any(row -> row.random_opening_standard_deviation_s > 0.0, rows)
         throw(ArgumentError("fixed STATISTICS sampling does not combine random opens with closes"))
     end
+    target = DeckParser.deck_fixed_statistics_close_target(parsed)
+    target_center = target === nothing ? nothing :
+        only(row.raw_close_time_s for row in rows if row.name == target)
     rules = EMTSwitchTimingRule[]
     for row in rows
         uppercase(row.closed_marker * row.marker_text) == "STATISTICS" || continue
         opening = row.layout_kind === :statistical_current_margin_opening
         event = opening ? :open : :close
-        center = if opening
+        center = if target_center !== nothing
+            target_center
+        elseif opening
             row.open_time_s
         elseif row.layout_kind === :statistical_dependent_close
             row.raw_close_time_s

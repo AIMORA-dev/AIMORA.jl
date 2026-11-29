@@ -1344,6 +1344,7 @@ function parse_deck_lines(
             "fixed STATISTICS", "declared opening requires a single independent type-0 switch",
         ))
     end
+    _resolve_fixed_statistics_target!(result)
     validate_coupled_phase_pi_section_rows!(result)
     validate_cascaded_pi_requests!(result)
     validate_steady_state_frequency_networks!(result)
@@ -1352,6 +1353,26 @@ function parse_deck_lines(
     validate_over16_branch_current_outputs!(result)
     validate_over16_branch_power_outputs!(result)
     return result
+end
+
+function _resolve_fixed_statistics_target!(result::DeckParseResult)
+    targets = filter(card -> card.kind == :fixed_statistics_close_target, result.control_cards)
+    isempty(targets) && return
+    if length(targets) != 1 || any(
+        row -> row.layout_kind in (:statistical_dependent_close, :statistical_current_margin_opening),
+        result.over5_switch_rows,
+    )
+        add_issue!(result.validation, invalid_value("fixed STATISTICS",
+            "TARGET requires one selected switch and independent statistical closes"))
+        return
+    end
+    target = Symbol(only(only(targets).tokens))
+    center = only(row.raw_close_time_s for row in result.over5_switch_rows if row.name == target)
+    for row in result.over5_switch_rows
+        row.closed_marker * row.marker_text == "STATISTICS" || continue
+        index = findfirst(==(row.name), result.element_names)
+        (result.elements[index]::TimeSwitch).close_time_s = center
+    end
 end
 
 function _fixed_column_c_capacitance_card(line::AbstractString)::Bool

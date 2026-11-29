@@ -88,6 +88,7 @@ function push_bpa_fixed_switch_time_row!(
     systematic_target::Bool=false,
     statistical_close::Bool=false,
     statistical_open::Bool=false,
+    statistical_target::Bool=false,
     statistical_parent_switch::Union{Nothing,Symbol}=nothing,
     statistical_parent_close_time_s::Float64=0.0,
 )::Bool
@@ -197,6 +198,10 @@ function push_bpa_fixed_switch_time_row!(
                     systematic_target,
                 ),
             )
+            if statistical_target
+                record_control_card!(result, :fixed_statistics_close_target,
+                    [String(result.element_names[end])], line_no)
+            end
             if statistical_parent_switch !== nothing
                 record_control_card!(result, :fixed_statistics_close_dependency,
                     [String(result.element_names[end]), String(statistical_parent_switch)], line_no)
@@ -754,6 +759,7 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
     statistical_close = haskey(result.card_counts, :fixed_statistics_sampling) &&
         uppercase(closed_text * marker_text) == "STATISTICS"
     statistical_open = false
+    statistical_target = false
     statistical_parent_switch = nothing
     statistical_parent_close_time_s = 0.0
     if statistical_close
@@ -783,6 +789,12 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
             random_opening_standard_deviation = open_time
             statistical_open = true
             statistical_close = false
+        elseif valid_times && endpoint_reference == "TARGET" && iszero(open_option) &&
+               sandnm_no_phase && any(
+                   card -> card.kind == :fixed_statistics_sampling && card.tokens[1] == "1",
+                   result.control_cards,
+               )
+            statistical_target = true
         elseif valid_times && !independent && iszero(open_option) && sandnm_no_phase &&
                any(card -> card.kind == :fixed_statistics_sampling && card.tokens[1] == "1",
                    result.control_cards)
@@ -876,9 +888,11 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
         systematic_target = systematic_target,
         statistical_close = statistical_close,
         statistical_open = statistical_open,
+        statistical_target = statistical_target,
         statistical_parent_switch = statistical_parent_switch,
         statistical_parent_close_time_s = statistical_parent_close_time_s,
         switch_layout_kind = statistical_open ? :statistical_current_margin_opening :
+            statistical_target ? :statistical_target_close :
             statistical_parent_switch === nothing ? :fixed_field : :statistical_dependent_close,
         output_code = output_code,
         critical_current_a = critical_current,

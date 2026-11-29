@@ -1906,12 +1906,11 @@ function _prepare_dynamic_deck_runtime(
         merge_deck_owned_step_configs && plan.source_row_count > 0
     deck_owned_over16_source_card_config =
         deck_owned_over5a_source_config && plan.source_card_row_count > 0
-    # The statistical dependency schedule already owns each absolute command.
-    # Use the context's delayed time-switch stamps, as in ordinary EMT execution.
-    dependent_statistical_switches = :statistical_dependent_close in plan.over5_switch_layout_kinds
+    # Resolved statistical commands use the same delayed context stamps in
+    # prepared and ordinary EMT execution.
     deck_owned_time_switch_sparse_config =
         merge_deck_owned_step_configs && plan.switch_count > 0 &&
-        !current_zero_switching && !dependent_statistical_switches
+        !current_zero_switching && !_deck_uses_resolved_statistical_switch_times(plan)
     deck_owned_saturated_transformer_current_config =
         merge_deck_owned_step_configs && saturated_transformer_current_config !== nothing
     deck_owned_nonlinear_current_config =
