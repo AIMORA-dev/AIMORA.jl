@@ -3,7 +3,8 @@
     parse_deck_file(path; sample_fixed_statistics=false)
 
 Opt in to reproducible sampling of supported fixed-card STATISTICS closures.
-Use the parsed case with `run_deck_emt_ensemble` and an explicit seed.
+Use the parsed case with `run_deck_emt_ensemble` and an explicit seed. A negative
+fixed-card XMAXMX selects the historical SANDNM table supplied to the ensemble.
 """
 function parse_deck_file(path::AbstractString; sample_fixed_statistics::Bool=false)
     return parse_deck_lines(
@@ -820,8 +821,9 @@ function parse_deck_lines(
                     add_issue!(result.validation, invalid_value("line $line_no",
                         "SYSTEMATIC ITEST must be 0 or 1"))
                 end
-            elseif sample_fixed_statistics &&
-                   deck_output_schedule_options(result).energization_count > 0
+            elseif deck_output_schedule_options(result).energization_count > 0 &&
+                   (sample_fixed_statistics ||
+                    something(fixed_float_value(fixed_image(line), 33, 40), 0.0) < 0.0)
                 record_fixed_statistics_sampling!(result, line, line_no)
             else
                 parse_fixed_card_miscellaneous_control!(result, tokens, line_no)
@@ -1579,14 +1581,15 @@ function record_fixed_statistics_sampling!(result, line, line_no)
     sigmax = fixed_float_or_default!(result, image, line_no, 65, 72, "STATISTICS SIGMAX", 0.0)
     all(!isnothing, (isw, itest, idist, increment, maximum, sigmax)) || return
     if !(isw in (0, 1) && itest == 1 && idist in (0, 1) &&
-         all(x -> isfinite(x) && x >= 0, (increment, maximum, sigmax)))
+         isfinite(maximum) && all(x -> isfinite(x) && x >= 0, (increment, sigmax)))
         add_issue!(result.validation, invalid_value("line $line_no",
-            "fixed STATISTICS sampling requires ISW=0 or 1, ITEST=1, IDIST=0 or 1 and nonnegative AINCR, XMAXMX and SIGMAX"))
+            "fixed STATISTICS sampling requires ISW=0 or 1, ITEST=1, IDIST=0 or 1 finite XMAXMX and nonnegative AINCR and SIGMAX"))
         return
     end
     record_fixed_statistics_bins!(result, line, line_no)
-    return record_control_card!(result, :fixed_statistics_sampling,
-        [string(idist), string(iszero(sigmax) ? 4.0 : sigmax)], line_no)
+    fields = [string(idist), string(iszero(sigmax) ? 4.0 : sigmax)]
+    maximum < 0.0 && push!(fields, "SANDNM")
+    return record_control_card!(result, :fixed_statistics_sampling, fields, line_no)
 end
 
 function record_fixed_statistics_bins!(result, line, line_no)

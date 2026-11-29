@@ -339,8 +339,12 @@ end
 function _fixed_statistics_sampling_options(parsed::DeckParser.DeckParseResult)
     index = findfirst(card -> card.kind == :fixed_statistics_sampling, parsed.control_cards)
     index === nothing && return nothing
-    mode, limit = parsed.control_cards[index].tokens
-    return (mode = mode == "1" ? :uniform : :normal, clip_sigma = parse(Float64, limit))
+    fields = parsed.control_cards[index].tokens
+    return (
+        mode = fields[1] == "1" ? :uniform : :normal,
+        clip_sigma = parse(Float64, fields[2]),
+        sandnm = length(fields) == 3 && fields[3] == "SANDNM",
+    )
 end
 
 function _fixed_statistics_timing_rules(parsed, options)
@@ -352,7 +356,11 @@ function _fixed_statistics_timing_rules(parsed, options)
         uppercase(row.closed_marker * row.marker_text) == "STATISTICS" || continue
         sigma = row.raw_open_time_s
         spread = options.mode == :uniform ? sqrt(3.0) * sigma : sigma
-        support = options.mode == :uniform ? spread : options.clip_sigma * sigma
+        support = if options.mode == :uniform
+            options.sandnm ? 1.732050808f0 * sigma : spread
+        else
+            options.clip_sigma * sigma
+        end
         row.close_time_s >= support ||
             throw(ArgumentError("fixed STATISTICS close support reaches negative time for $(row.name)"))
         push!(rules, EMTSwitchTimingRule(row.name, :close; mode = options.mode,
@@ -367,6 +375,10 @@ function _fixed_statistics_normal_quantile(rng, clip_sigma)
     while u == 0.0 || u == 1.0
         u = rand(rng)
     end
+    return _fixed_statistics_normal_quantile(u, clip_sigma)
+end
+
+function _fixed_statistics_normal_quantile(u::Float64, clip_sigma)
     tail = min(u, 1.0 - u)
     h = sqrt(log(inv(tail * tail)))
     numerator = 2.515517f0 + h * (0.802853f0 + h * 0.010328f0)
@@ -394,10 +406,40 @@ function _fixed_statistics_schedules(parsed, options, count, seed)
     return schedules
 end
 
+# Digest of the 100 single-precision values, in table order and network byte order.
+const _BPA_SANDNM_DIGEST = "5263c179fc5338a9ef7ee9082052165ac6ef0d4078e0b4efa4348ee95573c6ab"
+
+function _bpa_sandnm_schedules(parsed, options, count, table)
+    rules = _fixed_statistics_timing_rules(parsed, options)
+    table === nothing && throw(ArgumentError(
+        "negative STATISTICS XMAXMX requires the historical bpa_sandnm_table input",
+    ))
+    words = [hton(reinterpret(UInt32, value)) for value in table]
+    bytes2hex(sha256(reinterpret(UInt8, words))) == _BPA_SANDNM_DIGEST ||
+        throw(ArgumentError("bpa_sandnm_table does not match the historical SANDNM data"))
+
+    # OVER12 seeds at the first entry of each total-switch stride. The seed
+    # return is discarded, and only the participating switches draw thereafter.
+    switch_count = length(DeckParser.deck_over5_switch_rows(parsed))
+    names = [rule.switch_name for rule in rules]
+    events = fill(:close, length(rules))
+    return map(1:count) do index
+        offset = mod(index - 1, 100) * mod(switch_count, 100)
+        times = map(enumerate(rules)) do (ordinal, rule)
+            u = Float64(table[mod1(offset + 1 + ordinal, length(table))])
+            deviation = options.mode == :uniform ? 2.0 * u - 1.0 :
+                _fixed_statistics_normal_quantile(u, options.clip_sigma)
+            return something(rule.center_time_s) + rule.spread_s * deviation
+        end
+        return EMTSwitchEventSchedule(index, copy(names), copy(events), times, true)
+    end
+end
+
 function emt_switch_schedules(
     parsed::DeckParser.DeckParseResult;
     energization_count::Union{Nothing,Integer} = nothing,
     seed::Integer = 0,
+    bpa_sandnm_table::Union{Nothing,NTuple{100,Float32}} = nothing,
     timing_rules::AbstractVector{EMTSwitchTimingRule} =
         EMTSwitchTimingRule[],
 )
@@ -419,7 +461,9 @@ function emt_switch_schedules(
     if options !== nothing
         isempty(timing_rules) || throw(ArgumentError("fixed STATISTICS timing rules cannot be overridden"))
         run_count == deck_count || throw(ArgumentError("fixed STATISTICS sampling requires the deck run count"))
-        return _fixed_statistics_schedules(parsed, options, run_count, seed)
+        return options.sandnm ?
+            _bpa_sandnm_schedules(parsed, options, run_count, bpa_sandnm_table) :
+            _fixed_statistics_schedules(parsed, options, run_count, seed)
     end
     rules = isempty(timing_rules) ?
         _ensemble_default_timing_rules(parsed) :
@@ -722,6 +766,7 @@ function run_deck_emt_ensemble(
     parsed::DeckParser.DeckParseResult;
     energization_count::Union{Nothing,Integer} = nothing,
     seed::Integer = 0,
+    bpa_sandnm_table::Union{Nothing,NTuple{100,Float32}} = nothing,
     timing_rules::AbstractVector{EMTSwitchTimingRule} =
         EMTSwitchTimingRule[],
     schedules::Union{Nothing,AbstractVector{EMTSwitchEventSchedule}} = nothing,
@@ -743,6 +788,7 @@ function run_deck_emt_ensemble(
             parsed;
             energization_count,
             seed,
+            bpa_sandnm_table,
             timing_rules,
         ) :
         collect(schedules)
