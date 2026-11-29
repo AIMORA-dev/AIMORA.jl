@@ -2314,7 +2314,9 @@ function _deck_current_zero_sparse_node_group_config(
     plan::DeckOVER16BoundaryPlan,
     context::EMTStepContext,
 )
-    plan.switch_count == 0 && return NamedTuple()
+    if plan.switch_count == 0 || :statistical_dependent_close in plan.over5_switch_layout_kinds
+        return NamedTuple()
+    end
     closed_mask = falses(plan.switch_count)
     for row in 1:plan.switch_count
         element_index = findfirst(==(plan.switch_names[row]), context.element_names)

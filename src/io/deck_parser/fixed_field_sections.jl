@@ -88,6 +88,7 @@ function push_bpa_fixed_switch_time_row!(
     systematic_target::Bool=false,
     statistical_close::Bool=false,
     statistical_open::Bool=false,
+    statistical_parent_switch::Union{Nothing,Symbol}=nothing,
 )::Bool
     if switch_type ∉ (0, 76)
         blocker = switch_type in (11, 12, 13) ?
@@ -194,6 +195,10 @@ function push_bpa_fixed_switch_time_row!(
                     systematic_target,
                 ),
             )
+            if statistical_parent_switch !== nothing
+                record_control_card!(result, :fixed_statistics_close_dependency,
+                    [String(result.element_names[end]), String(statistical_parent_switch)], line_no)
+            end
         end
     end
     return true
@@ -747,18 +752,22 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
     statistical_close = haskey(result.card_counts, :fixed_statistics_sampling) &&
         uppercase(closed_text * marker_text) == "STATISTICS"
     statistical_open = false
+    statistical_parent_switch = nothing
     if statistical_close
         open_option = fixed_float_or_default!(
             result, image, line_no, 45, 54, "STATISTICS opening option", 0.0,
         )
         open_option === nothing && return true
-        independent = switch_type == 0 && isempty(fixed_field(image, 65, 76)) &&
-            isfinite(close_time) && close_time >= 0.0 && isfinite(open_time) && open_time >= 0.0
-        if open_option == 3333.0 && independent && any(
+        valid_times = switch_type == 0 && isfinite(close_time) && close_time >= 0.0 &&
+            isfinite(open_time) && open_time >= 0.0
+        endpoint_reference = fixed_field(image, 65, 76)
+        independent = isempty(endpoint_reference)
+        sandnm_no_phase = any(
             card -> card.kind == :fixed_statistics_sampling &&
                 length(card.tokens) == 3 && card.tokens[3] == "SANDNM",
             result.control_cards,
         )
+        if open_option == 3333.0 && valid_times && independent && sandnm_no_phase
             critical_current = fixed_float_or_default!(
                 result, image, line_no, 35, 44, "STATISTICS opening current margin", 0.0,
             )
@@ -771,7 +780,23 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
             random_opening_standard_deviation = open_time
             statistical_open = true
             statistical_close = false
-        elseif !(independent && iszero(open_option))
+        elseif valid_times && !independent && iszero(open_option) && sandnm_no_phase &&
+               any(card -> card.kind == :fixed_statistics_sampling && card.tokens[1] == "1",
+                   result.control_cards)
+            parent_from = Symbol(uppercase(fixed_field(image, 65, 70)))
+            parent_to = Symbol(uppercase(fixed_field(image, 71, 76)))
+            parents = filter(row -> row.from_node == parent_from && row.to_node == parent_to,
+                result.over5_switch_rows)
+            if (parent_from, parent_to) == (Symbol(uppercase(from_node)), Symbol(uppercase(to_node))) ||
+               length(parents) != 1 || only(parents).switch_type != 0 ||
+               only(parents).layout_kind === :statistical_current_margin_opening ||
+               only(parents).closed_marker * only(parents).marker_text != "STATISTICS"
+                add_issue!(result.validation, invalid_value("line $line_no",
+                    "dependent STATISTICS close requires an unambiguous earlier statistical close endpoint pair"))
+                return true
+            end
+            statistical_parent_switch = only(parents).name
+        elseif !(valid_times && independent && iszero(open_option))
             add_issue!(result.validation, invalid_value("line $line_no",
                 "fixed STATISTICS requires an independent type-0 close or an admitted 3333 opening"))
             return true
@@ -841,7 +866,9 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
         systematic_target = systematic_target,
         statistical_close = statistical_close,
         statistical_open = statistical_open,
-        switch_layout_kind = statistical_open ? :statistical_current_margin_opening : :fixed_field,
+        statistical_parent_switch = statistical_parent_switch,
+        switch_layout_kind = statistical_open ? :statistical_current_margin_opening :
+            statistical_parent_switch === nothing ? :fixed_field : :statistical_dependent_close,
         output_code = output_code,
         critical_current_a = critical_current,
         random_opening_standard_deviation_s =

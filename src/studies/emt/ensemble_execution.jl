@@ -436,6 +436,12 @@ function _bpa_sandnm_schedules(parsed, options, count, table)
     switch_count = length(DeckParser.deck_over5_switch_rows(parsed))
     names = [rule.switch_name for rule in rules]
     events = [rule.event for rule in rules]
+    parent_by_switch = DeckParser.deck_fixed_statistics_close_dependencies(parsed)
+    parent_indices = map(names) do name
+        parent = get(parent_by_switch, name, nothing)
+        return parent === nothing ? 0 : findfirst(==(parent), names)::Int
+    end
+    dt_s = any(!iszero, parent_indices) ? deck_fixed_step_horizon(parsed).dt_s : 0.0
     phase = options.phase
     linear_bias = any(row -> row.request_kind == :linear_bias_usage, parsed.study_option_request_rows)
     if phase !== nothing &&
@@ -454,11 +460,22 @@ function _bpa_sandnm_schedules(parsed, options, count, table)
             angle = minimum_deg + fraction * extent_deg
             (angle, angle / (360.0 * frequency_hz), Int(!linear_bias))
         end
-        times = map(enumerate(rules)) do (ordinal, rule)
+        times = Float64[]
+        for (ordinal, rule) in enumerate(rules)
             u = Float64(table[mod1(offset + 1 + phase_draws + ordinal, length(table))])
             deviation = options.mode == :uniform ? 2.0 * u - 1.0 :
                 _fixed_statistics_normal_quantile(u, options.clip_sigma)
-            return something(rule.center_time_s) + rule.spread_s * deviation + delay_s
+            local_time = something(rule.center_time_s) + rule.spread_s * deviation
+            parent = parent_indices[ordinal]
+            if parent == 0
+                push!(times, local_time + delay_s)
+            else
+                command = times[parent] + local_time
+                command >= dt_s || throw(ArgumentError(
+                    "dependent STATISTICS close below DELTAT requires historical redraw",
+                ))
+                push!(times, command)
+            end
         end
         return EMTSwitchEventSchedule(index, copy(names), copy(events), times, true, angle_deg)
     end

@@ -737,9 +737,20 @@ function _deck_closed_switch_grounded_path_current(
     boundary_run,
     switch_index::Int,
     voltage::AbstractVector{<:Real},
+    closed_flags::AbstractVector{Int},
 )
     from_node = boundary_run.deck_time_switch_from_node_indices[switch_index]
     to_node = boundary_run.deck_time_switch_to_node_indices[switch_index]
+    # A local grounded branch cannot represent the full current in a switch chain.
+    for other in eachindex(closed_flags)
+        (other == switch_index || iszero(closed_flags[other])) && continue
+        other_from = boundary_run.deck_time_switch_from_node_indices[other]
+        other_to = boundary_run.deck_time_switch_to_node_indices[other]
+        if (from_node != 0 && (from_node == other_from || from_node == other_to)) ||
+           (to_node != 0 && (to_node == other_from || to_node == other_to))
+            return nothing
+        end
+    end
     to_ground_current =
         _deck_switch_grounded_conductance_current(boundary_run, to_node, voltage)
     to_ground_current !== nothing && return to_ground_current
@@ -918,6 +929,7 @@ function _deck_time_switch_report_current_values!(
                     context,
                     index,
                     voltage,
+                    closed_flags,
                 )
                 grounded_current === nothing ||
                     (current_values[index] = grounded_current)
@@ -929,6 +941,7 @@ function _deck_time_switch_report_current_values!(
             context,
             index,
             voltage,
+            closed_flags,
         )
         grounded_current === nothing ||
             (current_values[index] = grounded_current)
@@ -981,6 +994,7 @@ function _deck_time_switch_report_values(
                     boundary_run,
                     index,
                     voltage_values,
+                    closed_flags,
                 )
                 grounded_current === nothing ||
                     (current_values[index] = grounded_current)
@@ -989,7 +1003,7 @@ function _deck_time_switch_report_values(
         end
         closed_flags[index] == 1 || continue
         grounded_current =
-            _deck_closed_switch_grounded_path_current(boundary_run, index, voltage_values)
+            _deck_closed_switch_grounded_path_current(boundary_run, index, voltage_values, closed_flags)
         grounded_current === nothing && continue
         current_values[index] = grounded_current
     end

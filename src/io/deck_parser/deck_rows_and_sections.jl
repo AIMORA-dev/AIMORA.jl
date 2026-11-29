@@ -2199,6 +2199,13 @@ deck_over5_switch_to_node_indices(result::DeckParseResult) =
 deck_over5_switch_layout_kinds(result::DeckParseResult) =
     Symbol[row.layout_kind for row in deck_over5_switch_rows(result)]
 
+function deck_fixed_statistics_close_dependencies(result::DeckParseResult)
+    return Dict{Symbol,Symbol}(
+        Symbol(card.tokens[1]) => Symbol(card.tokens[2])
+        for card in result.control_cards if card.kind == :fixed_statistics_close_dependency
+    )
+end
+
 deck_over5_switch_raw_close_time_s_values(result::DeckParseResult) =
     Float64[row.raw_close_time_s for row in deck_over5_switch_rows(result)]
 
