@@ -890,21 +890,29 @@ function _fixed_peak_current_distributions(parsed, output_names, runs)
     requests = filter(card -> card.kind == :fixed_current_statistics_request, parsed.control_cards)
     isempty(requests) && return distributions
     increment, limit = _fixed_peak_distribution_limits(parsed)
-    rows = DeckParser.deck_over5_switch_rows(parsed)
+    switch_rows = DeckParser.deck_over5_switch_rows(parsed)
+    branch_rows = DeckParser.deck_over2_branch_rows(parsed)
     for request in requests
         base = parse(Float64, request.tokens[1])
         endpoints = Symbol.(request.tokens[2:end])
         branches = [(endpoints[i], endpoints[i + 1]) for i in 1:2:length(endpoints)]
         peaks = Vector{Float64}[]
         for branch in branches
-            matches = findall(row -> (row.from_node, row.to_node) == branch, rows)
-            length(matches) == 1 || throw(ArgumentError(
-                "statistics current branch $branch requires an unambiguous switch endpoint pair",
+            switches = filter(row -> (row.from_node, row.to_node) == branch, switch_rows)
+            branches_at_pair = filter(row -> (row.from_node, row.to_node) == branch, branch_rows)
+            length(switches) + length(branches_at_pair) == 1 || throw(ArgumentError(
+                "statistics current branch $branch requires an unambiguous oriented endpoint pair",
             ))
-            names = _deck_switch_current_report_names([rows[only(matches)].name], [1])
-            channel = findfirst(==(only(names)), output_names)
+            if isempty(switches)
+                name = only(branches_at_pair).name
+                branch_outputs = filter(output -> output.branch == name, parsed.over16_branch_current_outputs)
+                channel_name = length(branch_outputs) == 1 ? only(branch_outputs).name : nothing
+            else
+                channel_name = only(_deck_switch_current_report_names([only(switches).name], [1]))
+            end
+            channel = findfirst(==(channel_name), output_names)
             channel === nothing && throw(ArgumentError(
-                "statistics current branch $branch requires a switch current output request",
+                "statistics current branch $branch requires an unambiguous branch current output request",
             ))
             samples = map(runs) do run
                 upper = run.output_maximum_values[channel]
