@@ -131,6 +131,9 @@ function _deck_has_started_sinusoidal_voltage_sources(parsed::DeckParser.DeckPar
                sources)
 end
 
+_deck_has_coupled_lumped_impedance(parsed::DeckParser.DeckParseResult) =
+    any(row -> row.line_kind === :mutual_source_equivalent, parsed.coupled_line_rows)
+
 function _deck_uses_coupled_ac_history_startup(parsed::DeckParser.DeckParseResult)
     return _deck_has_started_sinusoidal_voltage_sources(parsed) &&
            isempty(parsed.control_system_source_rows) &&
@@ -227,6 +230,10 @@ function _deck_bpa_initial_sample(
         if (!isempty(parsed.coupled_phase_pi_section_rows) || !isempty(parsed.coupled_line_rows)) &&
            _deck_has_branch_initial_history(parsed)
             return _deck_node_voltage_initial_sample(parsed)
+        end
+        if _deck_has_coupled_lumped_impedance(parsed)
+            sample = _deck_node_voltage_initial_sample(parsed)
+            return sample === nothing ? _deck_zero_initial_voltage_sample(parsed) : sample
         end
         return nothing
     end
@@ -484,6 +491,7 @@ function _run_deck_emt(
         fixed_voltage_source_runtime ||
         switched_nonlinear_dynamic_runtime ||
         control_system_feedback_runtime ||
+        (time_horizon == :deck && runtime_t_end_s > 0.0 && _deck_has_coupled_lumped_impedance(parsed)) ||
         (runtime_t_end_s > 0.0 && !isempty(parsed.coupled_phase_pi_section_rows)) ||
         (time_horizon == :deck && initial_voltage_source == :none &&
          (_deck_uses_scalar_reactive_ac_startup(parsed) || _deck_uses_coupled_ac_history_startup(parsed))) ||
