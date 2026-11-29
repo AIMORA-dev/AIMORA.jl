@@ -78,7 +78,11 @@ struct EMTSwitchEventSchedule
     events::Vector{Symbol}
     event_times_s::Vector{Float64}
     dependency_invariants_passed::Bool
+    reference_angle_deg::Float64
 end
+
+EMTSwitchEventSchedule(index, names, events, times, checked) =
+    EMTSwitchEventSchedule(index, names, events, times, checked, 0.0)
 
 struct EMTDistributionFit
     distribution::Symbol
@@ -343,7 +347,8 @@ function _fixed_statistics_sampling_options(parsed::DeckParser.DeckParseResult)
     return (
         mode = fields[1] == "1" ? :uniform : :normal,
         clip_sigma = parse(Float64, fields[2]),
-        sandnm = length(fields) == 3 && fields[3] == "SANDNM",
+        sandnm = length(fields) >= 3 && fields[3] == "SANDNM",
+        phase = length(fields) == 6 ? Tuple(parse.(Float64, fields[4:6])) : nothing,
     )
 end
 
@@ -423,15 +428,31 @@ function _bpa_sandnm_schedules(parsed, options, count, table)
     switch_count = length(DeckParser.deck_over5_switch_rows(parsed))
     names = [rule.switch_name for rule in rules]
     events = fill(:close, length(rules))
+    phase = options.phase
+    linear_bias = any(row -> row.request_kind == :linear_bias_usage, parsed.study_option_request_rows)
+    if phase !== nothing &&
+       (!isempty(DeckParser.deck_synchronous_machine_terminal_voltage_rows(parsed)) ||
+        !isempty(parsed.universal_machine_definition_rows))
+        throw(ArgumentError("historical STATISTICS phase with machine-selected frequency is unsupported"))
+    end
     return map(1:count) do index
         offset = mod(index - 1, 100) * mod(switch_count, 100)
+        angle_deg, delay_s, phase_draws = if phase === nothing
+            (0.0, 0.0, 0)
+        else
+            minimum_deg, extent_deg, frequency_hz = phase
+            fraction = linear_bias ? index / count :
+                Float64(table[mod1(offset + 2, length(table))])
+            angle = minimum_deg + fraction * extent_deg
+            (angle, angle / (360.0 * frequency_hz), Int(!linear_bias))
+        end
         times = map(enumerate(rules)) do (ordinal, rule)
-            u = Float64(table[mod1(offset + 1 + ordinal, length(table))])
+            u = Float64(table[mod1(offset + 1 + phase_draws + ordinal, length(table))])
             deviation = options.mode == :uniform ? 2.0 * u - 1.0 :
                 _fixed_statistics_normal_quantile(u, options.clip_sigma)
-            return something(rule.center_time_s) + rule.spread_s * deviation
+            return something(rule.center_time_s) + rule.spread_s * deviation + delay_s
         end
-        return EMTSwitchEventSchedule(index, copy(names), copy(events), times, true)
+        return EMTSwitchEventSchedule(index, copy(names), copy(events), times, true, angle_deg)
     end
 end
 
@@ -747,6 +768,10 @@ function _ensemble_replay_signature(
 )
     hash_value = UInt64(0xcbf29ce484222325)
     for schedule in schedules
+        if !iszero(schedule.reference_angle_deg)
+            hash_value = (hash_value ⊻ reinterpret(UInt64, schedule.reference_angle_deg)) *
+                UInt64(0x100000001b3)
+        end
         for index in eachindex(schedule.switch_names)
             for byte in codeunits(String(schedule.switch_names[index]))
                 hash_value = (hash_value ⊻ UInt64(byte)) * UInt64(0x100000001b3)
