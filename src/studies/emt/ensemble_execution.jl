@@ -437,6 +437,21 @@ const _BPA_SANDNM_DIGEST = "5263c179fc5338a9ef7ee9082052165ac6ef0d4078e0b4efa434
 
 function _bpa_sandnm_schedules(parsed, options, count, table)
     rules = _fixed_statistics_timing_rules(parsed, options)
+    parent_by_switch = DeckParser.deck_fixed_statistics_close_dependencies(parsed)
+    if count > 1 && options.mode === :uniform && isempty(parent_by_switch) &&
+       all(rule -> rule.event === :close, rules)
+        horizon = deck_fixed_step_horizon(parsed)
+        # OVER5 compares the earliest supported close against the OVER1
+        # stop boundary before applying any sampled phase delay.
+        stop_boundary_s = horizon.requested_t_end_s - horizon.dt_s / 2
+        earliest_close_s = minimum(
+            something(rule.center_time_s) - 1.732050808f0 / sqrt(3.0) * rule.spread_s
+            for rule in rules
+        )
+        earliest_close_s < stop_boundary_s || throw(ArgumentError(
+            "historical STATISTICS closing support starts at or after the stop boundary",
+        ))
+    end
     table === nothing && throw(ArgumentError(
         "negative STATISTICS XMAXMX requires the historical bpa_sandnm_table input",
     ))
@@ -449,7 +464,6 @@ function _bpa_sandnm_schedules(parsed, options, count, table)
     switch_count = length(DeckParser.deck_over5_switch_rows(parsed))
     names = [rule.switch_name for rule in rules]
     events = [rule.event for rule in rules]
-    parent_by_switch = DeckParser.deck_fixed_statistics_close_dependencies(parsed)
     parent_indices = map(names) do name
         parent = get(parent_by_switch, name, nothing)
         return parent === nothing ? 0 : findfirst(==(parent), names)::Int
