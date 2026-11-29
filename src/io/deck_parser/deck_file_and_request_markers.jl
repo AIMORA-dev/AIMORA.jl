@@ -140,8 +140,7 @@ function parse_deck_lines(
     statistics_output_line = 0
     for (line_no, line) in deck_logical_records!(result, lines)
         tokens = deck_tokens(line)
-        if !isempty(statistics_output_cards) && !isempty(tokens) &&
-           normalized_deck_token(tokens[1]) == "begin"
+        if !isempty(statistics_output_cards) && begin_new_data_case_card(tokens)
             add_issue!(result.validation, missing_data(
                 "line $statistics_output_line", "expected a final STATISTICS output continuation card",
             ))
@@ -757,7 +756,9 @@ function parse_deck_lines(
             fixed_card_kc_lee_transform_active = false
             continue
         end
-        if active_section == :blank_statistics
+        if active_section == :blank_statistics && begin_new_data_case_card(tokens)
+            active_section = nothing
+        elseif active_section == :blank_statistics
             isempty(statistics_output_cards) && (statistics_output_line = line_no)
             image = fixed_image(line)
             push!(statistics_output_cards, image)
@@ -1670,7 +1671,10 @@ function parse_fixed_statistics_output_request!(result, images::Vector{String}, 
             "statistics output requires option 0 with named nodes or options -1 through -4 with named branch endpoint pairs"))
         return
     end
-    isempty(nodes) && return
+    if isempty(nodes)
+        record_card!(result, :fixed_empty_statistics_request)
+        return
+    end
     record_control_card!(result, :fixed_voltage_statistics_request, [string(base); nodes], line_no)
 end
 

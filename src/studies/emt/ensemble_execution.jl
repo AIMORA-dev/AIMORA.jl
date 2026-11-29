@@ -899,15 +899,19 @@ function _peak_distribution_scale(options, requested_base, envelope)
     return minimum_magnitude, increment, maximum_magnitude
 end
 
-function _fixed_peak_voltage_distributions(parsed, node_names, runs)
+function _fixed_peak_voltage_distributions(parsed, node_names, runs; implicit::Bool = false)
     distributions = EMTPeakVoltageDistribution[]
-    requests = filter(card -> card.kind == :fixed_voltage_statistics_request, parsed.control_cards)
+    voltage_outputs = DeckParser.deck_over16_output_node_names(parsed)
+    requests = [
+        (parse(Float64, card.tokens[1]), Symbol.(card.tokens[2:end]))
+        for card in parsed.control_cards if card.kind === :fixed_voltage_statistics_request
+    ]
+    if implicit && !isempty(voltage_outputs)
+        push!(requests, (1.0, unique(voltage_outputs)))
+    end
     isempty(requests) && return distributions
     options = _fixed_peak_distribution_limits(parsed)
-    voltage_outputs = DeckParser.deck_over16_output_node_names(parsed)
-    for request in requests
-        base = parse(Float64, request.tokens[1])
-        nodes = Symbol.(request.tokens[2:end])
+    for (base, nodes) in requests
         peaks = Vector{Float64}[]
         for node in nodes
             node in voltage_outputs || throw(ArgumentError("statistics voltage node $node requires a node voltage output request"))
@@ -934,6 +938,37 @@ function _fixed_peak_voltage_distributions(parsed, node_names, runs)
     return distributions
 end
 
+function _append_branch_peak_distributions!(
+    distributions, quantity, branches, channels, runs, requested_base, options,
+)
+    peaks = Vector{Float64}[]
+    function distribution(selected, samples, envelope)
+        base, increment, maximum_magnitude = _peak_distribution_scale(options, requested_base, envelope)
+        bins = _peak_distribution_bins(samples, base, increment, options.limit, quantity; maximum_magnitude)
+        if quantity in (:power, :energy)
+            unit = quantity === :power ? "W" : "J"
+            return EMTPeakPowerEnergyDistribution(selected, quantity, unit, base, samples, bins...)
+        elseif quantity === :current
+            return EMTPeakCurrentDistribution(selected, base, samples, bins...)
+        end
+        return EMTPeakVoltageDistribution(Symbol[], base, samples, bins..., selected)
+    end
+    for (branch, channel) in zip(branches, channels)
+        samples = map(runs) do run
+            upper = run.output_maximum_values[channel]
+            lower = run.output_minimum_values[channel]
+            abs(lower) > abs(upper) ? lower : upper
+        end
+        push!(peaks, samples)
+        push!(distributions, distribution([branch], samples, [samples]))
+    end
+    if length(branches) > 1
+        aggregate = reduce((left, right) -> map((x, y) -> abs(y) > abs(x) ? y : x, left, right), peaks)
+        push!(distributions, distribution(branches, aggregate, peaks))
+    end
+    return distributions
+end
+
 function _fixed_peak_branch_distributions(::Type{T}, quantity::Symbol, parsed, output_names, runs) where {T}
     distributions = T[]
     request_kind, output_requests = if quantity === :voltage
@@ -945,7 +980,6 @@ function _fixed_peak_branch_distributions(::Type{T}, quantity::Symbol, parsed, o
     else
         :fixed_energy_statistics_request, parsed.over16_branch_power_outputs
     end
-    power_or_energy = quantity in (:power, :energy)
     requests = filter(card -> card.kind == request_kind, parsed.control_cards)
     isempty(requests) && return distributions
     options = _fixed_peak_distribution_limits(parsed)
@@ -955,18 +989,7 @@ function _fixed_peak_branch_distributions(::Type{T}, quantity::Symbol, parsed, o
         requested_base = parse(Float64, request.tokens[1])
         endpoints = Symbol.(request.tokens[2:end])
         branches = [(endpoints[i], endpoints[i + 1]) for i in 1:2:length(endpoints)]
-        peaks = Vector{Float64}[]
-        function distribution(branches, samples, envelope)
-            base, increment, maximum_magnitude = _peak_distribution_scale(options, requested_base, envelope)
-            bins = _peak_distribution_bins(samples, base, increment, options.limit, quantity; maximum_magnitude)
-            if power_or_energy
-                unit = quantity === :power ? "W" : "J"
-                return EMTPeakPowerEnergyDistribution(branches, quantity, unit, base, samples, bins...)
-            elseif quantity === :current
-                return EMTPeakCurrentDistribution(branches, base, samples, bins...)
-            end
-            return EMTPeakVoltageDistribution(Symbol[], base, samples, bins..., branches)
-        end
+        channels = Int[]
         for branch in branches
             switches = filter(row -> (row.from_node, row.to_node) == branch, switch_rows)
             branches_at_pair = filter(row -> (row.from_node, row.to_node) == branch, branch_rows)
@@ -977,7 +1000,7 @@ function _fixed_peak_branch_distributions(::Type{T}, quantity::Symbol, parsed, o
                 name = only(branches_at_pair).name
                 branch_outputs = filter(output -> output.branch == name, output_requests)
                 channel_name = if length(branch_outputs) == 1
-                    power_or_energy ? Symbol("branch_", quantity, "_", name) : only(branch_outputs).name
+                    quantity in (:power, :energy) ? Symbol("branch_", quantity, "_", name) : only(branch_outputs).name
                 else
                     nothing
                 end
@@ -988,20 +1011,39 @@ function _fixed_peak_branch_distributions(::Type{T}, quantity::Symbol, parsed, o
             channel === nothing && throw(ArgumentError(
                 "statistics $quantity branch $branch requires an unambiguous branch $quantity output request",
             ))
-            samples = map(runs) do run
-                upper = run.output_maximum_values[channel]
-                lower = run.output_minimum_values[channel]
-                abs(lower) > abs(upper) ? lower : upper
-            end
-            push!(peaks, samples)
-            push!(distributions, distribution([branch], samples, [samples]))
+            push!(channels, channel)
         end
-        if length(branches) > 1
-            aggregate = reduce((left, right) -> map((x, y) -> abs(y) > abs(x) ? y : x, left, right), peaks)
-            push!(distributions, distribution(branches, aggregate, peaks))
-        end
+        _append_branch_peak_distributions!(
+            distributions, quantity, branches, channels, runs, requested_base, options,
+        )
     end
     return distributions
+end
+
+function _implicit_fixed_statistics_requested(parsed)
+    return haskey(parsed.card_counts, :fixed_card_statistics_section_end) &&
+        !any(kind -> haskey(parsed.card_counts, kind), (
+            :fixed_empty_statistics_request, :fixed_voltage_statistics_request,
+            :fixed_branch_voltage_statistics_request, :fixed_current_statistics_request,
+            :fixed_power_statistics_request, :fixed_energy_statistics_request,
+        ))
+end
+
+function _append_implicit_branch_statistics!(distributions, quantity, parsed, metadata, output_names, runs)
+    branch_quantity = Symbol("branch_", quantity)
+    channels = Int[]
+    branches = Tuple{Symbol,Symbol}[]
+    for (index, name) in enumerate(output_names)
+        row = get(metadata, name, nothing)
+        row === nothing && continue
+        row.quantity === branch_quantity || continue
+        push!(channels, index)
+        push!(branches, (Symbol(row.upper_name), isempty(row.lower_name) ? :ground : Symbol(row.lower_name)))
+    end
+    isempty(channels) && return distributions
+    return _append_branch_peak_distributions!(
+        distributions, quantity, branches, channels, runs, 1.0, _fixed_peak_distribution_limits(parsed),
+    )
 end
 
 function _ensemble_replay_signature(
@@ -1067,6 +1109,8 @@ function run_deck_emt_ensemble(
         schedule.energization_index == index ||
             throw(ArgumentError("EMT ensemble schedule indices must be consecutive"))
     end
+    implicit_statistics = _implicit_fixed_statistics_requested(parsed)
+    implicit_metadata = Dict{Symbol,DeckOutputChannelMetadata}()
     runs = EMTEnsembleRunResult[]
     node_names = Symbol[]
     output_names = Symbol[]
@@ -1078,6 +1122,9 @@ function run_deck_emt_ensemble(
         if isempty(node_names)
             node_names = copy(trace.node_names)
             output_names = copy(trace.output_channel_names)
+            if implicit_statistics
+                implicit_metadata = _deck_output_channel_metadata_by_name(parsed, trace)
+            end
         else
             node_names == trace.node_names &&
                 output_names == trace.output_channel_names ||
@@ -1132,6 +1179,27 @@ function run_deck_emt_ensemble(
         run -> run.terminal_state.physical_checks_passed,
         runs,
     )
+    voltage_distributions = vcat(
+        _fixed_peak_voltage_distributions(parsed, node_names, runs; implicit = implicit_statistics),
+        _fixed_peak_branch_distributions(EMTPeakVoltageDistribution, :voltage, parsed, output_names, runs),
+    )
+    current_distributions = _fixed_peak_branch_distributions(
+        EMTPeakCurrentDistribution, :current, parsed, output_names, runs,
+    )
+    power_energy_distributions = vcat(
+        _fixed_peak_branch_distributions(EMTPeakPowerEnergyDistribution, :power, parsed, output_names, runs),
+        _fixed_peak_branch_distributions(EMTPeakPowerEnergyDistribution, :energy, parsed, output_names, runs),
+    )
+    if implicit_statistics
+        for (distributions, quantity) in (
+            (voltage_distributions, :voltage), (current_distributions, :current),
+            (power_energy_distributions, :power), (power_energy_distributions, :energy),
+        )
+            _append_implicit_branch_statistics!(
+                distributions, quantity, parsed, implicit_metadata, output_names, runs,
+            )
+        end
+    end
     return EMTEnsembleResult(
         parsed.source,
         UInt64(seed),
@@ -1145,14 +1213,8 @@ function run_deck_emt_ensemble(
         extrema_checks,
         complete_path,
         dependency_checks && extrema_checks && complete_path,
-        vcat(
-            _fixed_peak_voltage_distributions(parsed, node_names, runs),
-            _fixed_peak_branch_distributions(EMTPeakVoltageDistribution, :voltage, parsed, output_names, runs),
-        ),
-        _fixed_peak_branch_distributions(EMTPeakCurrentDistribution, :current, parsed, output_names, runs),
-        vcat(
-            _fixed_peak_branch_distributions(EMTPeakPowerEnergyDistribution, :power, parsed, output_names, runs),
-            _fixed_peak_branch_distributions(EMTPeakPowerEnergyDistribution, :energy, parsed, output_names, runs),
-        ),
+        voltage_distributions,
+        current_distributions,
+        power_energy_distributions,
     )
 end
