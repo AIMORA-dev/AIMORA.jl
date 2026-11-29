@@ -303,13 +303,21 @@ function initialize_step_context(
         _deck_switch_voltage_report_indices(switch_output_codes, time_switch_count)
     switch_current_output_indices =
         _deck_switch_current_report_indices(switch_output_codes, time_switch_count)
-    switch_voltage_output_names = _deck_switch_voltage_report_names(
-        Symbol.(deck_time_switch_names),
-        switch_voltage_output_indices,
+    switch_voltage_output_names = _deck_switch_output_slot_names(
+        deck_time_switch_names, switch_voltage_output_indices, switch_output_codes,
+        "switch_voltage_", "switch_power_",
     )
-    switch_current_output_names = _deck_switch_current_report_names(
-        Symbol.(deck_time_switch_names),
-        switch_current_output_indices,
+    switch_current_output_names = _deck_switch_output_slot_names(
+        deck_time_switch_names, switch_current_output_indices, switch_output_codes,
+        "switch_current_", "switch_energy_",
+    )
+    branch_voltage_output_names = _deck_branch_output_slot_names(
+        branch_voltage_output_names, branch_voltage_output_indices, branch_power_output_indices,
+        normalized_element_names, "branch_power_",
+    )
+    branch_current_output_names = _deck_branch_output_slot_names(
+        branch_current_output_names, branch_current_output_indices, branch_power_output_indices,
+        normalized_element_names, "branch_energy_",
     )
     output_channel_names = vcat(
         element_output_channel_names,

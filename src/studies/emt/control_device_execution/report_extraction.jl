@@ -1161,6 +1161,20 @@ function _deck_switch_current_report_names(
     ]
 end
 
+function _deck_branch_output_slot_names(names, indices, power_indices, element_names, prefix)
+    return Symbol[
+        index in power_indices ? Symbol(prefix, element_names[index]) : name
+        for (name, index) in zip(names, indices)
+    ]
+end
+
+function _deck_switch_output_slot_names(names, indices, codes, signal_prefix, power_prefix)
+    return Symbol[
+        Symbol(codes[index] > 3 ? power_prefix : signal_prefix, names[index])
+        for index in indices
+    ]
+end
+
 function _deck_electrical_report_channel_values(voltage_output_values::AbstractVector{<:Real},
                                                 branch_voltage_output_values::AbstractVector{<:Real},
                                                 switch_voltage_report_values::AbstractVector{<:Real},

@@ -850,21 +850,42 @@ function _append_deck_control_system_outputs(
 end
 
 function _deck_requested_electrical_output_names(
-    parsed::DeckParser.DeckParseResult,
+    parsed::DeckParser.DeckParseResult;
+    legacy_power_labels::Bool = false,
 )
     switch_names = DeckParser.deck_over5_switch_names(parsed)
     switch_codes = DeckParser.deck_over5_switch_output_codes(parsed)
     switch_count = length(switch_names)
-    switch_voltage_indices =
-        _deck_switch_voltage_report_indices(switch_codes, switch_count)
-    switch_current_indices =
-        _deck_switch_current_report_indices(switch_codes, switch_count)
+    switch_voltage_indices = _deck_switch_voltage_report_indices(switch_codes, switch_count)
+    switch_current_indices = _deck_switch_current_report_indices(switch_codes, switch_count)
+    branch_voltage_names = DeckParser.deck_over16_branch_voltage_output_names(parsed)
+    branch_current_names = DeckParser.deck_over16_branch_current_output_names(parsed)
+    if legacy_power_labels
+        switch_voltage_names = _deck_switch_voltage_report_names(switch_names, switch_voltage_indices)
+        switch_current_names = _deck_switch_current_report_names(switch_names, switch_current_indices)
+    else
+        switch_voltage_names = _deck_switch_output_slot_names(
+            switch_names, switch_voltage_indices, switch_codes, "switch_voltage_", "switch_power_",
+        )
+        switch_current_names = _deck_switch_output_slot_names(
+            switch_names, switch_current_indices, switch_codes, "switch_current_", "switch_energy_",
+        )
+        power_indices = DeckParser.deck_over16_branch_power_branch_indices(parsed)
+        branch_voltage_names = _deck_branch_output_slot_names(
+            branch_voltage_names, DeckParser.deck_over16_branch_voltage_branch_indices(parsed),
+            power_indices, parsed.element_names, "branch_power_",
+        )
+        branch_current_names = _deck_branch_output_slot_names(
+            branch_current_names, DeckParser.deck_over16_branch_current_branch_indices(parsed),
+            power_indices, parsed.element_names, "branch_energy_",
+        )
+    end
     return vcat(
         DeckParser.deck_over16_output_channel_names(parsed),
-        DeckParser.deck_over16_branch_voltage_output_names(parsed),
-        _deck_switch_voltage_report_names(switch_names, switch_voltage_indices),
-        _deck_switch_current_report_names(switch_names, switch_current_indices),
-        DeckParser.deck_over16_branch_current_output_names(parsed),
+        branch_voltage_names,
+        switch_voltage_names,
+        switch_current_names,
+        branch_current_names,
     )
 end
 

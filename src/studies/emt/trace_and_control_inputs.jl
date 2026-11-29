@@ -1123,11 +1123,21 @@ function _record_deck_output_metadata!(
     return metadata
 end
 
+function _branch_report_unit(quantity)
+    quantity === :branch_voltage && return "V"
+    quantity === :branch_current && return "A"
+    quantity === :branch_power && return "W"
+    quantity === :branch_energy && return "J"
+    throw(ArgumentError("unsupported branch report quantity $quantity"))
+end
+
 function _record_deck_branch_output_metadata!(
     metadata::Dict{Symbol,DeckOutputChannelMetadata},
     names,
     branch_indices,
     quantity::Symbol,
+    power_indices,
+    power_quantity::Symbol,
     branch_from,
     branch_to,
 )
@@ -1136,12 +1146,13 @@ function _record_deck_branch_output_metadata!(
             "output channel $name refers to branch index $branch_index outside the deck model",
         ))
         lower = branch_to[branch_index] == :ground ? "" : String(branch_to[branch_index])
+        channel_quantity = branch_index in power_indices ? power_quantity : quantity
         _record_deck_output_metadata!(
             metadata,
             DeckOutputChannelMetadata(
                 name,
-                quantity,
-                quantity == :branch_voltage ? "V" : "A",
+                channel_quantity,
+                _branch_report_unit(channel_quantity),
                 String(branch_from[branch_index]),
                 lower,
             ),
@@ -1230,7 +1241,12 @@ function _deck_output_channel_metadata_by_name(
     branch_from = DeckParser.deck_branch_from_node_names(parsed)
     branch_to = DeckParser.deck_branch_to_node_names(parsed)
     metadata = Dict{Symbol,DeckOutputChannelMetadata}()
+    power_indices = DeckParser.deck_over16_branch_power_branch_indices(parsed)
+    power_branches = DeckParser.deck_over16_branch_power_branch_names(parsed)
     for row in DeckParser.deck_over15_output_request_rows(parsed)
+        row.branch in power_branches && row.output_kind in (
+            :branch_voltage, :branch_current, :branch_power_energy,
+        ) && continue
         _record_deck_output_metadata!(
             metadata,
             _deck_output_channel_metadata_entry(row, branch_names, branch_from, branch_to),
@@ -1250,19 +1266,27 @@ function _deck_output_channel_metadata_by_name(
             ),
         )
     end
+    voltage_indices = DeckParser.deck_over16_branch_voltage_branch_indices(parsed)
+    current_indices = DeckParser.deck_over16_branch_current_branch_indices(parsed)
     _record_deck_branch_output_metadata!(
         metadata,
-        DeckParser.deck_over16_branch_voltage_output_names(parsed),
-        DeckParser.deck_over16_branch_voltage_branch_indices(parsed),
-        :branch_voltage,
+        _deck_branch_output_slot_names(
+            DeckParser.deck_over16_branch_voltage_output_names(parsed), voltage_indices,
+            power_indices, parsed.element_names, "branch_power_",
+        ),
+        voltage_indices,
+        :branch_voltage, power_indices, :branch_power,
         branch_from,
         branch_to,
     )
     _record_deck_branch_output_metadata!(
         metadata,
-        DeckParser.deck_over16_branch_current_output_names(parsed),
-        DeckParser.deck_over16_branch_current_branch_indices(parsed),
-        :branch_current,
+        _deck_branch_output_slot_names(
+            DeckParser.deck_over16_branch_current_output_names(parsed), current_indices,
+            power_indices, parsed.element_names, "branch_energy_",
+        ),
+        current_indices,
+        :branch_current, power_indices, :branch_energy,
         branch_from,
         branch_to,
     )
@@ -1275,26 +1299,28 @@ function _deck_output_channel_metadata_by_name(
         signal_code = _switch_signal_output_code(switch_codes[index])
         lower = switch_to[index] == :ground ? "" : String(switch_to[index])
         if signal_code >= 2
-            name = Symbol("switch_voltage_", String(switch_names[index]))
+            quantity = switch_codes[index] > 3 ? :branch_power : :branch_voltage
+            name = Symbol(switch_codes[index] > 3 ? "switch_power_" : "switch_voltage_", switch_names[index])
             _record_deck_output_metadata!(
                 metadata,
                 DeckOutputChannelMetadata(
                     name,
-                    :branch_voltage,
-                    "V",
+                    quantity,
+                    _branch_report_unit(quantity),
                     String(switch_from[index]),
                     lower,
                 ),
             )
         end
         if signal_code in (1, 3)
-            name = Symbol("switch_current_", String(switch_names[index]))
+            quantity = switch_codes[index] > 3 ? :branch_energy : :branch_current
+            name = Symbol(switch_codes[index] > 3 ? "switch_energy_" : "switch_current_", switch_names[index])
             _record_deck_output_metadata!(
                 metadata,
                 DeckOutputChannelMetadata(
                     name,
-                    :branch_current,
-                    "A",
+                    quantity,
+                    _branch_report_unit(quantity),
                     String(switch_from[index]),
                     lower,
                 ),

@@ -1,4 +1,5 @@
 using SHA
+using TOML
 using ..DeckParser
 using ..EMTStudy:
     DeckEMTTrace,
@@ -21,6 +22,7 @@ export DeckEMTOutputBundle,
        DeckBinaryPlotChannelMetadata,
        DeckEMTResumableOutputArchive,
        deck_binary_plot_channel_metadata,
+       read_deck_binary_plot,
        deck_emt_output_bundle,
        run_deck_emt_output_bundle,
        run_deck_emt_resumable_output_archive
@@ -125,6 +127,10 @@ function deck_binary_plot_channel_metadata(
             storage_class = row.quantity
             upper_name = _binary_plot_storage_name(row.upper_name)
             lower_name = _binary_plot_storage_name(row.lower_name)
+        elseif row.quantity in (:branch_power, :branch_energy)
+            storage_class = row.quantity === :branch_power ? :branch_voltage : :branch_current
+            upper_name = _binary_plot_storage_name(row.upper_name)
+            lower_name = _binary_plot_storage_name(row.lower_name)
         elseif row.quantity == :tacs
             storage_class = :branch_current
             upper_name = "TACS"
@@ -163,6 +169,126 @@ function deck_binary_plot_channel_metadata(
         "binary plot channels must retain node-voltage, branch-voltage, branch-current order",
     ))
     return storage
+end
+
+_deck_plot_companion_path(path) = string(path, ".channels.toml")
+_deck_plot_lock_path(path) = string(_deck_plot_companion_path(path), ".pending")
+
+const _DECK_PLOT_PHYSICAL_SLOTS = Dict(
+    "node_voltage" => ("V", "node_voltage"),
+    "branch_voltage" => ("V", "branch_voltage"),
+    "branch_current" => ("A", "branch_current"),
+    "branch_power" => ("W", "branch_voltage"),
+    "branch_energy" => ("J", "branch_current"),
+)
+
+function _read_deck_plot_companion(path, companion, plot_filename; expected_metadata = nothing)
+    isfile(companion) || throw(ArgumentError("typed PL4 read requires a channel companion"))
+    manifest = TOML.parsefile(companion)
+    version = get(manifest, "schema_version", nothing)
+    version isa Int && version == 1 ||
+        throw(ArgumentError("unsupported typed PL4 channel companion schema"))
+    get(manifest, "plot_file", nothing) == plot_filename ||
+        throw(ArgumentError("typed PL4 channel companion names a different plot file"))
+    bytes = read(path)
+    get(manifest, "plot_sha256", nothing) == bytes2hex(sha256(bytes)) ||
+        throw(ArgumentError("typed PL4 channel companion does not match the plot bytes"))
+    plot = _read_electromagnetic_binary_plot_file(path, bytes)
+    channels = get(manifest, "channels", nothing)
+    channels isa Vector && length(channels) == length(plot.channel_classes) ||
+        throw(ArgumentError("typed PL4 channel companion has the wrong channel count"))
+    metadata = DeckBinaryPlotChannelMetadata[]
+    for (i, row) in enumerate(channels)
+        ordinal = row isa AbstractDict ? get(row, "ordinal", nothing) : nothing
+        ordinal isa Int && ordinal == i ||
+            throw(ArgumentError("typed PL4 channel companion has inconsistent ordinals"))
+        fields = [get(row, key, nothing) for key in (
+            "name", "quantity", "unit", "storage_class", "upper_name", "lower_name",
+        )]
+        all(value -> value isa String, fields) ||
+            throw(ArgumentError("typed PL4 channel companion has missing channel fields"))
+        name, quantity, unit, storage, upper, lower = fields
+        Symbol(storage) == plot.channel_classes[i] &&
+            upper == plot.upper_names[i] && lower == plot.lower_names[i] ||
+            throw(ArgumentError("typed PL4 channel companion has inconsistent channel identity"))
+        expected_slot = get(_DECK_PLOT_PHYSICAL_SLOTS, quantity, nothing)
+        if expected_slot === nothing
+            quantity in ("tacs", "synchronous_machine") && storage == "branch_current" && !isempty(unit) ||
+                throw(ArgumentError("typed PL4 channel companion has unknown quantity or unit"))
+        else
+            (unit, storage) == expected_slot ||
+                throw(ArgumentError("typed PL4 channel companion has inconsistent units or storage"))
+        end
+        isempty(name) && throw(ArgumentError("typed PL4 channel companion has an empty channel name"))
+        push!(metadata, DeckBinaryPlotChannelMetadata(
+            Symbol(name), Symbol(quantity), unit, Symbol(storage), upper, lower,
+        ))
+    end
+    allunique(row.name for row in metadata) ||
+        throw(ArgumentError("typed PL4 channel companion repeats a channel name"))
+    if expected_metadata !== nothing
+        signature(row) = (row.name, row.physical_quantity, row.physical_unit,
+            row.storage_class, row.upper_name, row.lower_name)
+        signature.(metadata) == signature.(expected_metadata) ||
+            throw(ArgumentError("typed PL4 channel companion differs from the expected deck channels"))
+    end
+    return (plot = plot, channel_metadata = metadata)
+end
+
+"""
+    read_deck_binary_plot(path; expected_metadata=nothing)
+
+Read a PL4 file with its versioned, byte-bound channel companion. Use the raw
+binary reader when physical quantities are unknown. Supply the originating
+bundle metadata to verify the intended schema independently of the companion.
+"""
+function read_deck_binary_plot(path::AbstractString; expected_metadata = nothing)
+    lock = _deck_plot_lock_path(path)
+    ispath(lock) && throw(ArgumentError("typed PL4 publication is incomplete"))
+    result = _read_deck_plot_companion(
+        path, _deck_plot_companion_path(path), basename(path); expected_metadata,
+    )
+    ispath(lock) && throw(ArgumentError("typed PL4 publication is incomplete"))
+    return result
+end
+
+function _write_deck_binary_plot(path, table, metadata)
+    companion = _deck_plot_companion_path(path)
+    lock = _deck_plot_lock_path(path)
+    mkdir(lock)
+    try
+        temporary_plot = joinpath(lock, "plot")
+        temporary_companion = joinpath(lock, "channels.toml")
+        _write_electromagnetic_binary_plot_file(temporary_plot, table)
+        typed = any(row -> row.physical_quantity in (:branch_power, :branch_energy), metadata)
+        if typed
+            channels = [
+                Dict(
+                    "ordinal" => i, "name" => String(row.name),
+                    "quantity" => String(row.physical_quantity), "unit" => row.physical_unit,
+                    "storage_class" => String(row.storage_class),
+                    "upper_name" => row.upper_name, "lower_name" => row.lower_name,
+                )
+                for (i, row) in enumerate(metadata)
+            ]
+            open(temporary_companion, "w") do io
+                TOML.print(io, Dict(
+                    "schema_version" => 1, "plot_file" => basename(path),
+                    "plot_sha256" => bytes2hex(open(sha256, temporary_plot)),
+                    "channels" => channels,
+                ))
+            end
+            _read_deck_plot_companion(
+                temporary_plot, temporary_companion, basename(path); expected_metadata = metadata,
+            )
+        end
+        isfile(companion) && rm(companion)
+        Base.Filesystem.rename(temporary_plot, path)
+        typed && Base.Filesystem.rename(temporary_companion, companion)
+        return typed ? companion : nothing
+    finally
+        rm(lock; recursive = true)
+    end
 end
 
 function _deck_output_column_width(parsed::DeckParser.DeckParseResult)
@@ -350,7 +476,9 @@ function _write_deck_emt_output_bundle(
         bundle.report_table;
         column_width = bundle.column_width,
     )
-    write_electromagnetic_binary_plot_file(plot_path, bundle.binary_plot_table)
+    plot_metadata_path = _write_deck_binary_plot(
+        plot_path, bundle.binary_plot_table, bundle.binary_channel_metadata,
+    )
     roundtrip = read_electromagnetic_binary_plot_file(plot_path)
     roundtrip.sample_times_s == Float32.(bundle.binary_plot_table.sample_times_s) ||
         throw(ErrorException("generated binary plot time roundtrip mismatch"))
@@ -376,6 +504,7 @@ function _write_deck_emt_output_bundle(
         bundle = bundle,
         report_path = report_path,
         plot_path = plot_path,
+        plot_metadata_path = plot_metadata_path,
         binary_plot_roundtrip = roundtrip,
         replay = replay,
     )

@@ -619,7 +619,15 @@ function write_electromagnetic_report_output_fixed_width_text(
     output_count = length(table.channel_classes)
     open(path, "w") do io
         println(io)
-        if width == 132
+        if haskey(counts, :branch_power) || haskey(counts, :branch_energy)
+            println(io, " TIME-STEP LOOP OUTPUT QUANTITIES:")
+            for quantity in unique(table.channel_classes)
+                label = quantity === :branch_power ? "BRANCH POWER (W)" :
+                    quantity === :branch_energy ? "BRANCH ENERGY (J)" :
+                    uppercase(replace(String(quantity), '_' => ' '))
+                @printf(io, " %6d  %s\n", counts[quantity], label)
+            end
+        elseif width == 132
             @printf(
                 io,
                 " COLUMN HEADINGS FOR THE%4d  EMTP OUTPUT VARIABLES FOLLOW.   THESE ARE ORDERED ACCORDING TO THE FIVE\n",
@@ -1097,8 +1105,9 @@ function _binary_plot_int32(bytes::Vector{UInt8}, offset::Int)
     return Int(reinterpret(Int32, bytes[offset:(offset + 3)])[1])
 end
 
-function _binary_plot_records(path::AbstractString)
-    bytes = read(path)
+_binary_plot_records(path::AbstractString) = _binary_plot_records(read(path))
+
+function _binary_plot_records(bytes::Vector{UInt8})
     records = Vector{Vector{UInt8}}()
     offset = 1
     while offset <= length(bytes)
@@ -1164,6 +1173,14 @@ function write_electromagnetic_binary_plot_file(
     table::ElectromagneticBinaryPlotTable,
 )
     _report_ensure_dir(path)
+    _write_deck_binary_plot(path, table, DeckBinaryPlotChannelMetadata[])
+    return path
+end
+
+function _write_electromagnetic_binary_plot_file(
+    path::AbstractString,
+    table::ElectromagneticBinaryPlotTable,
+)
     name_table = _binary_plot_name_table(table)
     node_count = count(==(:node_voltage), table.channel_classes)
     branch_voltage_count = count(==(:branch_voltage), table.channel_classes)
@@ -1208,8 +1225,11 @@ function write_electromagnetic_binary_plot_file(
     return path
 end
 
-function read_electromagnetic_binary_plot_file(path::AbstractString)
-    records = _binary_plot_records(path)
+read_electromagnetic_binary_plot_file(path::AbstractString) =
+    _read_electromagnetic_binary_plot_file(path, read(path))
+
+function _read_electromagnetic_binary_plot_file(path::AbstractString, bytes::Vector{UInt8})
+    records = _binary_plot_records(bytes)
     length(records) >= 3 || throw(ArgumentError("binary plot file has too few records"))
     header = records[1]
     length(header) >= 48 || throw(ArgumentError("binary plot header is too short"))

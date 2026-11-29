@@ -201,6 +201,19 @@ function read_emt_checkpoint(
     fingerprint == checkpoint.topology_fingerprint || throw(ArgumentError(
         "EMT checkpoint topology fingerprint does not match its workspace",
     ))
+    # The workspace retains the original parsed cards, so legacy labels can
+    # be upgraded without moving any rows or reinterpreting untyped artifacts.
+    names = workspace.runtime.context.output_channel_names
+    legacy_names = _deck_requested_electrical_output_names(workspace.parsed; legacy_power_labels = true)
+    for (old, new) in zip(legacy_names, _deck_requested_electrical_output_names(workspace.parsed))
+        old == new && continue
+        index = findfirst(==(old), names)
+        index === nothing && continue
+        new in names && throw(ArgumentError(
+            "EMT checkpoint contains both legacy and current names for report channel $new",
+        ))
+        names[index] = new
+    end
     return workspace
 end
 
