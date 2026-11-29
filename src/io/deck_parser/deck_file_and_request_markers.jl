@@ -1609,23 +1609,23 @@ function parse_fixed_statistics_output_request!(result, line, line_no)
     raw_base = fixed_field(image, 3, 14)
     !occursin('.', raw_base) && (base *= 0.001) # OVER29 uses E12.3.
     fields = [fixed_field(image, col, col + 5) for col in 15:6:75]
-    if option == -2
-        iszero(base) && (base = 1.0)
+    if option in (-1, -2)
+        option == -2 && iszero(base) && (base = 1.0)
         last_field = findlast(!isempty, fields)
         if !isfinite(base) || base <= 0 || last_field === nothing ||
            isodd(last_field) || any(isempty, fields[1:last_field]) || "CONT." in fields
             add_issue!(result.validation, invalid_value("line $line_no",
-                "statistics current output requires a positive ampere base and complete branch endpoint pairs"))
+                "statistics branch output requires a positive base and complete endpoint pairs"))
             return
         end
-        record_control_card!(result, :fixed_current_statistics_request,
-            [string(base); fields[1:last_field]], line_no)
+        request_kind = option == -1 ? :fixed_branch_voltage_statistics_request : :fixed_current_statistics_request
+        record_control_card!(result, request_kind, [string(base); fields[1:last_field]], line_no)
         return
     end
     nodes = filter!(!isempty, fields)
     if option != 0 || !isfinite(base) || base <= 0.0 || isempty(nodes) || "CONT." in nodes
         add_issue!(result.validation, invalid_value("line $line_no",
-            "statistics output requires option 0 with named nodes or option -2 with named branch endpoint pairs"))
+            "statistics output requires option 0 with named nodes or option -1 or -2 with named branch endpoint pairs"))
         return
     end
     record_control_card!(result, :fixed_voltage_statistics_request, [string(base); nodes], line_no)

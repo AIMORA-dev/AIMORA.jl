@@ -136,7 +136,11 @@ struct EMTPeakVoltageDistribution
     ungrouped_sample_variance_pu2::Union{Nothing,Float64}
     grouped_mean_pu::Float64
     grouped_sample_variance_pu2::Union{Nothing,Float64}
+    branches::Vector{Tuple{Symbol,Symbol}}
 end
+
+EMTPeakVoltageDistribution(args::Vararg{Any,10}) =
+    EMTPeakVoltageDistribution(args..., Tuple{Symbol,Symbol}[])
 
 struct EMTPeakCurrentDistribution
     branches::Vector{Tuple{Symbol,Symbol}}
@@ -885,34 +889,46 @@ function _fixed_peak_voltage_distributions(parsed, node_names, runs)
     return distributions
 end
 
-function _fixed_peak_current_distributions(parsed, output_names, runs)
-    distributions = EMTPeakCurrentDistribution[]
-    requests = filter(card -> card.kind == :fixed_current_statistics_request, parsed.control_cards)
+function _fixed_peak_branch_distributions(
+    ::Type{T}, parsed, output_names, runs,
+) where {T<:Union{EMTPeakVoltageDistribution,EMTPeakCurrentDistribution}}
+    distributions = T[]
+    current = T === EMTPeakCurrentDistribution
+    quantity = current ? "current" : "voltage"
+    request_kind = current ? :fixed_current_statistics_request : :fixed_branch_voltage_statistics_request
+    requests = filter(card -> card.kind == request_kind, parsed.control_cards)
     isempty(requests) && return distributions
     increment, limit = _fixed_peak_distribution_limits(parsed)
     switch_rows = DeckParser.deck_over5_switch_rows(parsed)
     branch_rows = DeckParser.deck_over2_branch_rows(parsed)
+    output_requests = current ? parsed.over16_branch_current_outputs : parsed.over16_branch_voltage_outputs
+    switch_names = current ? _deck_switch_current_report_names : _deck_switch_voltage_report_names
     for request in requests
         base = parse(Float64, request.tokens[1])
         endpoints = Symbol.(request.tokens[2:end])
         branches = [(endpoints[i], endpoints[i + 1]) for i in 1:2:length(endpoints)]
         peaks = Vector{Float64}[]
+        function distribution(branches, samples)
+            bins = _peak_distribution_bins(samples, base, increment, limit, quantity)
+            return current ? EMTPeakCurrentDistribution(branches, base, samples, bins...) :
+                EMTPeakVoltageDistribution(Symbol[], base, samples, bins..., branches)
+        end
         for branch in branches
             switches = filter(row -> (row.from_node, row.to_node) == branch, switch_rows)
             branches_at_pair = filter(row -> (row.from_node, row.to_node) == branch, branch_rows)
             length(switches) + length(branches_at_pair) == 1 || throw(ArgumentError(
-                "statistics current branch $branch requires an unambiguous oriented endpoint pair",
+                "statistics $quantity branch $branch requires an unambiguous oriented endpoint pair",
             ))
             if isempty(switches)
                 name = only(branches_at_pair).name
-                branch_outputs = filter(output -> output.branch == name, parsed.over16_branch_current_outputs)
+                branch_outputs = filter(output -> output.branch == name, output_requests)
                 channel_name = length(branch_outputs) == 1 ? only(branch_outputs).name : nothing
             else
-                channel_name = only(_deck_switch_current_report_names([only(switches).name], [1]))
+                channel_name = only(switch_names([only(switches).name], [1]))
             end
             channel = findfirst(==(channel_name), output_names)
             channel === nothing && throw(ArgumentError(
-                "statistics current branch $branch requires an unambiguous branch current output request",
+                "statistics $quantity branch $branch requires an unambiguous branch $quantity output request",
             ))
             samples = map(runs) do run
                 upper = run.output_maximum_values[channel]
@@ -920,15 +936,11 @@ function _fixed_peak_current_distributions(parsed, output_names, runs)
                 abs(lower) > abs(upper) ? lower : upper
             end
             push!(peaks, samples)
-            push!(distributions, EMTPeakCurrentDistribution(
-                [branch], base, samples, _peak_distribution_bins(samples, base, increment, limit, "current")...,
-            ))
+            push!(distributions, distribution([branch], samples))
         end
         if length(branches) > 1
             aggregate = reduce((left, right) -> map((x, y) -> abs(y) > abs(x) ? y : x, left, right), peaks)
-            push!(distributions, EMTPeakCurrentDistribution(
-                branches, base, aggregate, _peak_distribution_bins(aggregate, base, increment, limit, "current")...,
-            ))
+            push!(distributions, distribution(branches, aggregate))
         end
     end
     return distributions
@@ -1075,7 +1087,10 @@ function run_deck_emt_ensemble(
         extrema_checks,
         complete_path,
         dependency_checks && extrema_checks && complete_path,
-        _fixed_peak_voltage_distributions(parsed, node_names, runs),
-        _fixed_peak_current_distributions(parsed, output_names, runs),
+        vcat(
+            _fixed_peak_voltage_distributions(parsed, node_names, runs),
+            _fixed_peak_branch_distributions(EMTPeakVoltageDistribution, parsed, output_names, runs),
+        ),
+        _fixed_peak_branch_distributions(EMTPeakCurrentDistribution, parsed, output_names, runs),
     )
 end
