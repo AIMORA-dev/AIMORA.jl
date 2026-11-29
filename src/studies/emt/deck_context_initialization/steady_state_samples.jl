@@ -82,7 +82,7 @@ function _stamp_coupled_lumped_sequence_steady_state_admittance!(
     for impedance in DeckParser.deck_coupled_lumped_sequence_impedances(parsed)
         # OVER8 takes XOPTBR from the first stored branch of the group.
         input_frequency_hz = DeckParser.fixed_branch_reactance_frequency_hz(
-            parsed, first(impedance.line_numbers),
+            parsed, impedance,
         )
         input_angular_frequency = 2.0 * pi *
             (input_frequency_hz > 0.0 ? input_frequency_hz : default_frequency_hz)

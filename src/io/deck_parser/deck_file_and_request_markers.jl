@@ -814,13 +814,11 @@ function parse_deck_lines(
                 last(result.over2_branch_rows).source_kind == :scalar &&
                 last(result.over2_branch_rows).layout_kind != :free_field
             coupled = length(result.coupled_line_rows) == previous_coupled_rows + 1 &&
-                last(result.coupled_line_rows).line_kind == :mutual_source_equivalent &&
-                ismissing(last(result.coupled_line_rows).reference_from_node_value) &&
-                ismissing(last(result.coupled_line_rows).reference_to_node_value)
+                last(result.coupled_line_rows).line_kind == :mutual_source_equivalent
             if !accepted || !(scalar || coupled || continuation)
                 add_issue!(result.validation, unknown_field(
                     "line $line_no",
-                    "\$UNITS is supported for direct scalar and coupled R-L fixed-field branches",
+                    "\$UNITS is supported for direct scalar and fixed-field coupled R-L branches",
                 ))
             end
             continue

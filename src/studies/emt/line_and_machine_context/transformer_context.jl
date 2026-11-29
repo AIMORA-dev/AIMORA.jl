@@ -618,7 +618,7 @@ function coupled_lumped_sequence_history_injection_elements(
     element_line_numbers = Int[]
     for impedance in DeckParser.deck_coupled_lumped_sequence_impedances(parsed)
         input_frequency_hz = DeckParser.fixed_branch_reactance_frequency_hz(
-            parsed, first(impedance.line_numbers),
+            parsed, impedance,
         )
         if impedance.input_kind == :triangular_matrix
             physical_inductance = map(

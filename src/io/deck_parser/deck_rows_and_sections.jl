@@ -681,6 +681,24 @@ function _coupled_lumped_sequence_reference(
     return nothing
 end
 
+# COPY keeps the allocating group's converted R-L storage (OVER2, 8600/177).
+function fixed_branch_reactance_frequency_hz(
+    result::DeckParseResult, impedance::CoupledLumpedSequenceImpedance,
+)
+    rows = result.coupled_line_rows
+    row = rows[findfirst(item -> item.line_no == first(impedance.line_numbers), rows)]
+    while !ismissing(row.reference_from_node_value) || !ismissing(row.reference_to_node_value)
+        reference = findlast(rows) do candidate
+            candidate.line_no < row.line_no && candidate.phase_index == 1 &&
+                candidate.line_kind == :mutual_source_equivalent &&
+                candidate.from_node_value == row.reference_from_node_value &&
+                candidate.to_node_value == row.reference_to_node_value
+        end
+        row = rows[reference]
+    end
+    return fixed_branch_reactance_frequency_hz(result, row.line_no)
+end
+
 function _copy_coupled_lumped_sequence_impedance(
     source::CoupledLumpedSequenceImpedance,
     rows::AbstractVector{DeckCoupledLineRow},
