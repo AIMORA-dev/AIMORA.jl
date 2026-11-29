@@ -830,12 +830,17 @@ function _ensemble_channel_statistics(
     )
 end
 
-function _peak_distribution_bins(samples, base, increment, limit, quantity)
+function _peak_distribution_bins(samples, base, increment, limit, quantity; maximum_magnitude = nothing)
     magnitudes = abs.(samples) ./ base
     raw_indices = magnitudes ./ increment .+ 1.0
     maximum(raw_indices) < limit + 1.0 ||
         throw(ArgumentError("peak $quantity is outside the statistics bin range"))
     indices = trunc.(Int, raw_indices)
+    if maximum_magnitude !== nothing
+        for i in eachindex(samples)
+            abs(samples[i]) == maximum_magnitude && (indices[i] = limit)
+        end
+    end
     counts = zeros(Int, maximum(indices))
     for index in indices
         counts[index] += 1
@@ -850,9 +855,11 @@ function _peak_distribution_bins(samples, base, increment, limit, quantity)
     )
 end
 
-function _peak_voltage_distribution(nodes, base, samples, increment, limit)
+function _peak_voltage_distribution(nodes, requested_base, samples, options, envelope)
+    base, increment, maximum_magnitude = _peak_distribution_scale(options, requested_base, envelope)
     return EMTPeakVoltageDistribution(
-        nodes, base, samples, _peak_distribution_bins(samples, base, increment, limit, "voltage")...,
+        nodes, base, samples,
+        _peak_distribution_bins(samples, base, increment, options.limit, "voltage"; maximum_magnitude)...,
     )
 end
 
@@ -868,17 +875,35 @@ function _fixed_peak_distribution_limits(parsed)
     end
     increment >= 55.0 && (increment -= 55.0)
     iszero(increment) && (increment = 0.05)
+    if increment < 0.0
+        bin_count = -increment
+        isfinite(bin_count) && 2.0 <= bin_count < typemax(Int) ||
+            throw(ArgumentError("adaptive peak statistics require at least two bins"))
+        return (increment = 0.0, limit = trunc(Int, bin_count), adaptive = true)
+    end
     limit = 5.0 * maximum_voltage / increment + 1.0
     isfinite(limit) && 1.0 <= limit < typemax(Int) && increment > 0.0 ||
         throw(ArgumentError("peak statistics require a positive fixed bin width and range"))
-    return increment, trunc(Int, limit)
+    return (increment = increment, limit = trunc(Int, limit), adaptive = false)
+end
+
+function _peak_distribution_scale(options, requested_base, envelope)
+    options.adaptive || return requested_base, options.increment, nothing
+    minimum_magnitude = minimum(samples -> minimum(abs, samples), envelope)
+    maximum_magnitude = maximum(samples -> maximum(abs, samples), envelope)
+    minimum_magnitude > 0.0 ||
+        throw(ArgumentError("adaptive peak statistics require a positive minimum peak magnitude"))
+    increment = maximum_magnitude / minimum_magnitude / (options.limit - 1)
+    isfinite(increment) && increment > 0.0 ||
+        throw(ArgumentError("adaptive peak statistics bin width is outside the finite range"))
+    return minimum_magnitude, increment, maximum_magnitude
 end
 
 function _fixed_peak_voltage_distributions(parsed, node_names, runs)
     distributions = EMTPeakVoltageDistribution[]
     requests = filter(card -> card.kind == :fixed_voltage_statistics_request, parsed.control_cards)
     isempty(requests) && return distributions
-    increment, limit = _fixed_peak_distribution_limits(parsed)
+    options = _fixed_peak_distribution_limits(parsed)
     voltage_outputs = DeckParser.deck_over16_output_node_names(parsed)
     for request in requests
         base = parse(Float64, request.tokens[1])
@@ -895,14 +920,14 @@ function _fixed_peak_voltage_distributions(parsed, node_names, runs)
             end
             push!(peaks, samples)
             push!(distributions, _peak_voltage_distribution(
-                [node], base, samples, increment, limit,
+                [node], base, samples, options, [samples],
             ))
         end
         if length(nodes) > 1
             aggregate = reduce((left, right) ->
                 map((x, y) -> abs(y) > abs(x) ? y : x, left, right), peaks)
             push!(distributions, _peak_voltage_distribution(
-                nodes, base, aggregate, increment, limit,
+                nodes, base, aggregate, options, peaks,
             ))
         end
     end
@@ -923,16 +948,17 @@ function _fixed_peak_branch_distributions(::Type{T}, quantity::Symbol, parsed, o
     power_or_energy = quantity in (:power, :energy)
     requests = filter(card -> card.kind == request_kind, parsed.control_cards)
     isempty(requests) && return distributions
-    increment, limit = _fixed_peak_distribution_limits(parsed)
+    options = _fixed_peak_distribution_limits(parsed)
     switch_rows = DeckParser.deck_over5_switch_rows(parsed)
     branch_rows = DeckParser.deck_over2_branch_rows(parsed)
     for request in requests
-        base = parse(Float64, request.tokens[1])
+        requested_base = parse(Float64, request.tokens[1])
         endpoints = Symbol.(request.tokens[2:end])
         branches = [(endpoints[i], endpoints[i + 1]) for i in 1:2:length(endpoints)]
         peaks = Vector{Float64}[]
-        function distribution(branches, samples)
-            bins = _peak_distribution_bins(samples, base, increment, limit, quantity)
+        function distribution(branches, samples, envelope)
+            base, increment, maximum_magnitude = _peak_distribution_scale(options, requested_base, envelope)
+            bins = _peak_distribution_bins(samples, base, increment, options.limit, quantity; maximum_magnitude)
             if power_or_energy
                 unit = quantity === :power ? "W" : "J"
                 return EMTPeakPowerEnergyDistribution(branches, quantity, unit, base, samples, bins...)
@@ -968,11 +994,11 @@ function _fixed_peak_branch_distributions(::Type{T}, quantity::Symbol, parsed, o
                 abs(lower) > abs(upper) ? lower : upper
             end
             push!(peaks, samples)
-            push!(distributions, distribution([branch], samples))
+            push!(distributions, distribution([branch], samples, [samples]))
         end
         if length(branches) > 1
             aggregate = reduce((left, right) -> map((x, y) -> abs(y) > abs(x) ? y : x, left, right), peaks)
-            push!(distributions, distribution(branches, aggregate))
+            push!(distributions, distribution(branches, aggregate, peaks))
         end
     end
     return distributions
