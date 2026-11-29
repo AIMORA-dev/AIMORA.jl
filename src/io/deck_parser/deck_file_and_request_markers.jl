@@ -1639,13 +1639,13 @@ function parse_fixed_statistics_output_request!(result, images::Vector{String}, 
     (option === nothing || base === nothing) && return
     raw_base = fixed_field(image, 3, 14)
     !occursin('.', raw_base) && (base *= 0.001) # OVER29 uses E12.3.
+    iszero(base) && (base = 1.0)
     fields = [
         fixed_field(card, col, col + 5)
         for (index, card) in enumerate(images)
         for col in 15:6:(index == length(images) ? 75 : 69)
     ]
     if option in (-1, -2, -3, -4)
-        option <= -2 && iszero(base) && (base = 1.0)
         last_field = findlast(!isempty, fields)
         incomplete_pair = any(
             i -> isempty(fields[i]) != isempty(fields[i + 1]),
@@ -1665,11 +1665,12 @@ function parse_fixed_statistics_output_request!(result, images::Vector{String}, 
         return
     end
     nodes = filter!(!isempty, fields)
-    if option != 0 || !isfinite(base) || base <= 0.0 || isempty(nodes) || "CONT." in nodes
+    if option != 0 || !isfinite(base) || base <= 0.0 || "CONT." in nodes
         add_issue!(result.validation, invalid_value("line $line_no",
             "statistics output requires option 0 with named nodes or options -1 through -4 with named branch endpoint pairs"))
         return
     end
+    isempty(nodes) && return
     record_control_card!(result, :fixed_voltage_statistics_request, [string(base); nodes], line_no)
 end
 
