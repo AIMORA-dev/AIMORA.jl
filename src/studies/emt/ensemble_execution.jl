@@ -354,11 +354,19 @@ end
 
 function _fixed_statistics_timing_rules(parsed, options)
     rows = DeckParser.deck_over5_switch_rows(parsed)
-    any(row -> row.random_opening_standard_deviation_s > 0.0, rows) &&
+    if any(row -> row.layout_kind === :statistical_current_margin_opening, rows)
+        length(rows) == 1 || throw(ArgumentError(
+            "declared STATISTICS opening requires a single independent type-0 switch",
+        ))
+    elseif any(row -> row.random_opening_standard_deviation_s > 0.0, rows)
         throw(ArgumentError("fixed STATISTICS sampling does not combine random opens with closes"))
+    end
     rules = EMTSwitchTimingRule[]
     for row in rows
         uppercase(row.closed_marker * row.marker_text) == "STATISTICS" || continue
+        opening = row.layout_kind === :statistical_current_margin_opening
+        event = opening ? :open : :close
+        center = opening ? row.open_time_s : row.close_time_s
         sigma = row.raw_open_time_s
         spread = options.mode == :uniform ? sqrt(3.0) * sigma : sigma
         support = if options.mode == :uniform
@@ -366,10 +374,10 @@ function _fixed_statistics_timing_rules(parsed, options)
         else
             options.clip_sigma * sigma
         end
-        row.close_time_s >= support ||
-            throw(ArgumentError("fixed STATISTICS close support reaches negative time for $(row.name)"))
-        push!(rules, EMTSwitchTimingRule(row.name, :close; mode = options.mode,
-            center_time_s = row.close_time_s, spread_s = spread))
+        center >= support ||
+            throw(ArgumentError("fixed STATISTICS $event support reaches negative time for $(row.name)"))
+        push!(rules, EMTSwitchTimingRule(row.name, event; mode = options.mode,
+            center_time_s = center, spread_s = spread))
     end
     isempty(rules) && throw(ArgumentError("fixed STATISTICS sampling requires a STATISTICS switch card"))
     return rules
@@ -427,7 +435,7 @@ function _bpa_sandnm_schedules(parsed, options, count, table)
     # return is discarded, and only the participating switches draw thereafter.
     switch_count = length(DeckParser.deck_over5_switch_rows(parsed))
     names = [rule.switch_name for rule in rules]
-    events = fill(:close, length(rules))
+    events = [rule.event for rule in rules]
     phase = options.phase
     linear_bias = any(row -> row.request_kind == :linear_bias_usage, parsed.study_option_request_rows)
     if phase !== nothing &&

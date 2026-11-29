@@ -87,6 +87,7 @@ function push_bpa_fixed_switch_time_row!(
     systematic_reference_switch::Union{Nothing,Symbol}=nothing,
     systematic_target::Bool=false,
     statistical_close::Bool=false,
+    statistical_open::Bool=false,
 )::Bool
     if switch_type ∉ (0, 76)
         blocker = switch_type in (11, 12, 13) ?
@@ -130,12 +131,16 @@ function push_bpa_fixed_switch_time_row!(
         closed_marker == "MEASURING" ||
         string(closed_marker, normalized_marker_text) == "MEASURING"
     dependent_close = systematic_reference_switch !== nothing
-    initially_closed = measuring_marker || closed_marker == "CLOSED" ||
+    initially_closed = statistical_open || measuring_marker || closed_marker == "CLOSED" ||
         (!dependent_close && close_time < 0.0)
-    accepted_close_time = measuring_marker ? 0.0 : max(close_time, 0.0)
-    accepted_open_time = measuring_marker || systematic_close_count > 0 ||
-        dependent_close || statistical_close ?
-        Inf : open_time
+    accepted_close_time = (statistical_open || measuring_marker) ? 0.0 : max(close_time, 0.0)
+    accepted_open_time = if statistical_open
+        close_time
+    elseif measuring_marker || systematic_close_count > 0 || dependent_close || statistical_close
+        Inf
+    else
+        open_time
+    end
     name = bpa_fixed_owner_name(result, "switch")
     element_count_before = length(result.elements)
     parse_time_switch!(
@@ -741,15 +746,34 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
     systematic_target = false
     statistical_close = haskey(result.card_counts, :fixed_statistics_sampling) &&
         uppercase(closed_text * marker_text) == "STATISTICS"
+    statistical_open = false
     if statistical_close
         open_option = fixed_float_or_default!(
             result, image, line_no, 45, 54, "STATISTICS opening option", 0.0,
         )
         open_option === nothing && return true
-        if !(switch_type == 0 && iszero(open_option) && isempty(fixed_field(image, 65, 76)) &&
-             isfinite(close_time) && close_time >= 0.0 && isfinite(open_time) && open_time >= 0.0)
+        independent = switch_type == 0 && isempty(fixed_field(image, 65, 76)) &&
+            isfinite(close_time) && close_time >= 0.0 && isfinite(open_time) && open_time >= 0.0
+        if open_option == 3333.0 && independent && any(
+            card -> card.kind == :fixed_statistics_sampling &&
+                length(card.tokens) == 3 && card.tokens[3] == "SANDNM",
+            result.control_cards,
+        )
+            critical_current = fixed_float_or_default!(
+                result, image, line_no, 35, 44, "STATISTICS opening current margin", 0.0,
+            )
+            critical_current === nothing && return true
+            if !(isfinite(critical_current) && critical_current > 0.0)
+                add_issue!(result.validation, invalid_value("line $line_no",
+                    "declared STATISTICS opening requires a positive current margin in amperes"))
+                return true
+            end
+            random_opening_standard_deviation = open_time
+            statistical_open = true
+            statistical_close = false
+        elseif !(independent && iszero(open_option))
             add_issue!(result.validation, invalid_value("line $line_no",
-                "fixed STATISTICS sampling requires an independent type-0 close with a finite center and deviation"))
+                "fixed STATISTICS requires an independent type-0 close or an admitted 3333 opening"))
             return true
         end
     end
@@ -816,6 +840,8 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
         systematic_reference_switch = systematic_reference,
         systematic_target = systematic_target,
         statistical_close = statistical_close,
+        statistical_open = statistical_open,
+        switch_layout_kind = statistical_open ? :statistical_current_margin_opening : :fixed_field,
         output_code = output_code,
         critical_current_a = critical_current,
         random_opening_standard_deviation_s =

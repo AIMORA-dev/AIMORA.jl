@@ -1338,6 +1338,12 @@ function parse_deck_lines(
             "end of deck", "fixed STATISTICS sampling requires its supported miscellaneous control card",
         ))
     end
+    if length(result.over5_switch_rows) > 1 &&
+       any(row -> row.layout_kind === :statistical_current_margin_opening, result.over5_switch_rows)
+        add_issue!(result.validation, invalid_value(
+            "fixed STATISTICS", "declared opening requires a single independent type-0 switch",
+        ))
+    end
     validate_coupled_phase_pi_section_rows!(result)
     validate_cascaded_pi_requests!(result)
     validate_steady_state_frequency_networks!(result)

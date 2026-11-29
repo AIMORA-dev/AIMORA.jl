@@ -1389,7 +1389,8 @@ function _deck_current_zero_switch_names(parsed::DeckParser.DeckParseResult)
     t_end_s = Float64(DeckParser.deck_fixed_time_horizon_options(parsed).tmax_s)
     return Set(
         row.name for row in DeckParser.deck_over5_switch_rows(parsed)
-        if 0.0 <= row.open_time_s <= t_end_s
+        if row.layout_kind === :statistical_current_margin_opening ||
+            0.0 <= row.open_time_s <= t_end_s
     )
 end
 
@@ -1405,6 +1406,12 @@ function _convert_deck_current_zero_switches!(
         for row in DeckParser.deck_over5_switch_rows(parsed)
         if row.name in current_zero_names
     )
+    for row in DeckParser.deck_over5_switch_rows(parsed)
+        row.layout_kind === :statistical_current_margin_opening || continue
+        index = findfirst(==(row.name), parsed.element_names)
+        switch = parsed.elements[index]::TimeSwitch
+        open_request_times[row.name] = switch.open_time_s
+    end
     critical_currents = Dict(
         row.name => Float64(row.critical_current_a)
         for row in DeckParser.deck_over5_switch_rows(parsed)

@@ -367,6 +367,11 @@ function _run_deck_emt(
 ) where {C}
     time_horizon in (:arguments, :deck) ||
         throw(ArgumentError("unsupported EMT time horizon $time_horizon"))
+    if time_horizon != :deck && any(
+        row -> row.layout_kind === :statistical_current_margin_opening, parsed.over5_switch_rows,
+    )
+        throw(ArgumentError("declared STATISTICS opening requires the fixed deck horizon"))
+    end
     output_schedule in (:all_steps, :print, :plot, :print_and_plot) ||
         throw(ArgumentError("unsupported EMT output schedule $output_schedule"))
     recorded_step_indices !== nothing && output_schedule != :all_steps &&
@@ -746,6 +751,12 @@ function prepare_emt_study(
     parsed = deepcopy(parsed)
     time_horizon in (:arguments, :deck) ||
         throw(ArgumentError("unsupported EMT time horizon $time_horizon"))
+    declared_statistical_opening = any(
+        row -> row.layout_kind === :statistical_current_margin_opening, parsed.over5_switch_rows,
+    )
+    if declared_statistical_opening && time_horizon != :deck
+        throw(ArgumentError("declared STATISTICS opening requires the fixed deck horizon"))
+    end
     output_schedule in (:all_steps, :print, :plot, :print_and_plot) ||
         throw(ArgumentError("unsupported EMT output schedule $output_schedule"))
     recorded_step_indices !== nothing && output_schedule != :all_steps &&
@@ -782,7 +793,10 @@ function prepare_emt_study(
     saturated_transformer_dynamic_runtime =
         saturated_transformer_intake !== nothing &&
         !isempty(saturated_transformer_intake.breakpoints)
-    if fixed_voltage_source_runtime && initial_voltage_sample === nothing
+    if declared_statistical_opening && initial_voltage_source == :none &&
+       initial_voltage_sample === nothing && !fixed_voltage_source_runtime
+        initial_voltage_sample = _deck_runtime_initial_voltage_sample(parsed, :zero)
+    elseif fixed_voltage_source_runtime && initial_voltage_sample === nothing
         initial_voltage_sample = _deck_fixed_source_initial_voltage_sample(
             parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
         )
