@@ -136,8 +136,17 @@ function parse_deck_lines(
     fixed_card_kc_lee_transform_active = false
     fixed_source_load_flow_requested = false
     abort_data_case_line = nothing
+    statistics_output_cards = String[]
+    statistics_output_line = 0
     for (line_no, line) in deck_logical_records!(result, lines)
         tokens = deck_tokens(line)
+        if !isempty(statistics_output_cards) && !isempty(tokens) &&
+           normalized_deck_token(tokens[1]) == "begin"
+            add_issue!(result.validation, missing_data(
+                "line $statistics_output_line", "expected a final STATISTICS output continuation card",
+            ))
+            empty!(statistics_output_cards)
+        end
         if !isempty(tokens) && uppercase(tokens[1]) == "\$UNITS"
             branch_unit_frequencies = parse_fixed_branch_unit_request!(
                 result, active_section, line, line_no,
@@ -695,6 +704,12 @@ function parse_deck_lines(
             section_marker = fixed_card_section_marker(tokens)
         end
         if section_marker !== nothing
+            if !isempty(statistics_output_cards)
+                add_issue!(result.validation, missing_data(
+                    "line $statistics_output_line", "expected a final STATISTICS output continuation card",
+                ))
+                empty!(statistics_output_cards)
+            end
             # OVER8 forms steady-state equivalents after source intake, before output cards.
             if section_marker.kind == :fixed_card_source_section_end &&
                fixed_branch_unit_override(result, branch_unit_frequencies) !== nothing &&
@@ -743,7 +758,20 @@ function parse_deck_lines(
             continue
         end
         if active_section == :blank_statistics
-            parse_fixed_statistics_output_request!(result, line, line_no)
+            isempty(statistics_output_cards) && (statistics_output_line = line_no)
+            image = fixed_image(line)
+            push!(statistics_output_cards, image)
+            continued = image[75:80] == " CONT."
+            # OVER29 owns 264 name slots. Continued cards consume ten.
+            if continued && 10 * length(statistics_output_cards) + 11 > 264
+                add_issue!(result.validation, invalid_value(
+                    "line $statistics_output_line", "STATISTICS output exceeds the fixed field capacity",
+                ))
+                empty!(statistics_output_cards)
+            elseif !continued
+                parse_fixed_statistics_output_request!(result, statistics_output_cards, statistics_output_line)
+                empty!(statistics_output_cards)
+            end
             continue
         end
         if active_section == :fixed_source_load_flow
@@ -1328,6 +1356,9 @@ function parse_deck_lines(
             join(pending_nonlinear_names, ','),
         ),
     )
+    isempty(statistics_output_cards) || add_issue!(result.validation, missing_data(
+        "line $statistics_output_line", "expected a final STATISTICS output continuation card",
+    ))
     validate_over5a_controlled_source_rows!(result)
     validate_fixed_source_load_flow_rows!(result)
     validate_coupled_line_rows!(result)
@@ -1601,19 +1632,27 @@ function fixed_card_section_marker(tokens)
     return nothing
 end
 
-function parse_fixed_statistics_output_request!(result, line, line_no)
-    image = fixed_image(line)
+function parse_fixed_statistics_output_request!(result, images::Vector{String}, line_no)
+    image = first(images)
     option = fixed_int_or_default!(result, image, line_no, 1, 2, "statistics output option", 0)
     base = fixed_float_or_default!(result, image, line_no, 3, 14, "statistics output base", 0.0)
     (option === nothing || base === nothing) && return
     raw_base = fixed_field(image, 3, 14)
     !occursin('.', raw_base) && (base *= 0.001) # OVER29 uses E12.3.
-    fields = [fixed_field(image, col, col + 5) for col in 15:6:75]
+    fields = [
+        fixed_field(card, col, col + 5)
+        for (index, card) in enumerate(images)
+        for col in 15:6:(index == length(images) ? 75 : 69)
+    ]
     if option in (-1, -2, -3, -4)
         option <= -2 && iszero(base) && (base = 1.0)
         last_field = findlast(!isempty, fields)
+        incomplete_pair = any(
+            i -> isempty(fields[i]) != isempty(fields[i + 1]),
+            1:2:(length(fields) - 1),
+        )
         if !isfinite(base) || base <= 0 || last_field === nothing ||
-           isodd(last_field) || any(isempty, fields[1:last_field]) || "CONT." in fields
+           isodd(last_field) || incomplete_pair || "CONT." in fields
             add_issue!(result.validation, invalid_value("line $line_no",
                 "statistics branch output requires a positive base and complete endpoint pairs"))
             return
@@ -1622,7 +1661,7 @@ function parse_fixed_statistics_output_request!(result, line, line_no)
             :fixed_branch_voltage_statistics_request, :fixed_current_statistics_request,
             :fixed_power_statistics_request, :fixed_energy_statistics_request,
         )[-option]
-        record_control_card!(result, request_kind, [string(base); fields[1:last_field]], line_no)
+        record_control_card!(result, request_kind, [string(base); filter(!isempty, fields)], line_no)
         return
     end
     nodes = filter!(!isempty, fields)
