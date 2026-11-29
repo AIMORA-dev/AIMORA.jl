@@ -349,7 +349,8 @@ function _fixed_statistics_sampling_options(parsed::DeckParser.DeckParseResult)
         mode = fields[1] == "1" ? :uniform : :normal,
         clip_sigma = parse(Float64, fields[2]),
         sandnm = length(fields) >= 3 && fields[3] == "SANDNM",
-        phase = length(fields) == 6 ? Tuple(parse.(Float64, fields[4:6])) : nothing,
+        phase = length(fields) >= 6 ? Tuple(parse.(Float64, fields[4:6])) : nothing,
+        phase_applies_to_close = length(fields) < 7 || fields[7] == "2",
     )
 end
 
@@ -482,7 +483,8 @@ function _bpa_sandnm_schedules(parsed, options, count, table)
                 _fixed_statistics_normal_quantile(u, options.clip_sigma)
             local_time = something(rule.center_time_s) + rule.spread_s * deviation
             parent = parent_indices[ordinal]
-            command = parent == 0 ? local_time + delay_s : times[parent] + local_time
+            event_delay_s = options.phase_applies_to_close ? delay_s : 0.0
+            command = parent == 0 ? local_time + event_delay_s : times[parent] + local_time
             if parent != 0 && command < dt_s
                 # OVER12 label 690 resets the table position for this realization,
                 # discards the seed and first draw, and writes a zero command.

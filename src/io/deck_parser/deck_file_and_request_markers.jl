@@ -1626,17 +1626,19 @@ function record_fixed_statistics_sampling!(result, line, line_no)
     maximum = fixed_float_or_default!(result, image, line_no, 33, 40, "STATISTICS XMAXMX", 0.0)
     sigmax = fixed_float_or_default!(result, image, line_no, 65, 72, "STATISTICS SIGMAX", 0.0)
     all(!isnothing, (isw, itest, idist, increment, maximum, sigmax)) || return
-    if !(isw in (0, 1) && (itest == 1 || (itest == 0 && maximum < 0.0)) &&
+    phase_mode = (itest == 0 && maximum < 0.0) ||
+        (itest in (2, 3) && maximum < 0.0 && idist == 1)
+    if !(isw in (0, 1) && (itest == 1 || phase_mode) &&
          idist in (0, 1) && isfinite(maximum) &&
          all(x -> isfinite(x) && x >= 0, (increment, sigmax)))
         add_issue!(result.validation, invalid_value("line $line_no",
-            "fixed STATISTICS requires ITEST=1 or historical SANDNM with ITEST=0, ISW and IDIST of 0 or 1, finite XMAXMX, and nonnegative AINCR and SIGMAX"))
+            "fixed STATISTICS requires supported ITEST controls, ISW and IDIST of 0 or 1, finite XMAXMX, and nonnegative AINCR and SIGMAX"))
         return
     end
     record_fixed_statistics_bins!(result, line, line_no)
     fields = [string(idist), string(iszero(sigmax) ? 4.0 : sigmax)]
     maximum < 0.0 && push!(fields, "SANDNM")
-    if itest == 0
+    if phase_mode
         minimum_deg = fixed_float_or_default!(result, image, line_no, 41, 48, "STATISTICS DEGMIN", 0.0)
         maximum_deg = fixed_float_or_default!(result, image, line_no, 49, 56, "STATISTICS DEGMAX", 0.0)
         frequency = fixed_float_or_default!(result, image, line_no, 57, 64, "STATISTICS frequency", 0.0)
@@ -1649,6 +1651,7 @@ function record_fixed_statistics_sampling!(result, line, line_no)
         end_deg = iszero(maximum_deg) ? 360.0 : maximum_deg
         extent_deg = end_deg < minimum_deg ? 360.0 : end_deg - minimum_deg
         append!(fields, string.((minimum_deg, extent_deg, frequency > 0 ? frequency : 60.0)))
+        itest in (2, 3) && push!(fields, string(itest))
     end
     return record_control_card!(result, :fixed_statistics_sampling, fields, line_no)
 end
