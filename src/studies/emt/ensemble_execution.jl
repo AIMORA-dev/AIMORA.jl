@@ -382,13 +382,13 @@ function _fixed_statistics_timing_rules(parsed, options)
         end
         sigma = row.raw_open_time_s
         spread = options.mode == :uniform ? sqrt(3.0) * sigma : sigma
-        support = if options.mode == :uniform
-            options.sandnm ? 1.732050808f0 * sigma : spread
-        else
-            options.clip_sigma * sigma
+        if !(options.sandnm && options.mode === :uniform && !opening)
+            support = options.mode === :uniform ?
+                (options.sandnm ? 1.732050808f0 * sigma : spread) : options.clip_sigma * sigma
+            center >= support || throw(ArgumentError(
+                "fixed STATISTICS $event support reaches negative time for $(row.name)",
+            ))
         end
-        center >= support ||
-            throw(ArgumentError("fixed STATISTICS $event support reaches negative time for $(row.name)"))
         push!(rules, EMTSwitchTimingRule(row.name, event; mode = options.mode,
             center_time_s = center, spread_s = spread))
     end
@@ -435,22 +435,43 @@ end
 # Digest of the 100 single-precision values, in table order and network byte order.
 const _BPA_SANDNM_DIGEST = "5263c179fc5338a9ef7ee9082052165ac6ef0d4078e0b4efa4348ee95573c6ab"
 
-function _bpa_sandnm_schedules(parsed, options, count, table)
-    rules = _fixed_statistics_timing_rules(parsed, options)
-    parent_by_switch = DeckParser.deck_fixed_statistics_close_dependencies(parsed)
-    if count > 1 && options.mode === :uniform && isempty(parent_by_switch) &&
-       all(rule -> rule.event === :close, rules)
+function _check_bpa_uniform_closing_support(parsed, rules, parent_by_switch, count)
+    rows = Dict(row.name => row for row in DeckParser.deck_over5_switch_rows(parsed))
+    earliest_close_s = Inf
+    for rule in rules
+        name = rule.switch_name
+        center_s = 0.0
+        sigma_s = 0.0
+        # OVER5 walks from each switch back to its root, summing centers
+        # and accumulating the root-sum-square of the card spreads.
+        while true
+            row = rows[name]
+            parent = get(parent_by_switch, name, nothing)
+            center_s += parent === nothing ? row.close_time_s : row.raw_close_time_s
+            sigma_s = sqrt(sigma_s^2 + row.raw_open_time_s^2)
+            parent === nothing && break
+            name = parent
+        end
+        lower_s = center_s - 1.732050808f0 * sigma_s
+        lower_s >= 0.0 || throw(ArgumentError(
+            "fixed STATISTICS close support reaches negative time for $(rule.switch_name)",
+        ))
+        earliest_close_s = min(earliest_close_s, lower_s)
+    end
+    if count > 1
         horizon = deck_fixed_step_horizon(parsed)
-        # OVER5 compares the earliest supported close against the OVER1
-        # stop boundary before applying any sampled phase delay.
         stop_boundary_s = horizon.requested_t_end_s - horizon.dt_s / 2
-        earliest_close_s = minimum(
-            something(rule.center_time_s) - 1.732050808f0 / sqrt(3.0) * rule.spread_s
-            for rule in rules
-        )
         earliest_close_s < stop_boundary_s || throw(ArgumentError(
             "historical STATISTICS closing support starts at or after the stop boundary",
         ))
+    end
+end
+
+function _bpa_sandnm_schedules(parsed, options, count, table)
+    rules = _fixed_statistics_timing_rules(parsed, options)
+    parent_by_switch = DeckParser.deck_fixed_statistics_close_dependencies(parsed)
+    if options.mode === :uniform && all(rule -> rule.event === :close, rules)
+        _check_bpa_uniform_closing_support(parsed, rules, parent_by_switch, count)
     end
     table === nothing && throw(ArgumentError(
         "negative STATISTICS XMAXMX requires the historical bpa_sandnm_table input",
