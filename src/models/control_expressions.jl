@@ -552,11 +552,10 @@ end
 const _BPA_CONTROL_RANDOM_MODULUS = Int64(2_147_483_647)
 const _BPA_CONTROL_RANDOM_MULTIPLIER = Int64(16_807)
 
-function _bpa_control_random_stream(step::Int, draws_per_step::Int)
-    period = _BPA_CONTROL_RANDOM_MODULUS - 1
-    previous_draws = Int64(mod(widemul(step - 1, draws_per_step), period))
-    return Ref(powermod(_BPA_CONTROL_RANDOM_MULTIPLIER, previous_draws,
-        _BPA_CONTROL_RANDOM_MODULUS))
+function _advance_bpa_control_random_word(word::Int64, ticks::Int, draws_per_tick::Int)
+    modulus = _BPA_CONTROL_RANDOM_MODULUS
+    exponent = Int64(mod(widemul(ticks, draws_per_tick), modulus - 1))
+    return mod(word * powermod(_BPA_CONTROL_RANDOM_MULTIPLIER, exponent, modulus), modulus)
 end
 
 function _next_bpa_control_random!(state::Ref{Int64})

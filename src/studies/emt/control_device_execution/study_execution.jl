@@ -350,6 +350,7 @@ end
 function _run_deck_emt(
     parsed::DeckParser.DeckParseResult;
     capture_terminal_state::Val{C}=Val(false),
+    case_random_word::Union{Nothing,Base.RefValue{Int64}}=nothing,
     dt_s::Float64 = 20e-6,
     t_end_s::Float64 = 0.0,
     initial_voltage_source::Symbol = :none,
@@ -401,6 +402,8 @@ function _run_deck_emt(
        !synchronous_machine_output_runtime_enabled &&
        isempty(series_rlc_alterations) &&
        source_signal_provider isa IdentitySourceSignalProvider
+        case_random_word === nothing ||
+            throw(ArgumentError("TACS RAN requires a timestep-owned control expression runtime"))
         machine_horizon = run_deck_universal_machine_horizon(
             parsed;
             machine_index = universal_machine_definitions[1].machine_index,
@@ -424,6 +427,8 @@ function _run_deck_emt(
        initial_voltage_source in (:none, :synchronous_machine_terminals) &&
        isempty(series_rlc_alterations) &&
        source_signal_provider isa IdentitySourceSignalProvider
+        case_random_word === nothing ||
+            throw(ArgumentError("TACS RAN requires a timestep-owned control expression runtime"))
         synchronous_step_count = fixed_step_count(runtime_dt_s, runtime_t_end_s)
         synchronous_step_count > 0 || throw(ArgumentError(
             "synchronous-machine runtime requires at least one dynamic step",
@@ -529,6 +534,7 @@ function _run_deck_emt(
             recorded_step_indices = runtime_recorded_step_indices,
             series_rlc_alterations = series_rlc_alterations,
             store_step_updates = switched_nonlinear_dynamic_runtime,
+            case_random_word,
             source_signal_provider = source_signal_provider,
         )
         requested_trace = _deck_requested_electrical_trace(parsed, boundary_run.trace)
@@ -547,6 +553,8 @@ function _run_deck_emt(
             parsed,
             initial_control_voltage,
         )
+        case_random_word === nothing ||
+            (case_random_word[] = _deck_case_terminal_random_word(boundary_run.context))
         return _deck_emt_execution_result(
             trace,
             parsed,
@@ -575,8 +583,11 @@ function _run_deck_emt(
             t_end_s = runtime_t_end_s,
             recorded_step_indices = runtime_recorded_step_indices,
             source_signal_provider = source_signal_provider,
+            case_random_word,
         )
         trace = _append_deck_nonlinear_outputs(nonlinear_run.trace, nonlinear_run)
+        case_random_word === nothing ||
+            (case_random_word[] = _deck_case_terminal_random_word(nonlinear_run.context))
         return _deck_emt_execution_result(
             trace,
             parsed,
@@ -680,6 +691,7 @@ function _run_deck_emt(
             parsed,
             steady_state_sample = initial_sample,
         )
+    case_random_word === nothing || _seed_deck_case_random_stream!(context, case_random_word[])
     trace = run_deck_emt(context; initial_voltage_sample = initial_sample)
     trace = _append_deck_control_system_outputs(
         trace,
@@ -687,6 +699,8 @@ function _run_deck_emt(
         initial_sample === nothing ? nothing : initial_control_voltage;
         steady_state_sample = initial_sample,
     )
+    case_random_word === nothing ||
+        (case_random_word[] = _deck_case_terminal_random_word(context))
     return _deck_emt_execution_result(
         trace,
         parsed,

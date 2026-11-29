@@ -1044,6 +1044,7 @@ function _run_primary_nonlinear_deck(
     t_end_s::Float64,
     recorded_step_indices = nothing,
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
+    case_random_word::Union{Nothing,Base.RefValue{Int64}} = nothing,
 )
     context = initialize_step_context(
         parsed;
@@ -1052,6 +1053,7 @@ function _run_primary_nonlinear_deck(
         recorded_step_indices = recorded_step_indices,
         source_signal_provider = source_signal_provider,
     )
+    case_random_word === nothing || _seed_deck_case_random_stream!(context, case_random_word[])
     all(
         element -> element isa Union{
             ConductanceBranch,
@@ -2130,6 +2132,7 @@ function run_deck_emt_with_over16_boundary(
         SeriesRLCAlteration[],
     store_step_updates::Bool = true,
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
+    case_random_word::Union{Nothing,Base.RefValue{Int64}} = nothing,
 )
     runtime = _prepare_dynamic_deck_runtime(
         parsed,
@@ -2157,6 +2160,7 @@ function run_deck_emt_with_over16_boundary(
         store_step_updates = store_step_updates,
         source_signal_provider = source_signal_provider,
     )
+    case_random_word === nothing || _seed_deck_case_random_stream!(runtime.context, case_random_word[])
     return _run_prepared_dynamic_deck!(runtime)
 end
 

@@ -480,6 +480,7 @@ mutable struct ControlSystemExecutionState
     functions::Vector{ControlTransferFunction}
     function_states::Vector{ControlFunctionRuntimeState}
     devices::Vector{ControlSystemDevice}
+    bpa_random_initial_word::Int64
     device_input_history::Dict{Symbol,Float64}
     output_names::Vector{Symbol}
     deltat_s::Float64
@@ -731,6 +732,7 @@ function ControlSystemExecutionState(
             for function_row in functions
         ],
         collect(devices),
+        Int64(1),
         Dict{Symbol,Float64}(),
         collect(output_names),
         step_s,

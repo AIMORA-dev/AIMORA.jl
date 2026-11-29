@@ -45,11 +45,29 @@ function _advance_control_system_expressions!(
     # Every expression runs once per accepted tick in deck order. Reconstructing
     # the stream from the absolute tick makes repeated trials and restart agree.
     stream = step > 0 && draws_per_step > 0 ?
-        _bpa_control_random_stream(step, draws_per_step) : nothing
+        Ref(_advance_bpa_control_random_word(
+            state.bpa_random_initial_word, step - 1, draws_per_step,
+        )) : nothing
     for runtime in runtimes
         step == 0 && runtime.random_draw_count > 0 && continue
         state.values[runtime.program.output_name] =
             evaluate_control_expression!(runtime, state.values; bpa_random_stream = stream)
     end
     return length(runtimes)
+end
+
+function _seed_deck_case_random_stream!(context::EMTStepContext, word::Int64)
+    runtime = context.control_system_runtime
+    runtime !== nothing && any(expr -> expr.random_draw_count > 0, runtime.control_expressions) ||
+        throw(ArgumentError("TACS RAN requires a timestep-owned control expression runtime"))
+    runtime.state.bpa_random_initial_word = word
+    return nothing
+end
+
+function _deck_case_terminal_random_word(context::EMTStepContext)
+    runtime = context.control_system_runtime
+    draws_per_tick = sum(expr -> expr.random_draw_count, runtime.control_expressions; init = 0)
+    return _advance_bpa_control_random_word(
+        runtime.state.bpa_random_initial_word, context.step_index - 1, draws_per_tick,
+    )
 end

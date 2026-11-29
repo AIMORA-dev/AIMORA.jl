@@ -614,13 +614,17 @@ function run_deck_case_sequence_emt(
     initializations::AbstractDict{<:Integer,<:DeckCaseInitialization}=
         Dict{Int,DeckCaseInitialization}(),
 )
-    if length(sequence.cases) > 1
-        for data_case in sequence.cases
-            rows = DeckParser.deck_control_system_expression_rows(data_case.parsed)
-            any(row -> occursin(r"\bRAN\s*\("i, row.expression), rows) || continue
-            throw(ArgumentError("TACS RAN across BPA data cases requires a shared case-sequence stream"))
-        end
+    random_cases = map(sequence.cases) do data_case
+        rows = DeckParser.deck_control_system_expression_rows(data_case.parsed)
+        return any(row -> occursin(r"\bRAN\s*\("i, row.expression), rows)
     end
+    if any(random_cases) && any(
+        data_case -> DeckParser.deck_output_schedule_options(data_case.parsed).energization_count != 0,
+        sequence.cases,
+    )
+        throw(ArgumentError("TACS RAN with statistical energization requires a shared switching stream"))
+    end
+    random_word = Ref(Int64(1))
     runs = DeckCaseRun[]
     accepted_initialization_reports = Dict{Int,EMTInitializationReport}()
     known_case_indices = Set(data_case.case_index for data_case in sequence.cases)
@@ -628,7 +632,7 @@ function run_deck_case_sequence_emt(
         throw(ArgumentError(
             "case-sequence initialization map contains an unknown case index",
         ))
-    for data_case in sequence.cases
+    for (data_case, uses_random) in zip(sequence.cases, random_cases)
         parsed = data_case.parsed
         assert_deck_valid!(parsed)
         auxiliary = run_deck_auxiliary_studies(
@@ -642,13 +646,15 @@ function run_deck_case_sequence_emt(
         initialization_source_case_index = nothing
         trace = nothing
         if execution_kind in (:emt, :emt_with_auxiliary)
+            case_random_word = uses_random ? random_word : nothing
             if initialization === nothing
-                trace = run_deck_emt(
+                trace = _run_deck_emt(
                     parsed;
                     dt_s,
                     t_end_s,
                     time_horizon,
                     output_schedule,
+                    case_random_word,
                 )
             else
                 initialization_source_case_index =
@@ -685,9 +691,11 @@ function run_deck_case_sequence_emt(
                     if initialization_accepted(initialized)
                         accepted_initialization_reports[data_case.case_index] =
                             initialized.report
-                        trace = evaluate_emt_study!(
-                            EMTStudyWorkspace(initialized.prepared),
-                        )
+                        workspace = EMTStudyWorkspace(initialized.prepared)
+                        context = workspace.runtime.context
+                        uses_random && _seed_deck_case_random_stream!(context, random_word[])
+                        trace = evaluate_emt_study!(workspace)
+                        uses_random && (random_word[] = _deck_case_terminal_random_word(context))
                         execution_kind = execution_kind === :emt ?
                             :initialized_emt : :initialized_emt_with_auxiliary
                     else

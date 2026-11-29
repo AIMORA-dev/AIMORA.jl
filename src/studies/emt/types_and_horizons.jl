@@ -247,7 +247,7 @@ using ..TACS: AlgebraicControlAssignment,
               initialize_control_function_steady_state!,
               initialize_control_system_utilities!,
               _CONTROL_SYSTEM_UTILITY_VALUES,
-              _bpa_control_random_stream
+              _advance_bpa_control_random_word
 using ..TACS: sinusoidal_control_signal_phasor,
               sinusoidal_control_signal_value
 using ..Sources: analytic_source_value
