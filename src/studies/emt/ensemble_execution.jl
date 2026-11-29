@@ -79,10 +79,11 @@ struct EMTSwitchEventSchedule
     event_times_s::Vector{Float64}
     dependency_invariants_passed::Bool
     reference_angle_deg::Float64
+    zero_time_fallback_switches::Vector{Symbol}
 end
 
-EMTSwitchEventSchedule(index, names, events, times, checked) =
-    EMTSwitchEventSchedule(index, names, events, times, checked, 0.0)
+EMTSwitchEventSchedule(index, names, events, times, checked, angle_deg=0.0) =
+    EMTSwitchEventSchedule(index, names, events, times, checked, angle_deg, Symbol[])
 
 struct EMTDistributionFit
     distribution::Symbol
@@ -461,23 +462,28 @@ function _bpa_sandnm_schedules(parsed, options, count, table)
             (angle, angle / (360.0 * frequency_hz), Int(!linear_bias))
         end
         times = Float64[]
+        zero_time_fallback_switches = Symbol[]
+        cursor = 1 + phase_draws
         for (ordinal, rule) in enumerate(rules)
-            u = Float64(table[mod1(offset + 1 + phase_draws + ordinal, length(table))])
+            cursor += 1
+            u = Float64(table[mod1(offset + cursor, length(table))])
             deviation = options.mode == :uniform ? 2.0 * u - 1.0 :
                 _fixed_statistics_normal_quantile(u, options.clip_sigma)
             local_time = something(rule.center_time_s) + rule.spread_s * deviation
             parent = parent_indices[ordinal]
-            if parent == 0
-                push!(times, local_time + delay_s)
-            else
-                command = times[parent] + local_time
-                command >= dt_s || throw(ArgumentError(
-                    "dependent STATISTICS close below DELTAT requires historical redraw",
-                ))
-                push!(times, command)
+            command = parent == 0 ? local_time + delay_s : times[parent] + local_time
+            if parent != 0 && command < dt_s
+                # OVER12 label 690 resets the table position for this realization,
+                # discards the seed and first draw, and writes a zero command.
+                cursor = 2
+                command = 0.0
+                push!(zero_time_fallback_switches, rule.switch_name)
             end
+            push!(times, command)
         end
-        return EMTSwitchEventSchedule(index, copy(names), copy(events), times, true, angle_deg)
+        return EMTSwitchEventSchedule(
+            index, copy(names), copy(events), times, true, angle_deg, zero_time_fallback_switches,
+        )
     end
 end
 
@@ -575,6 +581,16 @@ function _apply_ensemble_schedule!(
         length(schedule.events) ==
         length(schedule.event_times_s) ||
         throw(ArgumentError("ensemble schedule vectors must have equal length"))
+    if !isempty(schedule.zero_time_fallback_switches)
+        dependencies = DeckParser.deck_fixed_statistics_close_dependencies(parsed)
+        for name in schedule.zero_time_fallback_switches
+            index = findfirst(==(name), schedule.switch_names)
+            if index === nothing || !haskey(dependencies, name) ||
+               schedule.events[index] != :close || !iszero(schedule.event_times_s[index])
+                throw(ArgumentError("zero-time fallback requires a zero dependent closing command"))
+            end
+        end
+    end
     for index in eachindex(schedule.switch_names)
         name = schedule.switch_names[index]
         element_index = findfirst(==(name), parsed.element_names)
@@ -585,6 +601,10 @@ function _apply_ensemble_schedule!(
             throw(ArgumentError("ensemble schedule element $name is not a time switch"))
         event = schedule.events[index]
         time = schedule.event_times_s[index]
+        if schedule.energization_index > 1 && name in schedule.zero_time_fallback_switches
+            # BPA restores subsequent realizations at the first positive step.
+            time = deck_fixed_step_horizon(parsed).dt_s
+        end
         event == :close ?
             (element.close_time_s = time) :
             event == :open ?
@@ -807,6 +827,9 @@ function _ensemble_replay_signature(
             hash_value =
                 (hash_value ⊻ reinterpret(UInt64, schedule.event_times_s[index])) *
                 UInt64(0x100000001b3)
+            if schedule.switch_names[index] in schedule.zero_time_fallback_switches
+                hash_value = (hash_value ⊻ UInt64(1)) * UInt64(0x100000001b3)
+            end
         end
     end
     return hash_value

@@ -751,12 +751,26 @@ function _deck_closed_switch_grounded_path_current(
             return nothing
         end
     end
-    to_ground_current =
-        _deck_switch_grounded_conductance_current(boundary_run, to_node, voltage)
-    to_ground_current !== nothing && return to_ground_current
-    from_ground_current =
-        _deck_switch_grounded_conductance_current(boundary_run, from_node, voltage)
-    from_ground_current !== nothing && return -from_ground_current
+    context = hasproperty(boundary_run, :context) ? boundary_run.context : boundary_run
+    voltage_values = _deck_float64_voltage_values(voltage)
+    for (endpoint, sign) in ((to_node, 1), (from_node, -1))
+        ground_current = _deck_switch_grounded_conductance_current(
+            context, endpoint, voltage_values,
+        )
+        ground_current === nothing && continue
+        source_runtime = context.source_function_runtime
+        source_runtime !== nothing && endpoint in source_runtime.plan.source_node_values && continue
+        connected_elements = count(context.system.elements) do element
+            if element isa Union{TheveninSource,CurrentInjection}
+                return element.node == endpoint
+            elseif element isa TwoTerminalTheveninSource
+                return element.a == endpoint || element.b == endpoint
+            end
+            snapshot = branch_companion_snapshot(element, voltage_values, context.dt_s)
+            return snapshot !== nothing && (snapshot.a == endpoint || snapshot.b == endpoint)
+        end
+        connected_elements == 1 && return sign * ground_current
+    end
     return nothing
 end
 
