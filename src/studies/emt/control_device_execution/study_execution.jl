@@ -134,6 +134,23 @@ end
 _deck_has_coupled_lumped_impedance(parsed::DeckParser.DeckParseResult) =
     any(row -> row.line_kind === :mutual_source_equivalent, parsed.coupled_line_rows)
 
+function _deck_uses_coupled_rl_ac_startup(parsed::DeckParser.DeckParseResult)
+    return _deck_has_started_sinusoidal_voltage_sources(parsed) &&
+           isempty(parsed.node_initial_condition_rows) &&
+           _deck_has_coupled_lumped_impedance(parsed) &&
+           all(row -> row.line_kind == :mutual_source_equivalent, parsed.coupled_line_rows) &&
+           all(element -> element isa Union{ConductanceBranch,TheveninSource}, parsed.elements) &&
+           !_deck_has_nonlinear_runtime_owners(parsed) &&
+           all(isempty, (
+               parsed.bergeron_line_rows, parsed.coupled_phase_pi_section_rows,
+               parsed.sampled_frequency_line_rows, parsed.semlyen_line_groups,
+               parsed.rational_frequency_line_groups, parsed.generator_equivalent_rows,
+               parsed.universal_machine_definition_rows, parsed.control_system_source_rows,
+               parsed.control_system_function_rows, parsed.control_system_expression_rows,
+               parsed.control_system_device_rows, parsed.over5_switch_rows,
+           ))
+end
+
 function _deck_uses_coupled_ac_history_startup(parsed::DeckParser.DeckParseResult)
     return _deck_has_started_sinusoidal_voltage_sources(parsed) &&
            isempty(parsed.control_system_source_rows) &&
@@ -215,6 +232,7 @@ function _deck_bpa_initial_sample(
             return merge(sample, (stage_distributed_line_tick_zero = true,))
         end
         if _deck_uses_scalar_reactive_ac_startup(parsed) || _deck_uses_coupled_ac_history_startup(parsed) ||
+           _deck_uses_coupled_rl_ac_startup(parsed) ||
            (!isempty(parsed.coupled_phase_pi_section_rows) &&
             any(DeckParser._active_steady_state_frequency_source, parsed.over5a_source_rows))
             return _deck_fixed_source_initial_voltage_sample(
