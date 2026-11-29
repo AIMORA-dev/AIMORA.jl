@@ -1356,17 +1356,16 @@ function parse_deck_lines(
 end
 
 function _resolve_fixed_statistics_target!(result::DeckParseResult)
-    targets = filter(card -> card.kind == :fixed_statistics_close_target, result.control_cards)
-    isempty(targets) && return
-    if length(targets) != 1 || any(
+    target = deck_fixed_statistics_close_target(result)
+    target === nothing && return
+    if any(
         row -> row.layout_kind === :statistical_current_margin_opening,
         result.over5_switch_rows,
     )
         add_issue!(result.validation, invalid_value("fixed STATISTICS",
-            "TARGET requires one selected switch and statistical closes without random openings"))
+            "TARGET requires statistical closes without random openings"))
         return
     end
-    target = Symbol(only(only(targets).tokens))
     center = only(row.raw_close_time_s for row in result.over5_switch_rows if row.name == target)
     dependencies = deck_fixed_statistics_close_dependencies(result)
     nominal_times = Dict{Symbol,Float64}()
