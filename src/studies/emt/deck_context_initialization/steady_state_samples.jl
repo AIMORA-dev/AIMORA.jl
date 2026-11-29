@@ -79,12 +79,14 @@ function _stamp_coupled_lumped_sequence_steady_state_admittance!(
     bpa_fixed_source_startup::Bool=false,
 )
     default_frequency_hz = _deck_steady_state_frequency_hz(parsed)
-    input_frequency_hz = DeckParser.deck_fixed_time_horizon_options(parsed).x_frequency_hz
-    input_angular_frequency = 2.0 * pi *
-        (input_frequency_hz > 0.0 ? input_frequency_hz : default_frequency_hz)
-    # The BPA deck uses mH when its reactance frequency is blank.
-    card_inductance_scale = DeckParser.fixed_card_branch_timestep_inductance(1.0, input_frequency_hz)
     for impedance in DeckParser.deck_coupled_lumped_sequence_impedances(parsed)
+        # OVER8 takes XOPTBR from the first stored branch of the group.
+        input_frequency_hz = DeckParser.fixed_branch_reactance_frequency_hz(
+            parsed, first(impedance.line_numbers),
+        )
+        input_angular_frequency = 2.0 * pi *
+            (input_frequency_hz > 0.0 ? input_frequency_hz : default_frequency_hz)
+        card_inductance_scale = DeckParser.fixed_card_branch_timestep_inductance(1.0, input_frequency_hz)
         frequency_hz = _steady_state_terminal_frequency_hz(
             frequency_partition,
             vcat(impedance.from_node_indices, impedance.to_node_indices),

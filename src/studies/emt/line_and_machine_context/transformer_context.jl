@@ -604,16 +604,6 @@ function _branch_phase_voltage(
     return from_voltage - to_voltage
 end
 
-function _coupled_lumped_sequence_timestep_inductance(
-    parsed::DeckParser.DeckParseResult,
-    raw_inductance::Real,
-)
-    return DeckParser.fixed_card_branch_timestep_inductance(
-        parsed,
-        Float64(raw_inductance),
-    )
-end
-
 _coupled_lumped_sequence_history_name(impedance) = Symbol(impedance.name, "_source_equivalent_history")
 
 function coupled_lumped_sequence_history_injection_elements(
@@ -627,9 +617,12 @@ function coupled_lumped_sequence_history_injection_elements(
     element_names = Symbol[]
     element_line_numbers = Int[]
     for impedance in DeckParser.deck_coupled_lumped_sequence_impedances(parsed)
+        input_frequency_hz = DeckParser.fixed_branch_reactance_frequency_hz(
+            parsed, first(impedance.line_numbers),
+        )
         if impedance.input_kind == :triangular_matrix
             physical_inductance = map(
-                value -> _coupled_lumped_sequence_timestep_inductance(parsed, value),
+                value -> DeckParser.fixed_card_branch_timestep_inductance(value, input_frequency_hz),
                 impedance.phase_inductance_matrix,
             )
             push!(
@@ -666,16 +659,14 @@ function coupled_lumped_sequence_history_injection_elements(
                 impedance.from_node_indices[3],
                 impedance.to_node_indices[3],
                 impedance.zero_sequence_resistance,
-                _coupled_lumped_sequence_timestep_inductance(
-                    parsed,
-                    impedance.zero_sequence_inductance,
+                DeckParser.fixed_card_branch_timestep_inductance(
+                    impedance.zero_sequence_inductance, input_frequency_hz,
                 ),
                 0.0,
                 0.0,
                 impedance.positive_sequence_resistance,
-                _coupled_lumped_sequence_timestep_inductance(
-                    parsed,
-                    impedance.positive_sequence_inductance,
+                DeckParser.fixed_card_branch_timestep_inductance(
+                    impedance.positive_sequence_inductance, input_frequency_hz,
                 ),
                 0.0,
                 0.0,

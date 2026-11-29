@@ -803,17 +803,24 @@ function parse_deck_lines(
            fixed_card_branch_vintage_mode(tokens) === nothing &&
            !study_option_request_card(tokens)
             previous_rows = length(result.over2_branch_rows)
+            previous_coupled_rows = length(result.coupled_line_rows)
+            continuation = coupled_lumped_numeric_continuation_row(result, fixed_image(line))
             accepted = parse_bpa_fixed_branch_card!(
                 result, line, line_no;
                 branch_vintage_mode = fixed_branch_vintage_mode,
                 unit_frequencies = branch_unit_override,
             )
-            if !accepted || length(result.over2_branch_rows) != previous_rows + 1 ||
-               last(result.over2_branch_rows).source_kind != :scalar ||
-               last(result.over2_branch_rows).layout_kind == :free_field
+            scalar = length(result.over2_branch_rows) == previous_rows + 1 &&
+                last(result.over2_branch_rows).source_kind == :scalar &&
+                last(result.over2_branch_rows).layout_kind != :free_field
+            coupled = length(result.coupled_line_rows) == previous_coupled_rows + 1 &&
+                last(result.coupled_line_rows).line_kind == :mutual_source_equivalent &&
+                ismissing(last(result.coupled_line_rows).reference_from_node_value) &&
+                ismissing(last(result.coupled_line_rows).reference_to_node_value)
+            if !accepted || !(scalar || coupled || continuation)
                 add_issue!(result.validation, unknown_field(
                     "line $line_no",
-                    "\$UNITS is supported for direct scalar fixed-field branches",
+                    "\$UNITS is supported for direct scalar and coupled R-L fixed-field branches",
                 ))
             end
             continue

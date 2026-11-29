@@ -1518,6 +1518,13 @@ function fixed_branch_unit_override(result::DeckParseResult, frequencies)
         frequencies
 end
 
+function fixed_branch_reactance_frequency_hz(result::DeckParseResult, line_no::Int)
+    index = findlast(row -> row.request_kind === :branch_units && row.line_no < line_no,
+        result.study_option_request_rows)
+    return index === nothing ? deck_fixed_time_horizon_options(result).x_frequency_hz :
+        result.study_option_request_rows[index].numeric_values[1]
+end
+
 function steady_state_generated_branch_input_count(result::DeckParseResult)
     return length(result.universal_machine_definition_rows) +
            length(result.synchronous_machine_model_parameter_rows) +
