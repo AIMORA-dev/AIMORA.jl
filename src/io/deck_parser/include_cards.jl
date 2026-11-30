@@ -1,7 +1,14 @@
 const _DECK_INCLUDE_CARD = r"^\s*\$INCLUDE(?:[\s,]|$)"i
-const _DECK_INCLUDE_UNSUPPORTED_CARD = r"^\s*\$(?:PREFIX|SUFFIX|LEVEL|DUMMY)(?:[\s,]|$)"i
+const _DECK_INCLUDE_QUALIFIER = r"^\s*\$(?:PREFIX|SUFFIX)(?:[\s,]|$)"i
+const _DECK_INCLUDE_UNSUPPORTED_CARD = r"^\s*\$(?:LEVEL|DUMMY)(?:[\s,]|$)"i
 
 using ..ValidationCore: ValidationIssue
+
+mutable struct _DeckIncludeQualifiers
+    entry_directory::String
+    prefix::String
+    suffix::String
+end
 
 function _include_pointer_row(line::String, location::String)
     isascii(line) || throw(ArgumentError("$location: include pointer cards must be ASCII"))
@@ -79,12 +86,25 @@ function _substitute_deck_include_arguments!(
     return header_count
 end
 
+function _has_later_include_in_case(cards::Vector{String}, row::Int)
+    for index in (row + 1):length(cards)
+        card = cards[index]
+        if startswith(card, "\$EOF") || begin_new_data_case_card(deck_tokens(card))
+            return false
+        end
+        occursin(_DECK_INCLUDE_CARD, card) && return true
+    end
+    return false
+end
+
 function _collect_deck_include_cards!(
     expanded::Vector{String}, origins::Vector{String}, cards::Vector{String},
-    root::String, file::String, site::String, stack::Set{String};
+    root::String, file::String, site::String, stack::Set{String}, qualifiers::_DeckIncludeQualifiers;
     arguments=String[],
+    qualifier_changes_allowed::Bool=true,
 )
     header_count = _substitute_deck_include_arguments!(cards, arguments, site, file)
+    saw_include = false
     for row in (header_count + 1):length(cards)
         card = cards[row]
         location = isempty(site) ? "$file:$row" : "$site -> $file:$row"
@@ -95,12 +115,28 @@ function _collect_deck_include_cards!(
         occursin(_DECK_INCLUDE_UNSUPPORTED_CARD, card) && throw(ArgumentError(
             "$location: unsupported DATAIN include directive",
         ))
-        if occursin(_DECK_INCLUDE_CARD, card)
+        if occursin(_DECK_INCLUDE_QUALIFIER, card)
+            qualifier_changes_allowed && !saw_include || throw(ArgumentError(
+                "$location: DATAIN qualifier changes with preceding or pending sibling includes are unsupported",
+            ))
+            fields = deck_tokens(card)
+            length(fields) == 2 || throw(ArgumentError(
+                "$location: DATAIN filename qualifier requires exactly one nonblank value",
+            ))
+            if uppercase(fields[1]) == "\$PREFIX"
+                qualifiers.prefix = fields[2]
+            else
+                qualifiers.suffix = fields[2]
+            end
+        elseif occursin(_DECK_INCLUDE_CARD, card)
             fields = deck_tokens(card)
             length(fields) >= 2 || throw(ArgumentError("$location: missing include filename"))
-            name = fields[2]
-            isabspath(name) && throw(ArgumentError("$location: include filename must be relative"))
-            path = joinpath(dirname(file), name)
+            !isabspath(fields[2]) || throw(ArgumentError("$location: include filename must be relative"))
+            name = qualifiers.prefix * fields[2] * qualifiers.suffix
+            !isabspath(name) || throw(ArgumentError("$location: qualified include filename must be relative"))
+            qualified = !isempty(qualifiers.prefix) || !isempty(qualifiers.suffix)
+            directory = qualified ? qualifiers.entry_directory : dirname(file)
+            path = joinpath(directory, name)
             isfile(path) || throw(ArgumentError("$location: include file does not exist: $path"))
             included = realpath(path)
             relative = relpath(included, root)
@@ -110,13 +146,18 @@ function _collect_deck_include_cards!(
             included in stack && throw(ArgumentError("$location: recursive include of $included"))
             push!(stack, included)
             _collect_deck_include_cards!(
-                expanded, origins, readlines(included), root, included, location, stack;
+                expanded, origins, readlines(included), root, included, location, stack, qualifiers;
                 arguments=fields[3:end],
+                qualifier_changes_allowed=qualifier_changes_allowed && !_has_later_include_in_case(cards, row),
             )
             delete!(stack, included)
+            saw_include = true
         else
             push!(expanded, card)
             push!(origins, location)
+            if saw_include && begin_new_data_case_card(deck_tokens(card))
+                saw_include = false
+            end
         end
     end
     return nothing
@@ -134,7 +175,8 @@ function _expand_deck_includes(lines, source, source_path, include_root)
     file = source_path === nothing ? joinpath(root, basename(source)) : abspath(source_path)
     stack = isfile(file) ? Set([realpath(file)]) : Set{String}()
     expanded, origins = String[], String[]
-    _collect_deck_include_cards!(expanded, origins, cards, root, file, "", stack)
+    qualifiers = _DeckIncludeQualifiers(dirname(file), "", "")
+    _collect_deck_include_cards!(expanded, origins, cards, root, file, "", stack, qualifiers)
     return expanded, origins
 end
 
