@@ -3787,7 +3787,7 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                     any(control -> control.source_type in (11, 14, 23, 24, 90, 91, 93) && control.name == row.node,
                         result.control_system_source_rows) ||
                     any(control -> control.name == row.node, result.control_system_expression_rows) ||
-                    any(control -> control.device_type in (51, 52, 53, 54, 59) && control.name == row.node,
+                    any(control -> control.device_type in (51, 52, 53, 54, 56, 59) && control.name == row.node,
                         result.control_system_device_rows) ||
                     (row.iform == 60 && row.node_value < 0 &&
                      any(control -> control.source_type == 92 && control.name == row.node,
