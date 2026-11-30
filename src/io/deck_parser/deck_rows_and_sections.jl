@@ -176,6 +176,7 @@ function deck_control_system_expression_rows(result::DeckParseResult)
             row.name,
             row.expression,
             row.raw_text,
+            row.initial_model_output,
         )
         for row in result.control_system_expression_rows
     ]

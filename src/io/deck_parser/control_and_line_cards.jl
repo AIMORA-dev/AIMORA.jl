@@ -2367,6 +2367,47 @@ function control_system_optional_fixed_name(
     return isempty(name) ? missing : Symbol(name)
 end
 
+function parse_scalar_control_model!(result::DeckParseResult, cards, line_no::Int)
+    rows = uppercase.(strip.(cards))
+    unsupported() = add_issue!(result.validation, unknown_field(
+        "line $line_no",
+        "COPY MODEL/USE requires one scalar state, constant INIT, additive EXEC, and a named output binding",
+    ))
+    length(rows) == 14 || return unsupported()
+    rows[[5, 7, 8, 10, 11, 14]] ==
+        ["INIT", "ENDINIT", "EXEC", "ENDEXEC", "ENDMODEL", "ENDUSE"] || return unsupported()
+    output = match(r"^OUTPUT\s+([A-Z][A-Z0-9_]{0,5})$", rows[1])
+    model = match(r"^MODEL\s+([A-Z][A-Z0-9_]*)$", rows[2])
+    state = match(r"^VAR\s+([A-Z][A-Z0-9_]*)$", rows[3])
+    use = match(r"^USE\s+([A-Z][A-Z0-9_]*)\s+AS\s+([A-Z][A-Z0-9_]*)$", rows[12])
+    initial = match(r"^([A-Z][A-Z0-9_]*)\s*:=\s*(.+)$", rows[6])
+    advance = match(r"^([A-Z][A-Z0-9_]*)\s*:=\s*([A-Z][A-Z0-9_]*)\s*([+-])\s*(.+)$", rows[9])
+    binding = match(r"^OUTPUT\s+([A-Z][A-Z0-9_]*)\s*:=\s*([A-Z][A-Z0-9_]*)$", rows[13])
+    any(isnothing, (output, model, state, use, initial, advance, binding)) &&
+        return unsupported()
+    output_name = output.captures[1]
+    state_name = state.captures[1]
+    split(rows[4]) == ["OUTPUT", state_name] &&
+        model.captures[1] == use.captures[1] &&
+        initial.captures[1] == advance.captures[1] == advance.captures[2] == state_name &&
+        binding.captures[1] == output_name && binding.captures[2] == state_name ||
+        return unsupported()
+    seed = tryparse(Float64, replace(initial.captures[2], 'D' => 'E'))
+    increment = tryparse(Float64, replace(advance.captures[4], 'D' => 'E'))
+    seed !== nothing && increment !== nothing && isfinite(seed) && isfinite(increment) ||
+        return unsupported()
+    step_increment = advance.captures[3] == "-" ? -increment : increment
+    initial_output = seed + step_increment
+    isfinite(initial_output) || return unsupported()
+    any(row -> row.initial_model_output !== nothing, result.control_system_expression_rows) &&
+        return unsupported()
+    push!(result.control_system_expression_rows, DeckControlSystemExpressionRow(
+        line_no, 0, Symbol(output_name), "$output_name + ($step_increment)",
+        join(cards, "\n"), initial_output,
+    ))
+    return record_card!(result, :scalar_control_model)
+end
+
 function control_system_tail_signal_names(line::AbstractString)
     text = String(line)
     tail = lastindex(text) >= 51 ? text[51:lastindex(text)] : ""

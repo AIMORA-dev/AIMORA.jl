@@ -1249,7 +1249,11 @@ struct DeckControlSystemExpressionRow
     name::Symbol
     expression::String
     raw_text::String
+    initial_model_output::Union{Nothing,Float64}
 end
+
+DeckControlSystemExpressionRow(line_no, group_type, name, expression, raw_text) =
+    DeckControlSystemExpressionRow(line_no, group_type, name, expression, raw_text, nothing)
 
 struct DeckControlSystemSourceRow
     line_no::Int

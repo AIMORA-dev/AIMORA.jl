@@ -8,6 +8,11 @@ function _deck_control_system_expression_runtimes(
         arithmetic = DeckParser._is_fixed_tacs_accumulator(image, row.group_type) ?
             :bpa_accumulator : :bpa_factor
         program = _compile_control_expression(row.name, row.expression, arithmetic)
+        if row.initial_model_output !== nothing
+            push!(program.instructions, ControlExpressionInstruction(
+                :model_startup, row.initial_model_output, row.name,
+            ))
+        end
         return ControlExpressionRuntime(program)
     end
     if any(runtime -> runtime.random_draw_count > 0, runtimes)
@@ -35,6 +40,22 @@ function _deck_control_system_expression_runtimes(
         state.values[row.name] = 0.0
     end
     return runtimes
+end
+
+function _initialize_scalar_model_outputs!(runtime)
+    runtime === nothing && return nothing
+    for expression in runtime.control_expressions
+        initial = last(expression.program.instructions)
+        initial.operation == :model_startup || continue
+        runtime.state.values[initial.name] = initial.value
+    end
+    return nothing
+end
+
+function _has_scalar_model_output(runtime)
+    runtime === nothing && return false
+    return any(expression -> last(expression.program.instructions).operation == :model_startup,
+               runtime.control_expressions)
 end
 
 function _advance_control_system_expressions!(

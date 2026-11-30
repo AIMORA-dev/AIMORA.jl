@@ -488,8 +488,11 @@ function record_step!(
         throw(ArgumentError("voltage length must match context node count"))
     update_power_energy && _update_deck_power_energy_state!(context, voltage)
     output_values = @view context.output_step_values[:, 1]
-    isempty(output_values) ||
+    if !isempty(output_values)
         _record_context_outputs!(context.output_step_values, 1, context, voltage)
+    elseif _has_scalar_model_output(context.control_system_runtime)
+        _record_control_system_network_outputs!(context.output_step_values, 1, context, voltage, 1)
+    end
     _update_context_extrema!(context, voltage, output_values)
     column = _recorded_trace_column!(context, context.step_index)
     if column > 0
@@ -499,6 +502,7 @@ function record_step!(
         end
         context.output_pu[:, column] .= output_values
     end
+    context.step_index == 0 && _initialize_scalar_model_outputs!(context.control_system_runtime)
     context.step_index += 1
     context.t_s = min(context.step_index, context.step_count) * context.dt_s
     return voltage

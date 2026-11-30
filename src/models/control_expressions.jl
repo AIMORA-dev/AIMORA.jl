@@ -631,6 +631,7 @@ function evaluate_control_expression!(
     stack_index = 0
     for instruction in runtime.program.instructions
         operation = instruction.operation
+        operation == :model_startup && continue
         if operation == :literal
             stack_index += 1
             runtime.stack[stack_index] = instruction.value

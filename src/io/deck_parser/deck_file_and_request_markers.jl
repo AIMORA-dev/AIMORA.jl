@@ -278,8 +278,30 @@ function _parse_deck_records(
     statistics_output_cards = String[]
     statistics_output_line = 0
     sampled_section_end_pending = false
+    scalar_model_cards = String[]
+    scalar_model_line = 0
     for (line_no, line) in deck_logical_records!(result, lines)
         tokens = deck_tokens(line)
+        if scalar_model_line != 0
+            if uppercase(strip(line)) == "ENDTACS"
+                parse_scalar_control_model!(result, scalar_model_cards, scalar_model_line)
+                empty!(scalar_model_cards)
+                scalar_model_line = 0
+                continue
+            elseif begin_new_data_case_card(tokens)
+                add_issue!(result.validation, missing_data(
+                    "line $scalar_model_line", "expected ENDTACS before the next case",
+                ))
+                empty!(scalar_model_cards)
+                scalar_model_line = 0
+            else
+                push!(scalar_model_cards, line)
+                continue
+            end
+        elseif active_section == :blank_branch && uppercase(strip(line)) == "COPY"
+            scalar_model_line = line_no
+            continue
+        end
         if !isempty(statistics_output_cards) && begin_new_data_case_card(tokens)
             add_issue!(result.validation, missing_data(
                 "line $statistics_output_line", "expected a final STATISTICS output continuation card",
@@ -1597,6 +1619,11 @@ function _parse_deck_records(
         "line $statistics_output_line", "expected a final STATISTICS output continuation card",
     ))
     validate_over5a_controlled_source_rows!(result)
+    if scalar_model_line != 0
+        add_issue!(result.validation, missing_data(
+            "line $scalar_model_line", "expected ENDTACS for the scalar MODEL/USE block",
+        ))
+    end
     validate_fixed_source_load_flow_rows!(result)
     if machine_branch_units !== nothing && machine_branch_units.override !== nothing
         add_issue!(result.validation, missing_data(
