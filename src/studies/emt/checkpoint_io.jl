@@ -1,5 +1,6 @@
 const _EMT_CHECKPOINT_MAGIC = collect(codeunits("AIMORA-EMT-CHECKPOINT"))
 const _EMT_CHECKPOINT_SCHEMA = UInt32(1)
+const _EMT_MACHINE_CHECKPOINT_SCHEMA = UInt32(2)
 const _EMT_CHECKPOINT_DIGEST_BYTES = 32
 const _EMT_CHECKPOINT_HEADER_BYTES =
     length(_EMT_CHECKPOINT_MAGIC) + sizeof(UInt32) + sizeof(UInt64) +
@@ -78,6 +79,48 @@ function _validate_emt_checkpoint_workspace(workspace::EMTStudyWorkspace)
     return workspace
 end
 
+function _emt_checkpoint_topology_fingerprint(workspace::_SynchronousMachineDeckWorkspace)
+    context = workspace.context
+    return bytes2hex(_emt_initialization_state_digest((
+        workspace.model_fingerprint, workspace.parameters, workspace.network.terminal_nodes,
+        context.node_names, context.element_names, [string(typeof(element)) for element in context.system.elements],
+        context.dt_s, context.step_count, context.recorded_step_indices,
+    )))
+end
+
+function _validate_emt_checkpoint_workspace(workspace::_SynchronousMachineDeckWorkspace)
+    workspace.usable && workspace.model_fingerprint !== nothing || throw(ArgumentError(
+        "machine checkpoint requires an accepted prepared Type 59 workspace",
+    ))
+    DeckParser.assert_deck_valid!(workspace.parsed)
+    workspace.network.source_type == 59 &&
+        _machine_deck_model_fingerprint(workspace.parsed) == workspace.model_fingerprint ||
+        throw(ArgumentError("machine checkpoint model fingerprint does not match its deck"))
+    context = workspace.context
+    step = workspace.accepted_step
+    0 < step <= context.step_count && context.step_index == step + 1 &&
+        context.dt_s == workspace.parameters.dt_s &&
+        context.t_s == min(step + 1, context.step_count) * context.dt_s ||
+        throw(ArgumentError("machine checkpoint has an inconsistent accepted step or clock"))
+    records = workspace.records
+    records.recorded_steps == context.recorded_step_indices ||
+        throw(ArgumentError("machine checkpoint recorder schedules disagree"))
+    position = searchsortedlast(records.recorded_steps, step) + 1
+    workspace.next_record_position == context.trace_write_index == position ||
+        throw(ArgumentError("machine checkpoint has an inconsistent recorder cursor"))
+    workspace.state.call_count == step + 1 ||
+        throw(ArgumentError("machine checkpoint has an inconsistent machine call count"))
+    control = workspace.control_runtime
+    expected_control_count = control === nothing ? 0 : step + 1
+    workspace.control_system_step_count == expected_control_count &&
+        (control === nothing || control.state.deltat_s == context.dt_s) ||
+        throw(ArgumentError("machine checkpoint has an inconsistent control clock"))
+    all(isfinite, context.system.v) && all(isfinite, workspace.state.current_history) ||
+        throw(ArgumentError("machine checkpoint has a nonfinite accepted state"))
+    _check_emt_context_aliases(context)
+    return workspace
+end
+
 """
     write_emt_checkpoint(path, workspace)
 
@@ -90,9 +133,17 @@ function write_emt_checkpoint(
     path::AbstractString,
     workspace::EMTStudyWorkspace,
 )
+    return _write_emt_checkpoint(path, workspace, _EMT_CHECKPOINT_SCHEMA)
+end
+
+function write_emt_checkpoint(path::AbstractString, workspace::_SynchronousMachineDeckWorkspace)
+    return _write_emt_checkpoint(path, workspace, _EMT_MACHINE_CHECKPOINT_SCHEMA)
+end
+
+function _write_emt_checkpoint(path::AbstractString, workspace, schema::UInt32)
     _validate_emt_checkpoint_workspace(workspace)
     payload = EMTBinaryCheckpoint(
-        _EMT_CHECKPOINT_SCHEMA,
+        schema,
         VERSION.major,
         VERSION.minor,
         VERSION.patch,
@@ -110,7 +161,7 @@ function write_emt_checkpoint(
     temporary_path, io = mktemp(dirname(output_path))
     try
         write(io, _EMT_CHECKPOINT_MAGIC)
-        _write_checkpoint_integer(io, _EMT_CHECKPOINT_SCHEMA)
+        _write_checkpoint_integer(io, schema)
         _write_checkpoint_integer(io, UInt64(length(payload_bytes)))
         write(io, digest)
         write(io, payload_bytes)
@@ -140,12 +191,12 @@ function read_emt_checkpoint(
         throw(ArgumentError("EMT checkpoint file does not exist: $input_path"))
     filesize(input_path) >= _EMT_CHECKPOINT_HEADER_BYTES ||
         throw(ArgumentError("EMT checkpoint file is shorter than its header"))
-    payload_bytes = open(input_path, "r") do io
+    schema, payload_bytes = open(input_path, "r") do io
         magic = read(io, length(_EMT_CHECKPOINT_MAGIC))
         magic == _EMT_CHECKPOINT_MAGIC ||
             throw(ArgumentError("file is not an AIMORA EMT checkpoint"))
         schema = _read_checkpoint_integer(io, UInt32)
-        schema == _EMT_CHECKPOINT_SCHEMA || throw(ArgumentError(
+        schema in (_EMT_CHECKPOINT_SCHEMA, _EMT_MACHINE_CHECKPOINT_SCHEMA) || throw(ArgumentError(
             "unsupported EMT checkpoint schema $schema",
         ))
         payload_length = _read_checkpoint_integer(io, UInt64)
@@ -165,7 +216,7 @@ function read_emt_checkpoint(
         bytes = read(io, Int(payload_length))
         sha256(bytes) == expected_digest ||
             throw(ArgumentError("EMT checkpoint integrity digest does not match"))
-        return bytes
+        return schema, bytes
     end
     checkpoint = try
         deserialize(IOBuffer(payload_bytes))
@@ -178,7 +229,7 @@ function read_emt_checkpoint(
     checkpoint isa EMTBinaryCheckpoint || throw(ArgumentError(
         "EMT checkpoint payload has an unexpected root type",
     ))
-    checkpoint.schema == _EMT_CHECKPOINT_SCHEMA ||
+    checkpoint.schema == schema ||
         throw(ArgumentError("EMT checkpoint payload schema is inconsistent"))
     (checkpoint.julia_major, checkpoint.julia_minor, checkpoint.julia_patch) ==
     (VERSION.major, VERSION.minor, VERSION.patch) || throw(ArgumentError(
@@ -193,14 +244,17 @@ function read_emt_checkpoint(
     checkpoint.little_endian == (ENDIAN_BOM == 0x04030201) ||
         throw(ArgumentError("EMT checkpoint byte order does not match this process"))
     workspace = checkpoint.workspace
-    workspace isa EMTStudyWorkspace || throw(ArgumentError(
-        "EMT checkpoint payload does not contain an EMT workspace",
+    workspace_type = schema == _EMT_CHECKPOINT_SCHEMA ?
+        EMTStudyWorkspace : _SynchronousMachineDeckWorkspace
+    workspace isa workspace_type || throw(ArgumentError(
+        "EMT checkpoint body does not match its workspace schema",
     ))
     _validate_emt_checkpoint_workspace(workspace)
     fingerprint = _emt_checkpoint_topology_fingerprint(workspace)
     fingerprint == checkpoint.topology_fingerprint || throw(ArgumentError(
         "EMT checkpoint topology fingerprint does not match its workspace",
     ))
+    workspace isa _SynchronousMachineDeckWorkspace && return workspace
     # The workspace retains the original parsed cards, so legacy labels can
     # be upgraded without moving any rows or reinterpreting untyped artifacts.
     names = workspace.runtime.context.output_channel_names
@@ -218,6 +272,41 @@ function read_emt_checkpoint(
 end
 
 """
+    read_emt_checkpoint(path, expected_deck; kwargs...)
+
+Read a detailed Type 59 checkpoint and verify its deck identity before resuming.
+"""
+function read_emt_checkpoint(
+    path::AbstractString, expected_deck::DeckParser.DeckParseResult; kwargs...,
+)
+    workspace = read_emt_checkpoint(path; kwargs...)
+    workspace isa _SynchronousMachineDeckWorkspace || throw(ArgumentError(
+        "expected a detailed Type 59 checkpoint",
+    ))
+    _machine_deck_model_fingerprint(expected_deck) == workspace.model_fingerprint ||
+        throw(ArgumentError("machine checkpoint was written for a different deck"))
+    return workspace
+end
+
+function restart_emt_study!(
+    workspace::_SynchronousMachineDeckWorkspace,
+    request::DeckParser.DeckRestartRequest;
+    additional_time_s::Real,
+    recorded_step_indices = nothing,
+)
+    _validate_emt_checkpoint_workspace(workspace)
+    isempty(request.switch_mutations) && isempty(request.control_source_mutations) ||
+        throw(ArgumentError("machine checkpoint restart does not accept restart mutations"))
+    recorded_step_indices === nothing ||
+        throw(ArgumentError("machine checkpoint restart retains its prepared recorder schedule"))
+    context = workspace.context
+    additional_steps = fixed_step_count(context.dt_s, Float64(additional_time_s))
+    additional_steps > 0 && additional_steps == context.step_count - workspace.accepted_step ||
+        throw(ArgumentError("machine restart must complete the remaining prepared horizon"))
+    return evaluate_emt_study!(workspace)
+end
+
+"""
     restart_emt_checkpoint(path, request; additional_time_s, ...)
 
 Import a completed checkpoint, apply restart cards, resume the solver, and
@@ -232,6 +321,8 @@ function restart_emt_checkpoint(
     continued_checkpoint_path::Union{Nothing,AbstractString} = nothing,
 )
     workspace = read_emt_checkpoint(path)
+    workspace isa _SynchronousMachineDeckWorkspace && report_path !== nothing &&
+        throw(ArgumentError("use the returned machine trace for reports from a machine checkpoint"))
     run = restart_emt_study!(
         workspace,
         request;

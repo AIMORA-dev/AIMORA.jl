@@ -1047,7 +1047,17 @@ function _check_prepared_runtime_aliases(runtime::PreparedDynamicDeckRuntime)
         step_configs.plan === runtime.plan ||
             throw(ArgumentError("prepared timestep config must own the workspace boundary plan"))
     end
-    context = runtime.context
+    _check_emt_context_aliases(runtime.context)
+    source_runtime = runtime.context.source_function_runtime
+    if source_runtime !== nothing
+        source_runtime.plan === runtime.plan || throw(ArgumentError(
+            "prepared source-function runtime must alias the boundary plan",
+        ))
+    end
+    return runtime
+end
+
+function _check_emt_context_aliases(context::EMTStepContext)
     elements = context.system.elements
     history_plan = context.electromagnetic_history_plan
     for index in eachindex(history_plan.element_indices)
@@ -1092,12 +1102,6 @@ function _check_prepared_runtime_aliases(runtime::PreparedDynamicDeckRuntime)
             "prepared analytic source list must alias the nodal source signal",
         ))
     end
-    source_runtime = context.source_function_runtime
-    if source_runtime !== nothing
-        source_runtime.plan === runtime.plan || throw(ArgumentError(
-            "prepared source-function runtime must alias the boundary plan",
-        ))
-    end
     control_runtime = context.control_system_runtime
     if control_runtime !== nothing
         for observation in control_runtime.switch_observations
@@ -1118,7 +1122,7 @@ function _check_prepared_runtime_aliases(runtime::PreparedDynamicDeckRuntime)
             ))
         end
     end
-    return runtime
+    return context
 end
 
 function _restore_prepared_dynamic_runtime!(

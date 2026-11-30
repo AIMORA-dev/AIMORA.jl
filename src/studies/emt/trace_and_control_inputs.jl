@@ -1385,7 +1385,25 @@ function deck_output_channel_metadata(
     return ordered
 end
 
-function run_deck_synchronous_machine_horizon(
+mutable struct _SynchronousMachineDeckWorkspace{C,T,P,N,R}
+    parsed::DeckParser.DeckParseResult
+    context::C
+    state::SynchronousMachineDynamicState
+    control_runtime::T
+    parameters::P
+    network::N
+    records::R
+    initial_terminal_voltage::Vector{Float64}
+    model_fingerprint::Union{Nothing,String}
+    accepted_step::Int
+    usable::Bool
+    next_record_position::Int
+    control_system_step_count::Int
+    machine_control_input_count::Int
+    machine_control_transfer_count::Int
+end
+
+function _prepare_deck_synchronous_machine_horizon(
     parsed::DeckParser.DeckParseResult,
     state::SynchronousMachineDynamicState;
     numask::Int,
@@ -1471,7 +1489,6 @@ function run_deck_synchronous_machine_horizon(
     context.step_index = 1
     context.t_s = min(context.step_index, context.step_count) * context.dt_s
 
-    call_count = dynamic_step_count + 1
     recorded_steps = _recorded_trace_step_indices(
         dynamic_step_count,
         recorded_step_indices,
@@ -1492,10 +1509,64 @@ function run_deck_synchronous_machine_horizon(
     total_applied_torques = fill(NaN, sample_count)
     mechanical_histories = zeros(Float64, length(state.equation_state.histq_values), sample_count)
     iterations = zeros(Int, sample_count)
-    next_record_position = Ref(1)
-    control_system_step_count = control_runtime === nothing ? 0 : 1
-    machine_control_input_count = 0
-    machine_control_transfer_count = 0
+    parameters = (;
+        dt_s, numask, nlocg, nloce, angle_half_step_inverse, speed_tolerance,
+        omega_tolerance, speed_floor, max_iterations, damping_ratio,
+        rotor_angle_extrapolation_interval, speed_voltage_factor,
+        electrical_speed_rad_s, electrical_angle_increment,
+    )
+    network = (;
+        spec, source_type, terminal_nodes, terminal_source_nodes, delta_connected,
+        delta_reference_phase_admittance, universal_shaft_sources, control_output_names,
+    )
+    records = (;
+        recorded_steps, recorded_times, sample_count, control_transfer_count,
+        terminal_voltages, terminal_currents, terminal_open_circuit_voltages,
+        terminal_impedances, terminal_admittances, machine_outputs, control_outputs,
+        machine_control_transfers, field_voltage_multipliers, external_field_voltage_inputs_pu,
+        mechanical_torque_multipliers, total_applied_torques, mechanical_histories, iterations,
+    )
+    return _SynchronousMachineDeckWorkspace(
+        parsed, context, state, control_runtime, parameters, network, records,
+        initial_sample.node_voltage_values[terminal_nodes], nothing,
+        -1, true, 1, control_runtime === nothing ? 0 : 1, 0, 0,
+    )
+end
+
+"""
+    evaluate_emt_study!(workspace; through_step)
+
+Advance a prepared detailed synchronous-machine workspace through an absolute
+step in its configured horizon. A partial advance returns the accepted workspace.
+Completing the horizon returns the ordinary machine trajectory and trace.
+"""
+function evaluate_emt_study!(
+    workspace::_SynchronousMachineDeckWorkspace;
+    through_step::Int = workspace.context.step_count,
+)
+    workspace.usable || throw(ArgumentError("machine workspace has a failed advance"))
+    (; parsed, context, state, control_runtime) = workspace
+    dynamic_step_count = context.step_count
+    workspace.accepted_step < through_step <= dynamic_step_count && through_step >= 0 ||
+        throw(ArgumentError("machine advance must target an unaccepted step within its prepared horizon"))
+    call_count = dynamic_step_count + 1
+    (;
+        dt_s, numask, nlocg, nloce, angle_half_step_inverse, speed_tolerance,
+        omega_tolerance, speed_floor, max_iterations, damping_ratio,
+        rotor_angle_extrapolation_interval, speed_voltage_factor,
+        electrical_speed_rad_s, electrical_angle_increment,
+    ) = workspace.parameters
+    (;
+        spec, source_type, terminal_nodes, terminal_source_nodes, delta_connected,
+        delta_reference_phase_admittance, universal_shaft_sources, control_output_names,
+    ) = workspace.network
+    (;
+        recorded_steps, recorded_times, sample_count, control_transfer_count,
+        terminal_voltages, terminal_currents, terminal_open_circuit_voltages,
+        terminal_impedances, terminal_admittances, machine_outputs, control_outputs,
+        machine_control_transfers, field_voltage_multipliers, external_field_voltage_inputs_pu,
+        mechanical_torque_multipliers, total_applied_torques, mechanical_histories, iterations,
+    ) = workspace.records
 
     function advance_machine!(step_index::Int, phase_voltages)
         winding_voltages = _synchronous_machine_winding_voltages(
@@ -1559,7 +1630,7 @@ function run_deck_synchronous_machine_horizon(
                 ) : nothing,
         )
         if control_runtime !== nothing
-            machine_control_input_count +=
+            workspace.machine_control_input_count +=
                 (control_runtime.field_signal === nothing ? 0 : 1) +
                 (control_runtime.external_field_voltage_signal === nothing ? 0 : 1) +
                 (control_runtime.total_applied_torque_signal === nothing ? 0 : 1) +
@@ -1581,10 +1652,10 @@ function run_deck_synchronous_machine_horizon(
                 step_index,
                 step_index * dt_s,
             )
-            control_system_step_count += 1
-            machine_control_transfer_count += length(transfer_values)
+            workspace.control_system_step_count += 1
+            workspace.machine_control_transfer_count += length(transfer_values)
         end
-        position = next_record_position[]
+        position = workspace.next_record_position
         if position <= sample_count && recorded_steps[position] == step_index
             terminal_voltages[:, position] .= winding_voltages
             terminal_currents[:, position] .= (
@@ -1624,17 +1695,20 @@ function run_deck_synchronous_machine_horizon(
             end
             mechanical_histories[:, position] .= state.equation_state.histq_values
             iterations[position] = result.iteration_count
-            next_record_position[] = position + 1
+            workspace.next_record_position = position + 1
         end
         return result
     end
 
-    advance_machine!(0, initial_sample.node_voltage_values[terminal_nodes])
-    if first(recorded_steps) == 0
-        terminal_open_circuit_voltages[:, 1] .= terminal_voltages[:, 1]
+    workspace.usable = false
+    if workspace.accepted_step == -1
+        advance_machine!(0, workspace.initial_terminal_voltage)
+        if first(recorded_steps) == 0
+            terminal_open_circuit_voltages[:, 1] .= terminal_voltages[:, 1]
+        end
+        workspace.accepted_step = 0
     end
-    network_solve_count = 0
-    for step_index in 1:dynamic_step_count
+    for step_index in (workspace.accepted_step + 1):through_step
         _advance_source_function_network!(context)
         machine_history = _synchronous_machine_terminal_currents(
             state.current_history,
@@ -1683,7 +1757,7 @@ function run_deck_synchronous_machine_horizon(
         maximum(abs, terminal_current_residuals .- network_result.compensation_current) <=
             1.0e-8 + 1.0e-12 * maximum(abs, network_result.compensation_current) ||
             throw(ArgumentError("synchronous-machine current compensation did not converge"))
-        position = next_record_position[] - 1
+        position = workspace.next_record_position - 1
         if 1 <= position <= sample_count && recorded_steps[position] == step_index
             terminal_open_circuit_voltages[:, position] .=
                 _synchronous_machine_winding_voltages(
@@ -1694,9 +1768,13 @@ function run_deck_synchronous_machine_horizon(
                 network_result.compensation_impedance
         end
         record_step!(context, network_result.voltage)
-        network_solve_count += 1
+        workspace.accepted_step = step_index
     end
-    next_record_position[] == sample_count + 1 || throw(ArgumentError(
+    if through_step < dynamic_step_count
+        workspace.usable = true
+        return workspace
+    end
+    workspace.next_record_position == sample_count + 1 || throw(ArgumentError(
         "synchronous-machine horizon did not record every requested step",
     ))
     trace = _append_deck_synchronous_machine_outputs(
@@ -1711,18 +1789,18 @@ function run_deck_synchronous_machine_horizon(
     )
     complete_machine_control_coupling =
         control_runtime !== nothing &&
-        control_system_step_count == dynamic_step_count + 1 &&
-        machine_control_input_count ==
+        workspace.control_system_step_count == dynamic_step_count + 1 &&
+        workspace.machine_control_input_count ==
             (dynamic_step_count + 1) * count(
                 row -> row.direction == :control_to_machine,
                 control_runtime.interface_rows,
             ) &&
-        machine_control_transfer_count == dynamic_step_count * control_transfer_count
+        workspace.machine_control_transfer_count == dynamic_step_count * control_transfer_count
     deferred_effects = Symbol[]
     if control_runtime !== nothing && !complete_machine_control_coupling
         push!(deferred_effects, :incomplete_machine_control_coupling)
     end
-    return DeckSynchronousMachineHorizon(
+    horizon = DeckSynchronousMachineHorizon(
         parsed.source,
         trace,
         recorded_times,
@@ -1736,7 +1814,7 @@ function run_deck_synchronous_machine_horizon(
         machine_outputs,
         iterations,
         state,
-        network_solve_count,
+        workspace.accepted_step,
         state.call_count,
         3 * call_count,
         length(spec.output_names) * call_count,
@@ -1748,15 +1826,25 @@ function run_deck_synchronous_machine_horizon(
         mechanical_torque_multipliers,
         total_applied_torques,
         mechanical_histories,
-        control_system_step_count,
-        machine_control_input_count,
-        machine_control_transfer_count,
+        workspace.control_system_step_count,
+        workspace.machine_control_input_count,
+        workspace.machine_control_transfer_count,
         complete_machine_control_coupling,
         deferred_effects,
     )
+    workspace.usable = true
+    return horizon
 end
 
 function run_deck_synchronous_machine_horizon(
+    parsed::DeckParser.DeckParseResult,
+    state::SynchronousMachineDynamicState;
+    kwargs...,
+)
+    return evaluate_emt_study!(_prepare_deck_synchronous_machine_horizon(parsed, state; kwargs...))
+end
+
+function _prepare_deck_synchronous_machine_horizon(
     parsed::DeckParser.DeckParseResult;
     time_step_s::Real=deck_fixed_step_horizon(parsed).dt_s,
     dynamic_step_count::Int=deck_fixed_step_horizon(parsed).step_count,
@@ -1771,7 +1859,7 @@ function run_deck_synchronous_machine_horizon(
         saturated_transformer_branch_runtime_enabled,
         coupled_lumped_sequence_history_enabled,
     )
-    return run_deck_synchronous_machine_horizon(
+    return _prepare_deck_synchronous_machine_horizon(
         parsed,
         initialization.state;
         numask = initialization.numask,
@@ -1794,6 +1882,34 @@ function run_deck_synchronous_machine_horizon(
         coupled_lumped_sequence_history_enabled,
         recorded_step_indices,
     )
+end
+
+function run_deck_synchronous_machine_horizon(parsed::DeckParser.DeckParseResult; kwargs...)
+    return evaluate_emt_study!(_prepare_deck_synchronous_machine_horizon(parsed; kwargs...))
+end
+
+_machine_deck_model_fingerprint(parsed::DeckParser.DeckParseResult) =
+    bytes2hex(_emt_initialization_state_digest(parsed))
+
+"""
+    prepare_deck_synchronous_machine_horizon(parsed; kwargs...)
+
+Prepare the ordinary coupled horizon for a single detailed Type 59 machine.
+Use `evaluate_emt_study!` with `through_step` to stop at an accepted positive step
+inside the configured horizon before writing a machine checkpoint.
+"""
+function prepare_deck_synchronous_machine_horizon(parsed::DeckParser.DeckParseResult; kwargs...)
+    DeckParser.assert_deck_valid!(parsed)
+    terminals = parsed.synchronous_machine_terminal_voltage_rows
+    length(terminals) == 3 && all(row -> row.source_type == 59, terminals) &&
+        length(parsed.universal_machine_section_rows) == 1 &&
+        only(parsed.universal_machine_section_rows).detailed_machine_input ||
+        throw(ArgumentError("machine checkpoints require one detailed Type 59 machine"))
+    model = deepcopy(parsed)
+    workspace = _prepare_deck_synchronous_machine_horizon(deepcopy(model); kwargs...)
+    workspace.parsed = model
+    workspace.model_fingerprint = _machine_deck_model_fingerprint(model)
+    return workspace
 end
 
 function run_deck_synchronous_machine_fleet_horizon(
