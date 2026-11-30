@@ -134,6 +134,7 @@ function parse_deck_lines(
     distributed_non_rlc_unit_lines = Set{Int}()
     preceding_steady_state_branch_inputs = 0
     detailed_machine_branch_units = nothing
+    manual_dc_machine_definition_count = 0
     fixed_branch_vintage_mode = 0
     fixed_card_kc_lee_transform_active = false
     fixed_source_load_flow_requested = false
@@ -713,7 +714,8 @@ function parse_deck_lines(
             end
             # OVER8 forms steady-state equivalents after source intake, before output cards.
             if section_marker.kind == :fixed_card_source_section_end &&
-               steady_state_generated_branch_input_count(result) > preceding_steady_state_branch_inputs
+               steady_state_generated_branch_input_count(result) >
+                   preceding_steady_state_branch_inputs + manual_dc_machine_definition_count
                 active_units = fixed_branch_unit_override(result, branch_unit_frequencies)
                 if detailed_machine_branch_units !== nothing &&
                    detailed_machine_branch_units.override != active_units
@@ -955,6 +957,15 @@ function parse_deck_lines(
                    all(row -> row.source_type == 59, terminal_rows) &&
                    generated_count == length(result.synchronous_machine_model_parameter_rows)
                     detailed_machine_branch_units = (override=active_units, generated_count=generated_count)
+                elseif active_units !== nothing &&
+                       length(result.universal_machine_section_rows) == 1 &&
+                       only(result.universal_machine_section_rows).parameter_basis == :physical_si &&
+                       pending_universal_machine_data.initialization_mode == :manual &&
+                       pending_universal_machine_data.machine_index == 1 &&
+                       pending_universal_machine_data.machine_type == 9
+                    # OVER5 skips branch allocation for INITUM=0, and OVER8
+                    # has no steady-state machine pass for this manual Type 9.
+                    manual_dc_machine_definition_count = length(result.universal_machine_definition_rows)
                 elseif active_units !== nothing
                     add_issue!(result.validation, unknown_field(
                         "line $line_no",
@@ -1197,6 +1208,7 @@ function parse_deck_lines(
             branch_unit_frequencies = nothing
             preceding_steady_state_branch_inputs = steady_state_generated_branch_input_count(result)
             detailed_machine_branch_units = nothing
+            manual_dc_machine_definition_count = 0
             fixed_branch_vintage_mode = 0
             fixed_card_kc_lee_transform_active = false
         end
