@@ -906,12 +906,19 @@ function _fixed_peak_voltage_distributions(parsed, node_names, runs; implicit::B
         (parse(Float64, card.tokens[1]), Symbol.(card.tokens[2:end]))
         for card in parsed.control_cards if card.kind === :fixed_voltage_statistics_request
     ]
-    if implicit && !isempty(voltage_outputs)
-        push!(requests, (1.0, unique(voltage_outputs)))
+    implicit_nodes = unique(voltage_outputs)
+    omitted_base_implicit = !implicit && !isempty(requests) && !isempty(implicit_nodes) && any(
+        row -> row.request_kind === :omit_base_case,
+        DeckParser.deck_simulation_control_request_rows(parsed),
+    )
+    if (implicit || omitted_base_implicit) && !isempty(implicit_nodes)
+        pushfirst!(requests, (1.0, implicit_nodes))
     end
     isempty(requests) && return distributions
     options = _fixed_peak_distribution_limits(parsed)
-    for (base, nodes) in requests
+    implicit_group_size = 0
+    duplicate_implicit = false
+    for (request_index, (base, nodes)) in enumerate(requests)
         peaks = Vector{Float64}[]
         for node in nodes
             node in voltage_outputs || throw(ArgumentError("statistics voltage node $node requires a node voltage output request"))
@@ -934,7 +941,21 @@ function _fixed_peak_voltage_distributions(parsed, node_names, runs; implicit::B
                 nodes, base, aggregate, options, peaks,
             ))
         end
+        if omitted_base_implicit
+            if request_index == 1
+                implicit_group_size = length(distributions)
+            elseif base == 1.0 && length(nodes) == length(implicit_nodes) &&
+                   Set(nodes) == Set(implicit_nodes)
+                # Reordering requests can change the signed joint peak at a
+                # magnitude tie. In that case both results carry information.
+                duplicate_implicit |= isequal(
+                    distributions[end].signed_peak_samples_v,
+                    distributions[implicit_group_size].signed_peak_samples_v,
+                )
+            end
+        end
     end
+    duplicate_implicit && deleteat!(distributions, 1:implicit_group_size)
     return distributions
 end
 
