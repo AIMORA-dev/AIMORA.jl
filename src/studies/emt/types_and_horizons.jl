@@ -35,6 +35,7 @@ using ..Branches: BranchCompanionSnapshot,
 using ..DeckParser
 using ..Inverter
 using ..Lines: distributed_transposed_line_modal_timestep_update!,
+               _distributed_line_modal_pi_term,
                BergeronLine,
                ComplexModalBergeronLine,
                CoupledFrequencyDependentLine,

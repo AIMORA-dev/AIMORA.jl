@@ -63,8 +63,10 @@ function _distributed_transposed_line_steady_state_history_waves(
     )
 end
 
-function _distributed_transposed_line_modal_component_terms(phase_terms, phase_count::Int)
-    modal_transform = _distributed_transposed_line_modal_transform()
+function _distributed_transposed_line_modal_component_terms(phase_terms, modal_state)
+    phase_count = modal_state.phase_count
+    modal_transform = phase_count == 1 ?
+        modal_state.modal_to_phase_transform_matrix : _distributed_transposed_line_modal_transform()
     term_modal_indices = Int[]
     term_weight_values = Float64[]
     term_from_real_values = Float64[]
@@ -107,13 +109,23 @@ function _distributed_transposed_line_initial_history(
             _steady_state_terminal_phasors(sample, modal_state.from_node_indices)
         to_voltage =
             _steady_state_terminal_phasors(sample, modal_state.to_node_indices)
-        series_admittance = inv(pi_equivalent.phase_series_impedance_matrix)
-        shunt_admittance = pi_equivalent.phase_shunt_admittance_matrix
+        if phase_count == 1
+            frequency_hz = _steady_state_branch_frequency_hz(
+                sample, only(modal_state.from_node_indices), only(modal_state.to_node_indices),
+                Float64(sample.steady_state_frequency_hz),
+            )
+            equivalent = _scalar_distributed_line_pi(modal_state, frequency_hz)
+            series_admittance = inv(equivalent.series_impedance)
+            shunt_admittance = equivalent.shunt_admittance
+        else
+            frequency_hz = sample.steady_state_frequency_hz
+            series_admittance = inv(pi_equivalent.phase_series_impedance_matrix)
+            shunt_admittance = pi_equivalent.phase_shunt_admittance_matrix
+        end
         terminal_current_from =
             series_admittance * (from_voltage - to_voltage) + shunt_admittance * from_voltage
         terminal_current_to =
             series_admittance * (to_voltage - from_voltage) + shunt_admittance * to_voltage
-        frequency_hz = sample.steady_state_frequency_hz
     else
         from_voltage = prescribed.from_voltage_v
         to_voltage = prescribed.to_voltage_v
@@ -145,7 +157,7 @@ function _distributed_transposed_line_initial_history(
         ),
     )
     component_terms =
-        _distributed_transposed_line_modal_component_terms(phase_terms, phase_count)
+        _distributed_transposed_line_modal_component_terms(phase_terms, modal_state)
     modal_indices = collect(1:modal_state.group_length)
     components = distributed_transposed_line_initial_history_modal_components(
         modal_indices = modal_indices,
@@ -325,7 +337,8 @@ function _deck_distributed_transposed_line_config(
     else
         pi_equivalents =
             DeckParser.deck_distributed_transposed_line_steady_state_pi_equivalents(parsed)
-        length(pi_equivalents) == length(modal_states) ||
+        scalar_count = length(DeckParser._single_phase_distributed_line_rows(parsed.coupled_line_rows))
+        length(pi_equivalents) + scalar_count == length(modal_states) ||
             throw(ArgumentError("distributed-line initialization requires a PI equivalent for each modal line state"))
         options = DeckParser.deck_fixed_time_horizon_options(parsed)
         storage_index = 1
@@ -339,8 +352,9 @@ function _deck_distributed_transposed_line_config(
                     zero_phases, zero_phases, zero_phases, zero_phases, 0.0,
                 )
             end
+            equivalent = index <= length(pi_equivalents) ? pi_equivalents[index] : nothing
             result = _distributed_transposed_line_initial_history(
-                state, pi_equivalents[index], steady_state_initial_sample,
+                state, equivalent, steady_state_initial_sample,
                 options.dt_s, storage_index, index;
                 prescribed,
                 stage_tick_zero,

@@ -624,7 +624,11 @@ function distributed_transposed_line_norton_coefficients(
             state.modal_admittance_denominator,
         )
         push!(admittances, coefficient.companion_admittance)
-        push!(history_source_admittances, coefficient.history_source_admittance)
+        history_gain = coefficient.history_source_admittance
+        if state.phase_count == 1 && state.modal_signed_characteristic_impedances[index] < 0.0
+            history_gain *= coefficient.history_damping
+        end
+        push!(history_source_admittances, history_gain)
         push!(damping, coefficient.history_damping)
     end
     return (

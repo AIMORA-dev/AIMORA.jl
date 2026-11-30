@@ -1367,8 +1367,8 @@ function distributed_transposed_line_initial_history_phase_matrix(
     state::DistributedTransposedLineModalBranchState;
     name::Symbol=Symbol(string(state.name), "_initial_history_phase_matrix"),
 )
-    state.phase_count == 3 && state.group_length == 3 ||
-        throw(ArgumentError("distributed transposed line initial history phase matrix requires three phases and modes"))
+    state.phase_count == state.group_length && state.phase_count in (1, 3) ||
+        throw(ArgumentError("distributed line initial history requires one or three matched phases and modes"))
     modal_initial_impedances = Float64[]
     modal_scale_values = Float64[]
     for index in 1:state.group_length
@@ -1376,8 +1376,14 @@ function distributed_transposed_line_initial_history_phase_matrix(
         characteristic_impedance = abs(signed_impedance)
         resistance = abs(state.modal_total_resistances[index])
         if signed_impedance < 0.0
-            push!(modal_initial_impedances, signed_impedance)
-            push!(modal_scale_values, inv(characteristic_impedance))
+            if state.phase_count == 1
+                damping = exp(-0.5 * resistance / characteristic_impedance)
+                push!(modal_initial_impedances, characteristic_impedance)
+                push!(modal_scale_values, damping / characteristic_impedance)
+            else
+                push!(modal_initial_impedances, signed_impedance)
+                push!(modal_scale_values, inv(characteristic_impedance))
+            end
         else
             initial_impedance = characteristic_impedance - 0.25 * resistance
             shifted_impedance = characteristic_impedance + 0.25 * resistance
@@ -1389,7 +1395,8 @@ function distributed_transposed_line_initial_history_phase_matrix(
             push!(modal_scale_values, inv(shifted_impedance))
         end
     end
-    modal_transform = _transposed_line_modal_transform()
+    modal_transform = state.phase_count == 1 ?
+        state.modal_to_phase_transform_matrix : _transposed_line_modal_transform()
     phase_matrix = modal_transform *
         Diagonal(modal_initial_impedances) *
         transpose(modal_transform)

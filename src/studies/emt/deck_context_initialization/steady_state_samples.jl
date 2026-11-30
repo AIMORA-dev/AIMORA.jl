@@ -270,6 +270,15 @@ function _stamp_cascaded_phase_pi_steady_state_admittance!(
     return matrix
 end
 
+function _scalar_distributed_line_pi(modal_state, frequency_hz::Float64)
+    return _distributed_line_modal_pi_term(
+        only(modal_state.modal_signed_characteristic_impedances),
+        only(modal_state.modal_total_resistances),
+        only(modal_state.modal_propagation_times_s),
+        2.0 * pi * frequency_hz,
+    )
+end
+
 function _stamp_distributed_line_steady_state_admittance!(
     matrix::AbstractMatrix{ComplexF64},
     parsed::DeckParser.DeckParseResult,
@@ -311,6 +320,17 @@ function _stamp_distributed_line_steady_state_admittance!(
             ground_nodes,
             equivalent.phase_shunt_admittance_matrix,
         )
+    end
+    for modal_state in DeckParser._deck_single_phase_distributed_line_modal_branch_states(parsed)
+        from_node = only(modal_state.from_node_indices)
+        to_node = only(modal_state.to_node_indices)
+        frequency_hz = _steady_state_terminal_frequency_hz(
+            frequency_partition, (from_node, to_node), default_frequency_hz,
+        )
+        equivalent = _scalar_distributed_line_pi(modal_state, frequency_hz)
+        _stamp_complex_branch_admittance!(matrix, from_node, to_node, inv(equivalent.series_impedance))
+        _stamp_complex_branch_admittance!(matrix, from_node, 0, equivalent.shunt_admittance)
+        _stamp_complex_branch_admittance!(matrix, to_node, 0, equivalent.shunt_admittance)
     end
     for element in parsed.elements
         element isa ComplexModalBergeronLine || continue
