@@ -1389,7 +1389,7 @@ function _resolve_fixed_statistics_target!(result::DeckParseResult)
             row.initially_closed, row.measuring, row.closed_marker, row.marker_text,
             row.critical_current_a, row.random_opening_standard_deviation_s,
             row.on_conductance, row.off_conductance, row.systematic_close_count,
-            row.systematic_close_spacing_s,
+            row.systematic_close_spacing_s, row.systematic_reference_switch, row.systematic_target,
         )
     end
 end
