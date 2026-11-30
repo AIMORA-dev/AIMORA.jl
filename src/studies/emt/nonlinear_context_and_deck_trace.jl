@@ -1100,12 +1100,18 @@ function _run_primary_nonlinear_deck(
        !single_hysteretic_harmonic_setup
         throw(ArgumentError("automatic Type 96 startup requires one nonlinear owner and an active AC source"))
     end
-    declared_zero_state = single_hysteretic_harmonic_setup &&
+    specified_zero_point = single_hysteretic_harmonic_setup &&
         iszero(only(hysteretic_rows).steady_state_current_A) &&
-        iszero(only(hysteretic_rows).steady_state_flux_Wb) &&
+        iszero(only(hysteretic_rows).steady_state_flux_Wb)
+    zero_current_loop_offset = specified_zero_point ?
+        nonlinear_current_config.vchar[only(nonlinear_current_config.initial_table_index_values) + 1] :
+        0.0
+    declared_zero_state = specified_zero_point && iszero(zero_current_loop_offset) &&
         iszero(only(hysteretic_rows).residual_flux_Wb)
+    # An offset loop can hold nonzero flux at zero current. The existing
+    # harmonic initializer selects the residual only when harmonic flux vanishes.
     if single_hysteretic_harmonic_setup &&
-       (declared_zero_state ||
+       (declared_zero_state || zero_current_loop_offset < 0.0 ||
         (only(nonlinear_current_config.initial_companion_current_values) > 0.0 &&
          only(nonlinear_current_config.initial_stored_voltage_values) > 0.0))
         initial_sample = deck_steady_state_voltage_phasors(parsed)

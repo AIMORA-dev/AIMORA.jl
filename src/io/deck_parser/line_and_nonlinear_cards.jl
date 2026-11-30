@@ -2463,8 +2463,9 @@ function parse_hysteretic_inductor_point_row!(
     if point_index == 1
         owner = result.hysteretic_inductor_rows[row_index]
         automatic = owner.steady_state_current_A == 8888.0
-        declared = !automatic && owner.steady_state_current_A > 0.0 &&
-            owner.steady_state_flux_Wb > 0.0
+        declared = !automatic &&
+            ((owner.steady_state_current_A > 0.0 && owner.steady_state_flux_Wb > 0.0) ||
+             (iszero(owner.steady_state_current_A) && iszero(owner.steady_state_flux_Wb)))
         supported_offset = (automatic && flux > 0.0) || (declared && flux < 0.0)
         if current != 0.0 || !isfinite(flux) || !(iszero(flux) || supported_offset)
             add_issue!(
