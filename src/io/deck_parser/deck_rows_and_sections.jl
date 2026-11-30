@@ -2260,7 +2260,7 @@ function _deck_over5a_source_execution_iform_values(
             row.iform in BPA_FIXED_ANALYTIC_SOURCE_TYPES
         else
             node in type14_voltage_nodes && row.layout_kind == :fixed_field &&
-                row.iform in (11, 14)
+                row.iform in (11, 12, 14)
         end
         return repeats_voltage_node && additive_form_supported ? -row.iform : row.iform
     end
