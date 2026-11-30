@@ -28,15 +28,22 @@ function parse_deck_lines(
     include_root::Union{Nothing,AbstractString}=nothing,
 )
     expanded, origins = _expand_deck_includes(lines, source, source_path, include_root)
-    origins = _order_deck_branch_class_cards!(expanded, origins, source)
+    origins = _order_deck_class_cards!(expanded, origins, source)
     _apply_deck_card_activity!(expanded, origins, source)
     result = _parse_deck_records(expanded; source, source_path, sample_fixed_statistics)
     return _bind_deck_include_diagnostics!(result, origins)
 end
 
-# DATAIN inserts marked branch rows before the named branch terminator in
-# each case. Keep the expanded stream length and physical source locations.
-function _order_deck_branch_class_cards!(cards::Vector{String}, origins, source::AbstractString)
+const _DECK_CLASS_CARD_TERMINATORS = Dict(
+    "BRANCH" => :fixed_card_branch_section_end,
+    "SWITCH" => :fixed_card_switch_section_end,
+    "SOURCE" => :fixed_card_source_section_end,
+    "OUTPUT" => :fixed_card_output_section_end,
+)
+
+# DATAIN inserts class rows before their named terminators and request rows
+# before the case body. Preserve the stream length and physical source locations.
+function _order_deck_class_cards!(cards::Vector{String}, origins, source::AbstractString)
     any(card -> startswith(card, "/"), cards) || return origins
     locations = origins === nothing ? ["$source:$row" for row in eachindex(cards)] : origins
     first_row = firstindex(cards)
@@ -45,54 +52,73 @@ function _order_deck_branch_class_cards!(cards::Vector{String}, origins, source:
         boundary = _case_sequence_boundary_kind(deck_tokens(cards[row]))
         boundary === nothing && continue
         if !aborted && boundary !== :abort_data_case
-            _order_deck_branch_class!(cards, locations, first_row:(row - 1))
+            _order_deck_card_classes!(cards, locations, first_row:(row - 1))
         end
         boundary === :run_termination && return locations
         aborted = boundary === :abort_data_case ||
             (aborted && boundary !== :new_data_case)
         first_row = row + 1
     end
-    aborted || _order_deck_branch_class!(cards, locations, first_row:lastindex(cards))
+    aborted || _order_deck_card_classes!(cards, locations, first_row:lastindex(cards))
     return locations
 end
 
-function _order_deck_branch_class!(cards, locations, rows::UnitRange{Int})
-    # Collect ranges before moving cards so repeated blocks retain encounter order.
+function _order_deck_card_classes!(cards, locations, rows::UnitRange{Int})
+    # Collect every block before moving cards so repeated classes retain encounter order.
     headers = Int[]
-    payload = BitSet()
-    anchors = Int[]
-    current_header = nothing
+    first_headers = Dict{String,Int}()
+    payloads = Dict{String,Vector{Int}}()
+    payload_indices = BitSet()
+    anchors = Dict{Symbol,Vector{Int}}()
+    current_class = nothing
     for row in rows
         card = cards[row]
         if startswith(card, "/")
-            fixed_field(card, 2, 13) == "BRANCH" || throw(ArgumentError(
-                "$(locations[row]): unsupported DATAIN card class $(strip(card))",
-            ))
+            class = fixed_field(card, 2, 13)
+            class == "REQUEST" || haskey(_DECK_CLASS_CARD_TERMINATORS, class) ||
+                throw(ArgumentError(
+                    "$(locations[row]): unsupported DATAIN card class $(strip(card))",
+                ))
+            current_class = class
             push!(headers, row)
-            current_header = row
+            get!(first_headers, class, row)
+            get!(payloads, class, Int[])
         elseif startswith(card, "BLANK ")
-            current_header = nothing
-            occursin("BRANCH", card) && push!(anchors, row)
-        elseif current_header !== nothing
-            push!(payload, row)
+            current_class = nothing
+            marker = fixed_card_section_marker(deck_tokens(card))
+            for (class, kind) in _DECK_CLASS_CARD_TERMINATORS
+                if marker !== nothing && marker.kind == kind &&
+                   occursin(class, card) && !occursin("TACS", card)
+                    push!(get!(anchors, kind, Int[]), row)
+                end
+            end
+        elseif current_class !== nothing
+            push!(payloads[current_class], row)
+            push!(payload_indices, row)
         end
     end
     isempty(headers) && return nothing
-    current_header === nothing || throw(ArgumentError(
-        "$(locations[current_header]): /BRANCH block must end before the case boundary",
+    current_class === nothing || throw(ArgumentError(
+        "$(locations[last(headers)]): /$current_class block must end before the case boundary",
     ))
-    length(anchors) == 1 || throw(ArgumentError(
-        "$(locations[first(headers)]): /BRANCH requires one named blank branch terminator",
-    ))
+    insertions = Dict{Int,Vector{Int}}(first(rows) => get(payloads, "REQUEST", Int[]))
+    for (class, marker) in _DECK_CLASS_CARD_TERMINATORS
+        haskey(payloads, class) || continue
+        class_anchors = get(anchors, marker, Int[])
+        length(class_anchors) == 1 || throw(ArgumentError(
+            "$(locations[first_headers[class]]): /$class requires one named blank terminator",
+        ))
+        append!(get!(insertions, only(class_anchors), Int[]), payloads[class])
+    end
     for row in headers
         cards[row] = ""
     end
-    anchor = only(anchors)
-    order = vcat(
-        [row for row in first(rows):(anchor - 1) if row ∉ payload],
-        collect(payload),
-        [row for row in anchor:last(rows) if row ∉ payload],
-    )
+    order = Int[]
+    sizehint!(order, length(rows))
+    for row in rows
+        haskey(insertions, row) && append!(order, insertions[row])
+        row ∈ payload_indices || push!(order, row)
+    end
     cards[rows] = cards[order]
     locations[rows] = locations[order]
     return nothing
