@@ -3777,7 +3777,7 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                (!isinteger(row.sfreq) || row.sfreq <= 0.0)
             named_control = row.layout_kind == :fixed_field && iszero(row.sfreq) && (
                 any(control -> control.name == row.node, result.control_system_function_rows) ||
-                (abs(row.iform) >= 60 && any(control -> control.source_type in (11, 14, 23, 24, 90) && control.name == row.node,
+                (abs(row.iform) >= 60 && any(control -> control.source_type in (11, 14, 23, 24, 90, 91, 93) && control.name == row.node,
                                              result.control_system_source_rows))
             )
             if !named_control
