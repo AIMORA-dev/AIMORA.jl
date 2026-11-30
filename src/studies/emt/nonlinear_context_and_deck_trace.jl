@@ -1102,25 +1102,24 @@ function _run_primary_nonlinear_deck(
        !single_hysteretic_harmonic_setup
         throw(ArgumentError("automatic Type 96 startup requires one nonlinear owner and an active AC source"))
     end
-    specified_zero_point = single_hysteretic_harmonic_setup &&
-        iszero(only(hysteretic_rows).steady_state_current_A) &&
-        iszero(only(hysteretic_rows).steady_state_flux_Wb)
-    zero_current_loop_offset = specified_zero_point ?
-        nonlinear_current_config.vchar[only(nonlinear_current_config.initial_table_index_values) + 1] :
-        0.0
-    declared_zero_state = specified_zero_point && iszero(zero_current_loop_offset) &&
-        iszero(only(hysteretic_rows).residual_flux_Wb)
-    # An offset loop can hold nonzero flux at zero current. The existing
-    # harmonic initializer selects the residual only when harmonic flux vanishes.
-    if hysteretic_harmonic_setup &&
-       (declared_zero_state || zero_current_loop_offset < 0.0 ||
-        (all(>(0.0), nonlinear_current_config.initial_companion_current_values) &&
-         all(>(0.0), nonlinear_current_config.initial_stored_voltage_values)))
+    declared_zero_states = falses(length(hysteretic_rows))
+    supported_hysteretic_startup = hysteretic_harmonic_setup && all(eachindex(hysteretic_rows)) do index
+        nonlinear_current_config.initial_companion_current_values[index] > 0.0 &&
+            nonlinear_current_config.initial_stored_voltage_values[index] > 0.0 && return true
+        row = hysteretic_rows[index]
+        iszero(row.steady_state_current_A) && iszero(row.steady_state_flux_Wb) || return false
+        major_loop_start = nonlinear_current_config.initial_table_index_values[index]
+        loop_offset = nonlinear_current_config.vchar[major_loop_start + 1]
+        declared_zero_states[index] = iszero(loop_offset) && iszero(row.residual_flux_Wb)
+        # Offset loops may retain feasible nonzero flux at zero current.
+        return declared_zero_states[index] || loop_offset < 0.0
+    end
+    if supported_hysteretic_startup
         initial_sample = deck_steady_state_voltage_phasors(parsed)
         nonlinear_current_config =
             merge(
                 _hysteretic_inductor_initial_state_config(
-                    nonlinear_current_config, initial_sample; declared_zero_state,
+                    nonlinear_current_config, initial_sample; declared_zero_states,
                 ),
                 (hysteretic_harmonic_startup = true,),
             )
