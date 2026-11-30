@@ -1587,7 +1587,9 @@ end
 function _apply_dense_primary_hysteretic_companion_admittance!(
     context::EMTStepContext,
     nonlinear_current_config::NamedTuple,
-    over16_state::OVER16AcceptedTimestepState,
+    over16_state::OVER16AcceptedTimestepState;
+    stamp_hysteretic_history::Bool = false,
+    source_voltage_constraint_result = nothing,
 )
     types = Int.(nonlinear_current_config.nonlinear_types)
     state_starts = Int.(nonlinear_current_config.nonlinear_admittance_nodes)
@@ -1649,7 +1651,26 @@ function _apply_dense_primary_hysteretic_companion_admittance!(
             nonlinear_current_config,
             switching_initial_result,
         )
-    if update_count + timed_update_count + switching_update_count > 0
+    if stamp_hysteretic_history
+        _, reference_to_nodal = _nonlinear_reference_node_mapping(
+            nonlinear_current_config,
+            context.system.node_count,
+        )
+        from_node = reference_to_nodal[only(nonlinear_current_config.nonlinear_from_nodes)]
+        to_node = reference_to_nodal[abs(only(nonlinear_current_config.nonlinear_to_nodes))]
+        history = gslope[only(state_starts)]
+        from_node != 0 && (context.system.rhs[from_node] -= history)
+        to_node != 0 && (context.system.rhs[to_node] += history)
+        if source_voltage_constraint_result.applied
+            Nodal._apply_voltage_constraints!(
+                context.system.y,
+                context.system.rhs,
+                source_voltage_constraint_result.nodes,
+                source_voltage_constraint_result.values,
+            )
+        end
+    end
+    if stamp_hysteretic_history || update_count + timed_update_count + switching_update_count > 0
         copyto!(context.system.y_factor, context.system.y)
         Nodal.solve_dense!(
             context.system.v,

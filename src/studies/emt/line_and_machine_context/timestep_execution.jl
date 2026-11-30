@@ -330,6 +330,10 @@ function step_with_over16_boundary!(
     )
     current_zero_switching =
         current_extinction_enabled(context.system.elements)
+    hysteretic_harmonic_startup = dense_primary_nonlinear_compensation &&
+        get(nonlinear_current_config, :hysteretic_harmonic_startup, false)
+    harmonic_voltage = hysteretic_harmonic_startup && step_before == 0 ?
+        copy(context.system.v) : nothing
     voltage_max_before_solve = maximum(abs, context.system.v; init = 0.0)
     voltage =
         nonlinear_nodal_step_solver !== nothing ?
@@ -399,8 +403,13 @@ function step_with_over16_boundary!(
             _apply_dense_primary_hysteretic_companion_admittance!(
                 context,
                 nonlinear_current_config,
-                over16_state,
+                over16_state;
+                stamp_hysteretic_history = hysteretic_harmonic_startup,
+                source_voltage_constraint_result,
             )
+        if harmonic_voltage !== nothing
+            copyto!(voltage, harmonic_voltage)
+        end
         _dense_primary_nonlinear_inverse_columns!(
             over16_state,
             nonlinear_current_config,
@@ -547,14 +556,18 @@ function step_with_over16_boundary!(
                     over16_state,
                 )
         end
-        voltage = _apply_dense_primary_nonlinear_solution!(
-            context,
-            nonlinear_current_config,
-            over16_update.nonlinear_current_result,
-            nonlinear_current_compensation_base_rhs,
-            stored_nonlinear_current_compensation_injections,
-            source_voltage_constraint_result,
-        )
+        # The harmonic Type 96 pass consumes this tick's accepted voltage
+        # and writes the companion for the following nodal solve.
+        if !hysteretic_harmonic_startup
+            voltage = _apply_dense_primary_nonlinear_solution!(
+                context,
+                nonlinear_current_config,
+                over16_update.nonlinear_current_result,
+                nonlinear_current_compensation_base_rhs,
+                stored_nonlinear_current_compensation_injections,
+                source_voltage_constraint_result,
+            )
+        end
         if switched_topology_applied
             switch_current_config = get(
                 solver_over16_kwargs,

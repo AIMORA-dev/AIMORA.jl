@@ -1083,6 +1083,21 @@ function _run_primary_nonlinear_deck(
                 deck_steady_state_voltage_phasors(parsed),
             )
     end
+    hysteretic_rows = DeckParser.deck_hysteretic_inductor_rows(parsed)
+    if length(nonlinear_current_config.nonlinear_types) == 1 &&
+       length(hysteretic_rows) == 1 &&
+       only(hysteretic_rows).steady_state_current_A > 0.0 &&
+       only(hysteretic_rows).steady_state_flux_Wb > 0.0 &&
+       any(row -> row.sfreq > 0.0 && DeckParser._active_steady_state_frequency_source(row),
+           parsed.over5a_source_rows)
+        initial_sample = deck_steady_state_voltage_phasors(parsed)
+        nonlinear_current_config =
+            merge(
+                _hysteretic_inductor_initial_state_config(nonlinear_current_config, initial_sample),
+                (hysteretic_harmonic_startup = true,),
+            )
+        _seed_steady_state_network_state!(context, initial_sample)
+    end
     includes_inductive_state = any(
         type ->
             type in (
