@@ -28,8 +28,34 @@ function parse_deck_lines(
     include_root::Union{Nothing,AbstractString}=nothing,
 )
     expanded, origins = _expand_deck_includes(lines, source, source_path, include_root)
+    _apply_deck_card_activity!(expanded, origins, source)
     result = _parse_deck_records(expanded; source, source_path, sample_fixed_statistics)
     return _bind_deck_include_diagnostics!(result, origins)
+end
+
+function _apply_deck_card_activity!(cards::Vector{String}, origins, source::AbstractString)
+    # DATAIN expands include files before CIMAGE applies these directives.
+    disabled_at = nothing
+    location(row) = origins === nothing ? "$source:$row" : origins[row]
+    for row in eachindex(cards)
+        card = cards[row]
+        if occursin(r"^\s*\$DISABLE\s*$"i, card)
+            disabled_at = something(disabled_at, row)
+            cards[row] = ""
+        elseif occursin(r"^\s*\$ENABLE\s*$"i, card)
+            disabled_at = nothing
+            cards[row] = ""
+        elseif disabled_at !== nothing
+            _case_sequence_boundary_kind(deck_tokens(card)) === nothing || throw(ArgumentError(
+                "$(location(row)): data case boundary inside a disabled block opened at $(location(disabled_at))",
+            ))
+            cards[row] = ""
+        end
+    end
+    disabled_at === nothing || throw(ArgumentError(
+        "$(location(disabled_at)): disabled deck block is missing \$ENABLE",
+    ))
+    return cards
 end
 
 function _parse_deck_records(
