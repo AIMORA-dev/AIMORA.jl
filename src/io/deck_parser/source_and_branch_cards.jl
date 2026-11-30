@@ -3760,6 +3760,20 @@ function _type60_machine_transfer_supported(transfer)
     )
 end
 
+function _direct_machine_product_source(result::DeckParseResult, device::DeckControlSystemDeviceRow)
+    device.device_type == 67 && isempty(result.universal_machine_section_rows) &&
+        length(result.synchronous_machine_terminal_voltage_rows) == 3 &&
+        all(row -> row.source_type == 59, result.synchronous_machine_terminal_voltage_rows) &&
+        isempty(result.synchronous_machine_control_interface_rows) &&
+        length(result.control_system_source_rows) == 1 &&
+        length(device.input_terms) == 1 || return nothing
+    input = only(device.input_terms)
+    source = only(result.control_system_source_rows)
+    source.source_type == 14 && source.name == input.name && abs(input.polarity) == 1 &&
+        source.activation_start_time_s < 0.0 < source.activation_stop_time_s || return nothing
+    return source
+end
+
 function validate_over5a_controlled_source_rows!(result::DeckParseResult)
     rows = result.over5a_source_rows
     for (index, row) in enumerate(rows)
@@ -3791,7 +3805,9 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                             control.device_type in 50:66 ||
                             (control.device_type == 67 && length(control.parameter_values) == 3 &&
                              control.parameter_values[1] > 0.0 &&
-                             0.0 < control.parameter_values[2] <= control.parameter_values[3])
+                             0.0 < control.parameter_values[2] <= control.parameter_values[3]) ||
+                            (row.iform == 60 && row.node_value < 0 &&
+                             _direct_machine_product_source(result, control) !== nothing)
                         ), result.control_system_device_rows) ||
                     (row.iform == 60 && row.node_value < 0 &&
                      any(control -> control.source_type == 92 && control.name == row.node,

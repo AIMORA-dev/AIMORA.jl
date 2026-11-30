@@ -1403,6 +1403,45 @@ mutable struct _SynchronousMachineDeckWorkspace{C,T,P,N,R}
     machine_control_transfer_count::Int
 end
 
+function _initialize_direct_machine_product_source!(context::EMTStepContext, parsed::DeckParser.DeckParseResult)
+    control = context.control_system_runtime
+    source_runtime = context.source_function_runtime
+    (control === nothing || source_runtime === nothing) && return nothing
+    supplemental = control.supplemental_devices
+    supplemental === nothing && return nothing
+    plan = source_runtime.plan
+    for index in eachindex(plan.source_iform_values)
+        plan.source_iform_values[index] == 60 && plan.source_node_values[index] < 0 || continue
+        name = control.signal_slot_names[Int(plan.source_sfreq_values[index])]
+        device_index = findfirst(==(name), supplemental.device_output_names)
+        device_index === nothing && continue
+        declared_index = findfirst(device -> device.name == name, parsed.control_system_device_rows)
+        declared_index === nothing && continue
+        source = DeckParser._direct_machine_product_source(parsed, parsed.control_system_device_rows[declared_index])
+        source === nothing && continue
+        sinusoid = _deck_control_system_sinusoidal_signal(source)
+        initial_input = real(sinusoidal_control_signal_phasor(sinusoid))
+        row = supplemental.rows[device_index]
+        term = only(row.input_terms)
+        scale = inv(term.scale * initial_input)
+        isfinite(scale) || throw(ArgumentError(
+            "direct-machine Type 67 startup requires a finite nonzero initial product",
+        ))
+        parameters = supplemental.state.parsup_values
+        gain, lower, upper = @view parameters[row.parsup_index:row.parsup_index + 2]
+        lower <= gain <= upper || throw(ArgumentError(
+            "direct-machine Type 67 startup signal is outside its declared limits",
+        ))
+        control.state.values[source.name] = initial_input
+        supplemental.state.xtcs_values[term.xtcs_index] = initial_input
+        # OVER12 TACS2 seeds the normalized output and the reciprocal used by CSUP.
+        parameters[row.parsup_index + 3] = scale
+        control.state.values[name] = 1.0
+        supplemental.state.xtcs_values[supplemental.device_output_slots[device_index]] = 1.0
+    end
+    return nothing
+end
+
 function _prepare_deck_synchronous_machine_horizon(
     parsed::DeckParser.DeckParseResult,
     state::SynchronousMachineDynamicState;
@@ -1484,6 +1523,7 @@ function _prepare_deck_synchronous_machine_horizon(
     initial_sample === nothing &&
         throw(ArgumentError("synchronous-machine terminal initial voltages are missing"))
     _seed_steady_state_network_state!(context, initial_sample)
+    _initialize_direct_machine_product_source!(context, parsed)
     initial_output_values = _steady_state_initial_output_values(context)
     _apply_steady_state_initial_sample!(context, initial_sample, initial_output_values)
     context.step_index = 1
