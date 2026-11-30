@@ -2461,12 +2461,15 @@ function parse_hysteretic_inductor_point_row!(
     current = Float64(values[1])
     flux = Float64(values[2])
     if point_index == 1
-        if current != 0.0 || flux != 0.0
+        automatic = result.hysteretic_inductor_rows[row_index].steady_state_current_A == 8888.0
+        if current != 0.0 || (!automatic && flux != 0.0) || flux < 0.0
             add_issue!(
                 result.validation,
                 invalid_value(
                     "line $line_no",
-                    "type-96 major-loop data must start at zero current and zero flux",
+                    automatic ?
+                        "automatic type-96 major-loop data must start at zero current and nonnegative flux" :
+                        "type-96 major-loop data must start at zero current and zero flux",
                 ),
             )
             return true

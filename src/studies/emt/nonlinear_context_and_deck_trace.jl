@@ -1084,12 +1084,18 @@ function _run_primary_nonlinear_deck(
             )
     end
     hysteretic_rows = DeckParser.deck_hysteretic_inductor_rows(parsed)
-    if length(nonlinear_current_config.nonlinear_types) == 1 &&
-       length(hysteretic_rows) == 1 &&
-       only(hysteretic_rows).steady_state_current_A > 0.0 &&
-       only(hysteretic_rows).steady_state_flux_Wb > 0.0 &&
-       any(row -> row.sfreq > 0.0 && DeckParser._active_steady_state_frequency_source(row),
-           parsed.over5a_source_rows)
+    single_hysteretic_harmonic_setup =
+        length(nonlinear_current_config.nonlinear_types) == 1 &&
+        length(hysteretic_rows) == 1 &&
+        any(row -> row.sfreq > 0.0 && DeckParser._active_steady_state_frequency_source(row),
+            parsed.over5a_source_rows)
+    if any(row -> row.steady_state_current_A == 8888.0, hysteretic_rows) &&
+       !single_hysteretic_harmonic_setup
+        throw(ArgumentError("automatic Type 96 startup requires one nonlinear owner and an active AC source"))
+    end
+    if single_hysteretic_harmonic_setup &&
+       only(nonlinear_current_config.initial_companion_current_values) > 0.0 &&
+       only(nonlinear_current_config.initial_stored_voltage_values) > 0.0
         initial_sample = deck_steady_state_voltage_phasors(parsed)
         nonlinear_current_config =
             merge(

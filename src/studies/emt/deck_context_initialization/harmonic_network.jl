@@ -406,9 +406,18 @@ function _stamp_hysteretic_inductor_steady_state_admittance!(
     formulation::AbstractEMTHarmonicFormulation=PhysicalFrequencyFormulation(),
 )
     default_frequency_hz = _deck_steady_state_frequency_hz(parsed)
-    for row in DeckParser.deck_hysteretic_inductor_rows(parsed)
-        current_a = Float64(row.steady_state_current_A)
-        flux_wb = Float64(row.steady_state_flux_Wb)
+    rows = DeckParser.deck_hysteretic_inductor_rows(parsed)
+    automatic_groups = any(row -> row.steady_state_current_A == 8888.0, rows) ?
+        _deck_hysteretic_inductor_point_groups(
+            rows, DeckParser.deck_hysteretic_inductor_point_rows(parsed),
+        ) : nothing
+    for (index, row) in pairs(rows)
+        current_a, flux_wb = if row.steady_state_current_A == 8888.0
+            table = _deck_hysteretic_inductor_table(automatic_groups[index], 1.0)
+            _hysteretic_inductor_declared_or_automatic_point(row, table...)
+        else
+            row.steady_state_current_A, row.steady_state_flux_Wb
+        end
         current_a == 0.0 && continue
         current_a > 0.0 && flux_wb > 0.0 || throw(ArgumentError(
             "a nonzero hysteretic-inductor steady-state current requires a positive steady-state flux",

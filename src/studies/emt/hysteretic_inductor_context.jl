@@ -34,14 +34,16 @@ function _deck_hysteretic_inductor_table(
     return _hysteretic_inductor_table(
         Float64[point.current_A for point in points],
         Float64[point.flux_Wb for point in points],
-        delta2,
+        delta2;
+        fixed_card_segment_order = true,
     )
 end
 
 function _hysteretic_inductor_table(
     currents::Vector{Float64},
     fluxes::Vector{Float64},
-    delta2::Float64,
+    delta2::Float64;
+    fixed_card_segment_order::Bool = false,
 )
     point_count = length(currents)
     point_count == length(fluxes) >= 3 ||
@@ -61,7 +63,9 @@ function _hysteretic_inductor_table(
     cchar[major_loop_start:major_stop] .= major_currents
     vchar[major_loop_start:major_stop] .= major_fluxes
 
-    extension_start = major_stop + 1
+    # OVER2 places the mirrored last segment before the explicit segments
+    # and assigns each explicit slope to its right endpoint.
+    extension_start = major_stop + (fixed_card_segment_order ? 2 : 1)
     for segment in 1:point_count
         left = major_loop_start + segment - 1
         right = left + 1
@@ -74,14 +78,23 @@ function _hysteretic_inductor_table(
         flux_intercept = vchar[right] - flux_per_current * cchar[right]
         vchar[extension] = flux_per_current
         cchar[extension] = flux_intercept
-        gslope[left] = 1.0 / flux_per_current
+        gslope[fixed_card_segment_order ? right : left] = 1.0 / flux_per_current
         gslope[extension] = -flux_intercept / flux_per_current
     end
-    final_extension = extension_start + point_count
-    cchar[final_extension] = -cchar[extension_start]
-    vchar[final_extension] = vchar[extension_start]
-    gslope[major_stop] = gslope[major_stop - 1]
-    gslope[final_extension] = -gslope[extension_start]
+    if fixed_card_segment_order
+        mirrored_extension = extension_start - 1
+        last_extension = extension_start + point_count - 1
+        cchar[mirrored_extension] = -cchar[last_extension]
+        vchar[mirrored_extension] = vchar[last_extension]
+        gslope[major_loop_start] = gslope[major_stop]
+        gslope[mirrored_extension] = -gslope[last_extension]
+    else
+        final_extension = extension_start + point_count
+        cchar[final_extension] = -cchar[extension_start]
+        vchar[final_extension] = vchar[extension_start]
+        gslope[major_stop] = gslope[major_stop - 1]
+        gslope[final_extension] = -gslope[extension_start]
+    end
 
     zero_point = findfirst(==(0.0), currents)
     zero_point === nothing &&
@@ -114,6 +127,42 @@ function _hysteretic_inductor_major_loop_trace_index(
         current_a <= cchar[index] && return index
     end
     return major_loop_stop + 1
+end
+
+function _hysteretic_inductor_declared_or_automatic_point(
+    row::DeckParser.DeckHystereticInductorRow,
+    cchar::Vector{Float64},
+    vchar::Vector{Float64},
+    gslope::Vector{Float64},
+    state_start::Int,
+    major_loop_start::Int,
+)
+    row.steady_state_current_A == 8888.0 ||
+        return (current_A = row.steady_state_current_A, flux_Wb = row.steady_state_flux_Wb)
+    row.source_kind == :major_loop_table ||
+        throw(ArgumentError("automatic Type 96 initialization requires a direct characteristic table"))
+
+    # OVER2 selects 70% of the positive saturation flux, then inverts
+    # the major-loop segment after applying 30% of the zero-current offset.
+    point_count = round(Int, cchar[state_start])
+    major_loop_end = major_loop_start + point_count - 1
+    extension_offset = point_count + 1
+    zero_trace = _hysteretic_inductor_major_loop_trace_index(
+        cchar, major_loop_start, point_count, 0.0,
+    )
+    negative_intercept = -cchar[zero_trace + extension_offset]
+    abs(row.residual_flux_Wb) <= abs(negative_intercept) + 1.0e-12 ||
+        throw(ArgumentError("Type 96 residual flux lies outside the automatic major-loop bound"))
+    flux_wb = 0.7 * vchar[major_loop_end]
+    lookup_flux_wb = flux_wb - 0.3 * negative_intercept
+    trace = major_loop_start
+    while trace <= major_loop_end && lookup_flux_wb > vchar[trace]
+        trace += 1
+    end
+    current_a = gslope[trace] * lookup_flux_wb + gslope[trace + extension_offset]
+    current_a > 0.0 && isfinite(current_a) && flux_wb > 0.0 && isfinite(flux_wb) ||
+        throw(ArgumentError("automatic Type 96 initialization requires a positive finite SI ratio"))
+    return (current_A = current_a, flux_Wb = flux_wb)
 end
 
 function _hysteretic_inductor_major_loop_flux_bounds(
@@ -348,9 +397,16 @@ function deck_hysteretic_inductor_nonlinear_current_config(
     state_start_indices = zeros(Int, count)
     major_loop_start_indices = zeros(Int, count)
     table_end_indices = zeros(Int, count)
+    steady_current = zeros(Float64, count)
+    steady_flux = zeros(Float64, count)
     for index in eachindex(rows)
         local_cchar, local_vchar, local_gslope, local_state, local_major =
             _deck_hysteretic_inductor_table(groups[index], delta)
+        point = _hysteretic_inductor_declared_or_automatic_point(
+            rows[index], local_cchar, local_vchar, local_gslope, local_state, local_major,
+        )
+        steady_current[index] = point.current_A
+        steady_flux[index] = point.flux_Wb
         offset = length(cchar)
         append!(cchar, local_cchar)
         append!(vchar, local_vchar)
@@ -400,8 +456,6 @@ function deck_hysteretic_inductor_nonlinear_current_config(
     end
     component_count = ncomp === nothing ? count : ncomp
     component_count > 0 || throw(ArgumentError("ncomp must be positive"))
-    steady_flux = Float64[row.steady_state_flux_Wb for row in rows]
-    steady_current = Float64[row.steady_state_current_A for row in rows]
 
     return (
         source = :deck_hysteretic_inductor_nonlinear_current_config,
