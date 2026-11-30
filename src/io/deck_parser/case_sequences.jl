@@ -1,8 +1,8 @@
 """
 One independently parsed, executable data case from a physical deck stream.
 
-`start_line_no` and `end_line_no` retain positions in the original stream, and
-the contained parse result retains those same line numbers.
+`start_line_no` and `end_line_no` retain positions in the expanded card stream,
+which the contained parse result also uses.
 """
 struct DeckExecutableCase
     case_index::Int
@@ -63,13 +63,15 @@ function _parse_sequence_case(
     start_line_no::Int,
     end_line_no::Int,
     sample_fixed_statistics::Bool,
+    origins,
 )
     padded = vcat(fill("", start_line_no - 1), lines[start_line_no:end_line_no])
-    parsed = parse_deck_lines(
+    parsed = _parse_deck_records(
         padded;
         source="$(source)#case$(case_index):$(start_line_no)-$(end_line_no)",
         sample_fixed_statistics,
     )
+    _bind_deck_include_diagnostics!(parsed, origins)
     return DeckExecutableCase(case_index, start_line_no, end_line_no, parsed)
 end
 
@@ -83,8 +85,10 @@ function parse_deck_case_sequence(
     lines;
     source::AbstractString="deck",
     sample_fixed_statistics::Bool=false,
+    source_path::Union{Nothing,AbstractString}=nothing,
+    include_root::Union{Nothing,AbstractString}=nothing,
 )
-    physical_lines = String.(collect(lines))
+    physical_lines, origins = _expand_deck_includes(lines, source, source_path, include_root)
     source_text = String(source)
     boundaries = DeckCaseBoundaryRow[]
     cases = DeckExecutableCase[]
@@ -106,6 +110,7 @@ function parse_deck_case_sequence(
                     case_start,
                     end_line_no,
                     sample_fixed_statistics,
+                    origins,
                 ),
             )
         end
@@ -199,6 +204,12 @@ function parse_deck_case_sequence(
     )
 end
 
-function parse_deck_file_sequence(path::AbstractString; sample_fixed_statistics::Bool=false)
-    return parse_deck_case_sequence(readlines(path); source=String(path), sample_fixed_statistics)
+function parse_deck_file_sequence(
+    path::AbstractString;
+    sample_fixed_statistics::Bool=false,
+    include_root::Union{Nothing,AbstractString}=nothing,
+)
+    return parse_deck_case_sequence(
+        readlines(path); source=String(path), source_path=path, sample_fixed_statistics, include_root,
+    )
 end

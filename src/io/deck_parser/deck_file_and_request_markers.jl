@@ -6,18 +6,35 @@ Opt in to reproducible sampling of supported fixed-card STATISTICS closures.
 Use the parsed case with `run_deck_emt_ensemble` and an explicit seed. A negative
 fixed-card XMAXMX selects the historical SANDNM table supplied to the ensemble.
 """
-function parse_deck_file(path::AbstractString; sample_fixed_statistics::Bool=false)
+function parse_deck_file(
+    path::AbstractString;
+    sample_fixed_statistics::Bool=false,
+    include_root::Union{Nothing,AbstractString}=nothing,
+)
     return parse_deck_lines(
         readlines(path);
         source = String(path),
         source_path = abspath(path),
         sample_fixed_statistics,
+        include_root,
     )
 end
 
 function parse_deck_lines(
     lines;
     source::AbstractString="deck",
+    source_path::Union{Nothing,AbstractString}=nothing,
+    sample_fixed_statistics::Bool=false,
+    include_root::Union{Nothing,AbstractString}=nothing,
+)
+    expanded, origins = _expand_deck_includes(lines, source, source_path, include_root)
+    result = _parse_deck_records(expanded; source, source_path, sample_fixed_statistics)
+    return _bind_deck_include_diagnostics!(result, origins)
+end
+
+function _parse_deck_records(
+    lines;
+    source::AbstractString,
     source_path::Union{Nothing,AbstractString}=nothing,
     sample_fixed_statistics::Bool=false,
 )
