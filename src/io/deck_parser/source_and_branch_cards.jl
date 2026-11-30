@@ -3757,7 +3757,7 @@ end
 function _type60_machine_transfer_supported(transfer, shaft_mass_limit::Int)
     return transfer.coupling_kind in (:exciter_voltage_output, :exciter_current_output) ||
            (transfer.coupling_kind == :universal_rotor_mass_output &&
-            shaft_mass_limit < transfer.interface_code <= 2 * shaft_mass_limit)
+            1 <= transfer.interface_code <= 2 * shaft_mass_limit)
 end
 
 function validate_over5a_controlled_source_rows!(result::DeckParseResult)
