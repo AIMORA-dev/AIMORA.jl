@@ -6,16 +6,13 @@ function _deck_control_system_sinusoidal_signal(
     length(row.numeric_values) >= 3 || throw(ArgumentError(
         "type-14 control source $(row.name) requires amplitude, frequency, and phase",
     ))
-    start_time_s = length(row.numeric_values) >= 4 ? row.numeric_values[4] : 0.0
-    stop_time_s = length(row.numeric_values) >= 5 && row.numeric_values[5] != 0.0 ?
-        row.numeric_values[5] : Inf
     return SinusoidalControlSignal(
         row.name,
         row.numeric_values[1],
         row.numeric_values[2],
         deg2rad(row.numeric_values[3]);
-        start_time_s = start_time_s,
-        stop_time_s = stop_time_s,
+        start_time_s = row.activation_start_time_s,
+        stop_time_s = row.activation_stop_time_s,
     )
 end
 
