@@ -89,6 +89,7 @@ function parse_deck_case_sequence(
     include_root::Union{Nothing,AbstractString}=nothing,
 )
     physical_lines, origins = _expand_deck_includes(lines, source, source_path, include_root)
+    origins = _order_deck_branch_class_cards!(physical_lines, origins, source)
     _apply_deck_card_activity!(physical_lines, origins, source)
     source_text = String(source)
     boundaries = DeckCaseBoundaryRow[]

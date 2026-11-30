@@ -28,9 +28,74 @@ function parse_deck_lines(
     include_root::Union{Nothing,AbstractString}=nothing,
 )
     expanded, origins = _expand_deck_includes(lines, source, source_path, include_root)
+    origins = _order_deck_branch_class_cards!(expanded, origins, source)
     _apply_deck_card_activity!(expanded, origins, source)
     result = _parse_deck_records(expanded; source, source_path, sample_fixed_statistics)
     return _bind_deck_include_diagnostics!(result, origins)
+end
+
+# DATAIN inserts marked branch rows before the named branch terminator in
+# each case. Keep the expanded stream length and physical source locations.
+function _order_deck_branch_class_cards!(cards::Vector{String}, origins, source::AbstractString)
+    any(card -> startswith(card, "/"), cards) || return origins
+    locations = origins === nothing ? ["$source:$row" for row in eachindex(cards)] : origins
+    first_row = firstindex(cards)
+    aborted = false
+    for row in eachindex(cards)
+        boundary = _case_sequence_boundary_kind(deck_tokens(cards[row]))
+        boundary === nothing && continue
+        if !aborted && boundary !== :abort_data_case
+            _order_deck_branch_class!(cards, locations, first_row:(row - 1))
+        end
+        boundary === :run_termination && return locations
+        aborted = boundary === :abort_data_case ||
+            (aborted && boundary !== :new_data_case)
+        first_row = row + 1
+    end
+    aborted || _order_deck_branch_class!(cards, locations, first_row:lastindex(cards))
+    return locations
+end
+
+function _order_deck_branch_class!(cards, locations, rows::UnitRange{Int})
+    # Collect ranges before moving cards so repeated blocks retain encounter order.
+    headers = Int[]
+    payload = BitSet()
+    anchors = Int[]
+    current_header = nothing
+    for row in rows
+        card = cards[row]
+        if startswith(card, "/")
+            fixed_field(card, 2, 13) == "BRANCH" || throw(ArgumentError(
+                "$(locations[row]): unsupported DATAIN card class $(strip(card))",
+            ))
+            push!(headers, row)
+            current_header = row
+        elseif startswith(card, "BLANK ")
+            current_header = nothing
+            occursin("BRANCH", card) && push!(anchors, row)
+        elseif current_header !== nothing
+            push!(payload, row)
+        end
+    end
+    isempty(headers) && return nothing
+    current_header === nothing || throw(ArgumentError(
+        "$(locations[current_header]): /BRANCH block must end before the case boundary",
+    ))
+    length(anchors) == 1 || throw(ArgumentError(
+        "$(locations[first(headers)]): /BRANCH requires one named blank branch terminator",
+    ))
+    for row in headers
+        cards[row] = ""
+    end
+    anchor = only(anchors)
+    order = vcat(
+        [row for row in first(rows):(anchor - 1) if row ∉ payload],
+        collect(payload),
+        [row for row in anchor:last(rows) if row ∉ payload],
+    )
+    cards[rows] = cards[order]
+    locations[rows] = locations[order]
+    return nothing
 end
 
 function _apply_deck_card_activity!(cards::Vector{String}, origins, source::AbstractString)
