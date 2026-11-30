@@ -80,6 +80,7 @@ using ..Sources: AnalyticSourceSignal,
                  sinusoidal_source_peak_phasor
 import ..EMTTaskPlatform
 using ..Machines: MachineNetworkCouplingState,
+                  _synchronous_machine_tacs_field_components,
                   MachineTerminalCurrentState,
                   SynchronousMachineDynamicState,
                   SynchronousMachineTACSInterfaceState,

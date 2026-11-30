@@ -608,6 +608,24 @@ function _synchronous_machine_dynamic_output_values(
     electrical_coefficients::AbstractVector{<:Real},
     electrical_speed_rad_s::Float64,
 )
+    sf4, sf5 = if any(code -> code == 12 || code == 13, spec.electrical_codes)
+        # Report the solved currents. The companion update has already
+        # overwritten the corresponding CU entries with next-step history.
+        _synchronous_machine_tacs_field_components(
+            result.d_axis_current,
+            result.q_axis_current,
+            result.d_axis_rotor_current_1,
+            result.d_axis_rotor_current_2,
+            result.q_axis_rotor_current_1,
+            result.q_axis_rotor_current_2,
+            electrical_coefficients[21],
+            electrical_coefficients[31],
+        )
+    else
+        (0.0, 0.0)
+    end
+    # ATAN2Z returns positive zero for a zero vector, including signed zeros.
+    iszero(sf4) && iszero(sf5) && ((sf4, sf5) = (0.0, 0.0))
     preview = over16_synchronous_machine_output_preview(
         spec.electrical_codes;
         cu_values = result.cu_values,
@@ -615,6 +633,8 @@ function _synchronous_machine_dynamic_output_values(
         d7 = result.phase_b_current_residual,
         d8 = result.phase_c_current_residual,
         q3 = result.mechanical_power,
+        sf4 = sf4,
+        sf5 = sf5,
         cd = result.electromagnetic_torque,
         cexc = result.exciter_torque,
         angle_history_indices = spec.angle_indices,
@@ -632,6 +652,11 @@ function _synchronous_machine_dynamic_output_values(
     )
     preview.output_count == length(spec.output_names) ||
         throw(ArgumentError("synchronous-machine output count does not match the deck request"))
+    # The typed preview also accepts code 16. Keep its existing deck value
+    # independent of whether the same row requests the solved field vector.
+    for (index, code) in enumerate(spec.electrical_codes)
+        code == 16 && (preview.output_values[index] = 0.0)
+    end
     return preview.output_values
 end
 
