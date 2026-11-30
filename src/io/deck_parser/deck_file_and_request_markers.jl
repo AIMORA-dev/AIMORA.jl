@@ -131,7 +131,7 @@ function parse_deck_lines(
     pending_rational_frequency_line = nothing
     semlyen_transform_imaginary_parts = true
     branch_unit_frequencies = nothing
-    distributed_rlc_unit_lines = Set{Int}()
+    distributed_non_rlc_unit_lines = Set{Int}()
     preceding_steady_state_branch_inputs = 0
     fixed_branch_vintage_mode = 0
     fixed_card_kc_lee_transform_active = false
@@ -820,10 +820,10 @@ function parse_deck_lines(
             phase_pi = length(result.coupled_phase_pi_section_rows) == previous_phase_pi_rows + 1
             distributed = length(result.coupled_line_rows) == previous_coupled_rows + 1 &&
                 last(result.coupled_line_rows).line_kind == :distributed_transmission_line &&
-                !last(result.coupled_line_rows).sampled_frequency_data_requested &&
-                something(fixed_int_value(fixed_image(line), 51, 52), 0) == 0
-            if distributed
-                push!(distributed_rlc_unit_lines, line_no)
+                something(fixed_int_value(fixed_image(line), 53, 54), 0) == 0 &&
+                something(fixed_int_value(fixed_image(line), 51, 52), 0) in (0, 1, 2)
+            if distributed && something(fixed_int_value(fixed_image(line), 51, 52), 0) != 0
+                push!(distributed_non_rlc_unit_lines, line_no)
             end
             if !accepted || !(scalar || coupled || phase_pi || continuation || distributed)
                 add_issue!(result.validation, unknown_field(
@@ -1377,13 +1377,21 @@ function parse_deck_lines(
     ))
     validate_over5a_controlled_source_rows!(result)
     validate_fixed_source_load_flow_rows!(result)
-    if !isempty(distributed_rlc_unit_lines)
-        for row in _single_phase_distributed_line_rows(result.coupled_line_rows)
-            row.line_no in distributed_rlc_unit_lines || continue
+    if !isempty(distributed_non_rlc_unit_lines)
+        for group in _distributed_transposed_line_row_groups(result.coupled_line_rows), row in group
+            row.line_no in distributed_non_rlc_unit_lines || continue
             add_issue!(result.validation, unknown_field(
                 "line $(row.line_no)",
-                "\$UNITS on distributed R-L-C rows requires a complete transposed group",
+                "\$UNITS on impedance/speed or impedance/delay requires a single-phase line",
             ))
+        end
+    end
+    if any(card -> card.kind === :fixed_distributed_line_parameters, result.control_cards)
+        single_phase_lines = Set(
+            row.line_no for row in _single_phase_distributed_line_rows(result.coupled_line_rows)
+        )
+        filter!(result.control_cards) do card
+            card.kind !== :fixed_distributed_line_parameters || card.line_no in single_phase_lines
         end
     end
     validate_coupled_line_rows!(result)

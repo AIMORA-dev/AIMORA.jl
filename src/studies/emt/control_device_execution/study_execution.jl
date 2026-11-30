@@ -193,6 +193,26 @@ function _deck_uses_coupled_rl_ac_startup(parsed::DeckParser.DeckParseResult)
            ))
 end
 
+function _deck_uses_type11_single_phase_line_startup(parsed::DeckParser.DeckParseResult)
+    return _deck_uses_type11_zero_state_initialization(parsed) &&
+           isempty(parsed.node_initial_condition_rows) &&
+           !isempty(parsed.coupled_line_rows) &&
+           all(row -> row.line_kind == :distributed_transmission_line &&
+               row.phase_index == 1 && !row.sampled_frequency_data_requested,
+               parsed.coupled_line_rows) &&
+           all(element -> element isa Union{
+               ConductanceBranch,TheveninSource,DeckParser.DistributedTransposedLineCompanionAdmittance,
+           }, parsed.elements) &&
+           !_deck_has_nonlinear_runtime_owners(parsed) &&
+           all(isempty, (
+               parsed.bergeron_line_rows, parsed.coupled_phase_pi_section_rows,
+               parsed.generator_equivalent_rows, parsed.universal_machine_definition_rows,
+               parsed.control_system_source_rows, parsed.control_system_function_rows,
+               parsed.control_system_device_rows, parsed.control_system_expression_rows,
+               parsed.over5_switch_rows,
+           ))
+end
+
 function _deck_uses_coupled_ac_history_startup(parsed::DeckParser.DeckParseResult)
     return _deck_has_started_sinusoidal_voltage_sources(parsed) &&
            isempty(parsed.control_system_source_rows) &&
@@ -280,6 +300,9 @@ function _deck_bpa_initial_sample(
             return _deck_fixed_source_initial_voltage_sample(
                 parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
             )
+        end
+        if _deck_uses_type11_single_phase_line_startup(parsed)
+            return _deck_zero_initial_voltage_sample(parsed)
         end
         if _deck_uses_type11_zero_state_initialization(parsed) &&
            (_deck_has_branch_initial_history(parsed) ||

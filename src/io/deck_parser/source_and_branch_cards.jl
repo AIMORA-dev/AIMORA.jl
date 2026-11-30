@@ -1204,6 +1204,23 @@ function parse_fixed_card_coupled_line_row!(
     end
     sampled_frequency_data_requested = descriptor.kind == :distributed_transmission_line &&
         something(fixed_int_value(image, 53, 54), 0) < 0
+    if descriptor.kind == :distributed_transmission_line && descriptor.phase_index == 1 &&
+       isempty(reference_from) && isempty(reference_to) &&
+       something(fixed_int_value(image, 53, 54), 0) == 0
+        mode = fixed_int_or_default!(result, image, line_no, 51, 52, "distributed line parameters", 0)
+        if mode ∉ (0, 1, 2)
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "distributed line parameter selector must be 0, 1 or 2",
+            ))
+        elseif mode != 1
+            # Store the selector with the fixed input metadata. Older checkpoints
+            # keep their original impedance/speed interpretation when absent.
+            label = mode == 0 ? "RLC" : "IMPEDANCE DELAY"
+            push!(result.control_cards, DeckControlCard(
+                :fixed_distributed_line_parameters, label, line_no, String[],
+            ))
+        end
+    end
     name = Symbol("coupled_line_fixed_", length(result.coupled_line_rows) + 1)
     push!(
         result.coupled_line_rows,

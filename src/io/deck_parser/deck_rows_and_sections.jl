@@ -1221,6 +1221,7 @@ function _single_phase_distributed_line_rows(rows::AbstractVector{DeckCoupledLin
 end
 
 function _single_phase_distributed_line_modal_state_from_row(
+    result::DeckParseResult,
     row::DeckCoupledLineRow,
     state_index::Int,
 )
@@ -1228,13 +1229,31 @@ function _single_phase_distributed_line_modal_state_from_row(
     line_length > 0.0 || throw(ArgumentError("single-phase distributed line length must be positive"))
     resistance_per_length =
         _required_line_numeric_value(row.raw_resistance, row, :raw_resistance)
-    characteristic =
-        _required_line_numeric_value(row.raw_inductance, row, :raw_inductance)
-    speed = _required_line_numeric_value(row.raw_capacitance, row, :raw_capacitance)
-    characteristic != 0.0 ||
-        throw(ArgumentError("single-phase distributed line characteristic impedance must be nonzero"))
-    speed > 0.0 ||
-        throw(ArgumentError("single-phase distributed line propagation speed must be positive"))
+    first_parameter = _required_line_numeric_value(row.raw_inductance, row, :raw_inductance)
+    second_parameter = _required_line_numeric_value(row.raw_capacitance, row, :raw_capacitance)
+    mode_index = findfirst(result.control_cards) do card
+        card.line_no == row.line_no && card.kind === :fixed_distributed_line_parameters
+    end
+    mode = mode_index === nothing ? "IMPEDANCE SPEED" : result.control_cards[mode_index].label
+    if mode == "RLC"
+        x_frequency, c_frequency = fixed_branch_unit_frequencies(result, row.line_no)
+        inductance = fixed_card_branch_timestep_inductance(first_parameter, x_frequency)
+        capacitance = fixed_card_branch_timestep_capacitance(second_parameter, c_frequency)
+        inductance > 0.0 && capacitance > 0.0 || throw(ArgumentError(
+            "single-phase distributed line RLC data requires positive inductance and capacitance",
+        ))
+        characteristic = sqrt(inductance / capacitance)
+        propagation_time = line_length * sqrt(inductance * capacitance)
+    else
+        characteristic = first_parameter
+        characteristic != 0.0 || throw(ArgumentError(
+            "single-phase distributed line characteristic impedance must be nonzero",
+        ))
+        second_parameter > 0.0 || throw(ArgumentError(
+            "single-phase distributed line speed or propagation time must be positive",
+        ))
+        propagation_time = mode == "IMPEDANCE DELAY" ? second_parameter : line_length / second_parameter
+    end
     signed_characteristic =
         resistance_per_length == 0.0 || (!ismissing(row.line_length) && Float64(row.line_length) < 0.0) ?
         -abs(characteristic) :
@@ -1248,7 +1267,7 @@ function _single_phase_distributed_line_modal_state_from_row(
         [row.to_node_value],
         [signed_characteristic],
         [resistance_per_length * line_length],
-        [line_length / speed],
+        [propagation_time],
         reshape([1.0], 1, 1);
         line_numbers = [row.line_no],
         modal_admittance_denominator = 1.0,
@@ -1258,7 +1277,7 @@ end
 function _deck_single_phase_distributed_line_modal_branch_states(result::DeckParseResult)
     rows = _single_phase_distributed_line_rows(result.coupled_line_rows)
     return DistributedTransposedLineModalBranchState[
-        _single_phase_distributed_line_modal_state_from_row(row, index)
+        _single_phase_distributed_line_modal_state_from_row(result, row, index)
         for (index, row) in enumerate(rows)
     ]
 end
@@ -1453,7 +1472,7 @@ function accept_single_phase_distributed_line_row!(
     row::DeckCoupledLineRow,
     state_index::Int,
 )
-    state = _single_phase_distributed_line_modal_state_from_row(row, state_index)
+    state = _single_phase_distributed_line_modal_state_from_row(result, row, state_index)
     distributed_transposed_line_history_state(
         state;
         timestep_s = deck_fixed_time_horizon_options(result).dt_s,
