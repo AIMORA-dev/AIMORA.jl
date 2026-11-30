@@ -764,6 +764,16 @@ function finalize_universal_machine_machine_rows!(
         end
     end
     branch_reactance = universal_machine_generated_branch_reactance(coils)
+    allocation_frequency_hz = deck_fixed_time_horizon_options(result).x_frequency_hz
+    if branch_reactance !== missing &&
+       state.machine_type == 4 && state.initialization_mode == :automatic &&
+       last(result.universal_machine_section_rows).parameter_basis == :physical_si &&
+       allocation_frequency_hz > 0.0
+        # The cage stator coil is declared in henries. Generated branch cards
+        # use ohms at XOPT when that allocation basis is active.
+        leakage_h = min(coils[2].inductance, coils[3].inductance)
+        branch_reactance = 2.0 * pi * allocation_frequency_hz * leakage_h
+    end
     for (index, row) in pairs(result.universal_machine_generated_branch_rows)
         row.machine_index == state.machine_index || continue
         result.universal_machine_generated_branch_rows[index] =
