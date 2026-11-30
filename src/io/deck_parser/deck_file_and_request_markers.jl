@@ -162,6 +162,7 @@ function _parse_deck_records(
     pending_switching_nonlinear_resistor_table = nothing
     pending_piecewise_nonlinear_inductor_table = nothing
     pending_hysteretic_inductor_table = nothing
+    hysteretic_inductor_units_declared = false
     pending_arrester_constants = nothing
     pending_universal_machine_data = nothing
     pending_synchronous_machine_data = nothing
@@ -760,13 +761,25 @@ function _parse_deck_records(
                steady_state_generated_branch_input_count(result) >
                    preceding_steady_state_branch_inputs + manual_dc_machine_definition_count
                 active_units = fixed_branch_unit_override(result, branch_unit_frequencies)
-                if machine_branch_units !== nothing &&
+                # The Type 96 steady-state inductance is declared directly by
+                # flux/current in SI. OVER8's generated reactance is encoded
+                # and decoded in its own branch basis.
+                explicit_hysteretic_units =
+                    length(result.hysteretic_inductor_rows) == 1 &&
+                    steady_state_generated_branch_input_count(result) == 1 &&
+                    _declared_hysteretic_inductor_si_ratio(only(result.hysteretic_inductor_rows))
+                if hysteretic_inductor_units_declared && !explicit_hysteretic_units
+                    add_issue!(result.validation, unknown_field(
+                        "line $line_no",
+                        "\$UNITS with a declared Type 96 requires one independent nonlinear owner",
+                    ))
+                elseif machine_branch_units !== nothing &&
                    machine_branch_units.override != active_units
                     add_issue!(result.validation, invalid_value(
                         "line $line_no",
                         "$(machine_branch_units.machine) requires the same \$UNITS basis at machine and steady-state branch insertion",
                     ))
-                elseif active_units !== nothing &&
+                elseif active_units !== nothing && !explicit_hysteretic_units &&
                        (machine_branch_units === nothing ||
                         machine_branch_units.generated_count != steady_state_generated_branch_input_count(result))
                     add_issue!(result.validation, unknown_field(
@@ -857,7 +870,11 @@ function _parse_deck_records(
             continue
         end
         branch_unit_override = fixed_branch_unit_override(result, branch_unit_frequencies)
+        hysteretic_inductor_si_header = active_section == :blank_branch &&
+            branch_unit_override !== nothing && fixed_branch_vintage_mode == 1 &&
+            fixed_int_value(fixed_image(line), 1, 2) == 96
         if active_section == :blank_branch && branch_unit_override !== nothing &&
+           !hysteretic_inductor_si_header &&
            fixed_card_branch_vintage_mode(tokens) === nothing &&
            !study_option_request_card(tokens)
             previous_rows = length(result.over2_branch_rows)
@@ -1209,6 +1226,10 @@ function _parse_deck_records(
                     row_index = length(result.piecewise_nonlinear_inductor_rows),
                     point_count = 0,
                 )
+            end
+            if hysteretic_inductor_si_header &&
+               length(result.hysteretic_inductor_rows) > hysteretic_inductor_rows_before
+                hysteretic_inductor_units_declared = true
             end
             if active_section == :blank_branch &&
                length(result.hysteretic_inductor_rows) > hysteretic_inductor_rows_before &&
