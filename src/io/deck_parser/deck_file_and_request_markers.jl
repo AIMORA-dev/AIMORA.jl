@@ -162,7 +162,7 @@ function _parse_deck_records(
     pending_switching_nonlinear_resistor_table = nothing
     pending_piecewise_nonlinear_inductor_table = nothing
     pending_hysteretic_inductor_table = nothing
-    hysteretic_inductor_units_declared = false
+    hysteretic_unit_override_seen = false
     pending_arrester_constants = nothing
     pending_universal_machine_data = nothing
     pending_synchronous_machine_data = nothing
@@ -761,17 +761,17 @@ function _parse_deck_records(
                steady_state_generated_branch_input_count(result) >
                    preceding_steady_state_branch_inputs + manual_dc_machine_definition_count
                 active_units = fixed_branch_unit_override(result, branch_unit_frequencies)
-                # The Type 96 steady-state inductance is declared directly by
-                # flux/current in SI. OVER8's generated reactance is encoded
-                # and decoded in its own branch basis.
-                explicit_hysteretic_units =
+                # Type 96 uses either declared SI flux/current or the SI
+                # point selected by OVER2. OVER8 encodes and decodes the
+                # generated reactance in its own branch basis.
+                hysteretic_units_supported =
                     length(result.hysteretic_inductor_rows) == 1 &&
                     steady_state_generated_branch_input_count(result) == 1 &&
-                    _declared_hysteretic_inductor_si_ratio(only(result.hysteretic_inductor_rows))
-                if hysteretic_inductor_units_declared && !explicit_hysteretic_units
+                    _hysteretic_inductor_has_si_startup(only(result.hysteretic_inductor_rows))
+                if hysteretic_unit_override_seen && !hysteretic_units_supported
                     add_issue!(result.validation, unknown_field(
                         "line $line_no",
-                        "\$UNITS with a declared Type 96 requires one independent nonlinear owner",
+                        "\$UNITS with Type 96 requires one independent nonlinear owner",
                     ))
                 elseif machine_branch_units !== nothing &&
                    machine_branch_units.override != active_units
@@ -779,7 +779,7 @@ function _parse_deck_records(
                         "line $line_no",
                         "$(machine_branch_units.machine) requires the same \$UNITS basis at machine and steady-state branch insertion",
                     ))
-                elseif active_units !== nothing && !explicit_hysteretic_units &&
+                elseif active_units !== nothing && !hysteretic_units_supported &&
                        (machine_branch_units === nothing ||
                         machine_branch_units.generated_count != steady_state_generated_branch_input_count(result))
                     add_issue!(result.validation, unknown_field(
@@ -1229,7 +1229,7 @@ function _parse_deck_records(
             end
             if hysteretic_inductor_si_header &&
                length(result.hysteretic_inductor_rows) > hysteretic_inductor_rows_before
-                hysteretic_inductor_units_declared = true
+                hysteretic_unit_override_seen = true
             end
             if active_section == :blank_branch &&
                length(result.hysteretic_inductor_rows) > hysteretic_inductor_rows_before &&

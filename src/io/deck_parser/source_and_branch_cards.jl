@@ -1549,10 +1549,10 @@ end
 fixed_branch_reactance_frequency_hz(result::DeckParseResult, line_no::Int) =
     first(fixed_branch_unit_frequencies(result, line_no))
 
-function _declared_hysteretic_inductor_si_ratio(row::DeckHystereticInductorRow)
+function _hysteretic_inductor_has_si_startup(row::DeckHystereticInductorRow)
     return row.source_kind == :major_loop_table &&
-           row.steady_state_current_A > 0.0 && row.steady_state_current_A != 8888.0 &&
-           row.steady_state_flux_Wb > 0.0
+           (row.steady_state_current_A == 8888.0 ||
+            (row.steady_state_current_A > 0.0 && row.steady_state_flux_Wb > 0.0))
 end
 
 function steady_state_generated_branch_input_count(result::DeckParseResult)
