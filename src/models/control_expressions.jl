@@ -97,14 +97,22 @@ const _BPA_ACCUMULATOR_LOGIC = Dict(
     :logical_not => :bpa_accumulator_not,
 )
 
-function _control_expression_tokens(source_text::AbstractString)
-    chars = collect(uppercase(strip(String(source_text))))
+function _control_expression_tokens(source_text::AbstractString; fixed_labels::Bool=false)
+    text = strip(String(source_text))
+    chars = collect(fixed_labels ? text : uppercase(text))
     tokens = _ControlExpressionToken[]
     index = 1
     while index <= length(chars)
         character = chars[index]
         if isspace(character)
             index += 1
+            continue
+        elseif fixed_labels && character == '"'
+            close = findnext(==('"'), chars, index + 1)
+            close === nothing && throw(ArgumentError("unterminated fixed TACS signal label"))
+            name = String(chars[(index + 1):(close - 1)])
+            push!(tokens, _ControlExpressionToken(:identifier, name, 0.0))
+            index = close + 1
             continue
         elseif isdigit(character) ||
                (character == '.' && index < length(chars) && isdigit(chars[index + 1]))
@@ -430,7 +438,7 @@ function _compile_control_expression(
     text = strip(String(source_text))
     isempty(text) && throw(ArgumentError("control expression must not be empty"))
     compiler = _ControlExpressionCompiler(
-        _control_expression_tokens(text),
+        _control_expression_tokens(text; fixed_labels = arithmetic == :bpa_accumulator),
         1,
         ControlExpressionInstruction[],
         Symbol[],

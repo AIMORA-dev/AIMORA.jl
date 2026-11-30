@@ -2548,7 +2548,7 @@ function _fixed_tacs_accumulator_expression!(
         fixed_float_field!(result, image, line_no, 11, 20, "TACS accumulator initial value")
     initial === nothing && return nothing
     isfinite(initial) || return invalid("TACS accumulator initial value must be finite")
-    expression = iszero(initial) ? "0.0" : string(initial)
+    expression = iszero(initial) ? "0.0" : uppercase(string(initial))
     has_term = !iszero(initial)
     for column in 21:12:69
         operation = fixed_field(image, column, column)
@@ -2570,9 +2570,13 @@ function _fixed_tacs_accumulator_expression!(
             value === nothing && return nothing
             isfinite(value) && !iszero(value) ||
                 return invalid("TACS accumulator constant in columns 51-56 must be finite and nonzero")
-            operand = string(value)
-        elseif !occursin(r"^[A-Za-z_][A-Za-z_0-9]*$", operand)
-            return invalid("expected a TACS accumulator signal in columns $(column + 6)-$(column + 11)")
+            operand = uppercase(string(value))
+        else
+            occursin(r"^[A-Za-z_0-9 -]+$", operand) ||
+                return invalid("expected a TACS accumulator signal in columns $(column + 6)-$(column + 11)")
+            # A fixed A6 slot denotes the full signal label, even if it
+            # contains a space, an operator, or a reserved word.
+            operand = "\"$operand\""
         end
         if logical
             expression = "($expression .$function_name ($operand))"
