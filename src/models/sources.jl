@@ -178,6 +178,15 @@ function analytic_source_value(source_type::Integer, crest::Real, time1::Real,
     elseif row_type == 14
         return source_crest * cos(source_sfreq * ts + source_time1)
     elseif row_type == 15
+        slower_rate = max(source_sfreq, source_time1)
+        rate_difference = source_sfreq - source_time1
+        if slower_rate <= 0.0 && isfinite(rate_difference) && isfinite(ts)
+            # Subtract the rates before multiplying by time. Close decays
+            # otherwise subtract two rounded, nearly equal exponentials.
+            scaled_difference = -expm1(-abs(rate_difference) * ts)
+            return source_crest * exp(slower_rate * ts) *
+                   copysign(scaled_difference, rate_difference)
+        end
         return source_crest * (exp(source_sfreq * ts) - exp(source_time1 * ts))
     end
     throw(ArgumentError("unsupported OVER5A source type $row_type"))
