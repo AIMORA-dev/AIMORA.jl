@@ -3782,7 +3782,19 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                         result.control_system_source_rows) ||
                     any(control -> control.name == row.node, result.control_system_expression_rows) ||
                     any(control -> control.device_type == 53 && control.name == row.node,
-                        result.control_system_device_rows)
+                        result.control_system_device_rows) ||
+                    (row.iform == 60 && row.node_value < 0 &&
+                     any(control -> control.source_type == 92 && control.name == row.node,
+                         result.control_system_source_rows) &&
+                     length(result.universal_machine_section_rows) == 1 &&
+                     only(result.universal_machine_section_rows).detailed_machine_input &&
+                     length(result.synchronous_machine_terminal_voltage_rows) == 3 &&
+                     all(terminal -> terminal.source_type == 59,
+                         result.synchronous_machine_terminal_voltage_rows) &&
+                     any(transfer -> transfer.machine_index == 1 &&
+                                     transfer.coupling_kind == :exciter_voltage_output &&
+                                     transfer.signal_name == row.node,
+                         result.synchronous_machine_control_interface_rows))
                 ))
             )
             if !named_control
