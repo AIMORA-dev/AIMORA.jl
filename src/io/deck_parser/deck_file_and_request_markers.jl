@@ -39,6 +39,7 @@ const _DECK_CLASS_CARD_TERMINATORS = Dict(
     "SWITCH" => :fixed_card_switch_section_end,
     "SOURCE" => :fixed_card_source_section_end,
     "OUTPUT" => :fixed_card_output_section_end,
+    "TACS DATA" => :fixed_card_tacs_section_end,
 )
 
 # DATAIN inserts class rows before their named terminators and request rows
@@ -87,8 +88,8 @@ function _order_deck_card_classes!(cards, locations, rows::UnitRange{Int})
             current_class = nothing
             marker = fixed_card_section_marker(deck_tokens(card))
             for (class, kind) in _DECK_CLASS_CARD_TERMINATORS
-                if marker !== nothing && marker.kind == kind &&
-                   occursin(class, card) && !occursin("TACS", card)
+                if marker !== nothing && marker.kind == kind && occursin(class, card) &&
+                   (class == "TACS DATA" || !occursin("TACS", card))
                     push!(get!(anchors, kind, Int[]), row)
                 end
             end
