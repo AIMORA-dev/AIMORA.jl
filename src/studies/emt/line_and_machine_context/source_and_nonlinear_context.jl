@@ -894,7 +894,8 @@ end
 
 function _hysteretic_inductor_initial_state_config(
     nonlinear_current_config::Union{Nothing,NamedTuple},
-    steady_state_initial_sample,
+    steady_state_initial_sample;
+    declared_zero_state::Bool = false,
 )
     nonlinear_current_config === nothing && return nothing
     steady_state_initial_sample === nothing && return nonlinear_current_config
@@ -1049,7 +1050,8 @@ function _hysteretic_inductor_initial_state_config(
             branch_phasor /
                 complex(0.0, reactive_angular_frequency * incremental_inductance_h)
         end
-        harmonic_flux_wb = imag(branch_phasor) / physical_angular_frequency
+        harmonic_flux_wb = declared_zero_state ?
+            0.0 : imag(branch_phasor) / physical_angular_frequency
         state = try
             _hysteretic_inductor_steady_state_table(
                 cchar,

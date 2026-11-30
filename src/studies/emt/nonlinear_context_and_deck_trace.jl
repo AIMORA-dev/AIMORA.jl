@@ -1100,13 +1100,20 @@ function _run_primary_nonlinear_deck(
        !single_hysteretic_harmonic_setup
         throw(ArgumentError("automatic Type 96 startup requires one nonlinear owner and an active AC source"))
     end
+    declared_zero_state = single_hysteretic_harmonic_setup &&
+        iszero(only(hysteretic_rows).steady_state_current_A) &&
+        iszero(only(hysteretic_rows).steady_state_flux_Wb) &&
+        iszero(only(hysteretic_rows).residual_flux_Wb)
     if single_hysteretic_harmonic_setup &&
-       only(nonlinear_current_config.initial_companion_current_values) > 0.0 &&
-       only(nonlinear_current_config.initial_stored_voltage_values) > 0.0
+       (declared_zero_state ||
+        (only(nonlinear_current_config.initial_companion_current_values) > 0.0 &&
+         only(nonlinear_current_config.initial_stored_voltage_values) > 0.0))
         initial_sample = deck_steady_state_voltage_phasors(parsed)
         nonlinear_current_config =
             merge(
-                _hysteretic_inductor_initial_state_config(nonlinear_current_config, initial_sample),
+                _hysteretic_inductor_initial_state_config(
+                    nonlinear_current_config, initial_sample; declared_zero_state,
+                ),
                 (hysteretic_harmonic_startup = true,),
             )
         _seed_steady_state_network_state!(context, initial_sample)
