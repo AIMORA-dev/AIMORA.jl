@@ -443,7 +443,11 @@ function parse_semlyen_line_card!(
     end
 end
 
-function deck_semlyen_line_elements(result::DeckParseResult, timestep_s::Real)
+function deck_semlyen_line_elements(
+    result::DeckParseResult,
+    timestep_s::Real;
+    discrete_companion::Bool=false,
+)
     return SemlyenFrequencyDependentLine[
         semlyen_frequency_dependent_line(
             getfield.(group.modes, :from_node_index),
@@ -451,7 +455,15 @@ function deck_semlyen_line_elements(result::DeckParseResult, timestep_s::Real)
             getfield.(group.modes, :parameters),
             group.voltage_modal_to_phase,
             group.current_modal_to_phase,
-            timestep_s,
+            timestep_s;
+            discrete_companion = discrete_companion &&
+                all(isreal, group.voltage_modal_to_phase) &&
+                all(isreal, group.current_modal_to_phase) &&
+                all(group.modes) do mode
+                    mode.from_node_index > 0 && mode.to_node_index > 0 &&
+                        all(term -> !term.conjugate_pair, mode.parameters.propagation_terms) &&
+                        all(term -> !term.conjugate_pair, mode.parameters.admittance_terms)
+                end,
         )
         for group in result.semlyen_line_groups
     ]

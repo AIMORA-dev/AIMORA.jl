@@ -629,6 +629,13 @@ function _restore_portable_emt_element_state!(
         :model_mismatch,
         "portable Semlyen-line mode count changed",
     )
+    saved_admittance = _portable_emt_array_values(
+        fields, "$prefix.phase_admittance", :checkpoint, "S", ["row", "column"], Float64,
+    )
+    saved_admittance == vec(line.phase_admittance) || _portable_emt_fail(
+        :model_mismatch,
+        "portable Semlyen-line companion admittance changed",
+    )
     for mode in eachindex(line.modes)
         mode_prefix = "$prefix.mode.i" * lpad(string(mode), 8, '0')
         _restore_portable_semlyen_mode_state!(line.modes[mode], fields, mode_prefix)

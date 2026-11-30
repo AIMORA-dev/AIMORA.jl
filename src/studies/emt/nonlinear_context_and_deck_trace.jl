@@ -2203,9 +2203,19 @@ function _prepare_dynamic_deck_runtime(
     ) && all(context.system.elements) do element
         element isa Union{ConductanceBranch,TheveninSource,SampledCurrentWaveLine}
     end
+    semlyen_companions_seeded = any(
+        element -> element isa SemlyenFrequencyDependentLine &&
+            element.discrete_admittance_s !== nothing,
+        context.system.elements,
+    ) && all(
+        element -> element isa Union{TheveninSource,ConductanceBranch} ||
+            (element isa SemlyenFrequencyDependentLine &&
+             element.discrete_admittance_s !== nothing),
+        context.system.elements,
+    )
     steady_state_initial_current_injections =
         network_initial_sample === nothing || _uses_bpa_startup_sample(network_initial_sample) ||
-        exact_sampled_line_histories ||
+        exact_sampled_line_histories || semlyen_companions_seeded ||
         (
             hasproperty(steady_state_initial_sample, :exact_discrete_histories) &&
             steady_state_initial_sample.exact_discrete_histories

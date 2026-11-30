@@ -1511,7 +1511,9 @@ function initialize_step_context(
         element_names,
         DeckParser.deck_sampled_frequency_line_element_names(parsed),
     )
-    semlyen_lines = DeckParser.deck_semlyen_line_elements(parsed, dt_s)
+    semlyen_lines = DeckParser.deck_semlyen_line_elements(
+        parsed, dt_s; discrete_companion = true,
+    )
     append!(elements, semlyen_lines)
     append!(element_names, DeckParser.deck_semlyen_line_element_names(parsed))
     rational_frequency_lines =

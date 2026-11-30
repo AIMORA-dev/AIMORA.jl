@@ -939,6 +939,7 @@ mutable struct SemlyenFrequencyDependentLine <: EMTElement
     runtime_current_modal_to_phase::Matrix{Float64}
     phase_to_modal_voltage::Matrix{Float64}
     phase_admittance::Matrix{Float64}
+    discrete_admittance_s::Union{Nothing,Vector{Float64}}
     history_current_from::Vector{Float64}
     history_current_to::Vector{Float64}
     terminal_voltage_from::Vector{Float64}
@@ -1144,7 +1145,8 @@ function semlyen_frequency_dependent_line(
     modes::AbstractVector{SemlyenModeParameters},
     voltage_modal_to_phase::AbstractMatrix,
     current_modal_to_phase::AbstractMatrix,
-    timestep_s::Real,
+    timestep_s::Real;
+    discrete_companion::Bool=false,
 )
     mode_count = length(modes)
     mode_count > 0 || throw(ArgumentError("Semlyen line requires at least one mode"))
@@ -1171,20 +1173,37 @@ function semlyen_frequency_dependent_line(
     current_transform = Matrix{ComplexF64}(current_modal_to_phase)
     runtime_current_transform = real.(current_transform)
     phase_to_modal = transpose(runtime_current_transform)
+    runtime_modes = [_semlyen_mode_state(mode, timestep) for mode in modes]
+    discrete_admittance = if discrete_companion
+        [
+            state.parameters.characteristic_admittance_s +
+            sum(coefficient -> real(coefficient.current_gain),
+                state.admittance_coefficients; init = 0.0)
+            for state in runtime_modes
+        ]
+    else
+        nothing
+    end
+    if discrete_admittance !== nothing && !all(>(0.0), discrete_admittance)
+        throw(ArgumentError("Semlyen discrete companion conductance must be positive"))
+    end
+    modal_admittance = discrete_admittance === nothing ?
+        getfield.(modes, :characteristic_admittance_s) : discrete_admittance
     phase_admittance = runtime_current_transform *
-        Diagonal(getfield.(modes, :characteristic_admittance_s)) *
+        Diagonal(modal_admittance) *
         phase_to_modal
     checks.physical_checks_passed || error("unreachable Semlyen physical check failure")
     zeros_phase = zeros(mode_count)
     return SemlyenFrequencyDependentLine(
         from_indices,
         to_indices,
-        [_semlyen_mode_state(mode, timestep) for mode in modes],
+        runtime_modes,
         voltage_transform,
         current_transform,
         Matrix(runtime_current_transform),
         Matrix(phase_to_modal),
         Matrix(phase_admittance),
+        discrete_admittance,
         copy(zeros_phase),
         copy(zeros_phase),
         copy(zeros_phase),
@@ -1798,6 +1817,7 @@ function initialize_semlyen_line_steady_state!(
     modal_current_to =
         phase_to_modal_current * phase_current[(phase_count + 1):end]
     angular_frequency = 2.0 * pi * frequency
+    discrete_companion = line.discrete_admittance_s !== nothing
 
     for mode in eachindex(line.modes)
         state = line.modes[mode]
@@ -1835,7 +1855,7 @@ function initialize_semlyen_line_steady_state!(
             term = parameters.propagation_terms[index]
             seeded = semlyen_line_harmonic_history_update(
                 term.pole,
-                term.residue,
+                discrete_companion ? term.residue * term.pole : term.residue,
                 angular_frequency,
                 delayed_to,
                 delayed_from,
@@ -1862,7 +1882,7 @@ function initialize_semlyen_line_steady_state!(
             term = parameters.admittance_terms[index]
             seeded = semlyen_line_harmonic_history_update(
                 term.pole,
-                term.residue,
+                discrete_companion ? term.residue * term.pole : term.residue,
                 angular_frequency,
                 effective_from,
                 effective_to,
@@ -1884,17 +1904,30 @@ function initialize_semlyen_line_steady_state!(
             parameters.characteristic_admittance_s * real(effective_to),
             "to-terminal admittance",
         )
-        next_step_phase = cis(angular_frequency * line.timestep_s)
-        state.history_current_from = real(
-            (modal_current_from[mode] -
-             parameters.characteristic_admittance_s * modal_voltage_from[mode]) *
-            next_step_phase,
-        )
-        state.history_current_to = real(
-            (modal_current_to[mode] -
-             parameters.characteristic_admittance_s * modal_voltage_to[mode]) *
-            next_step_phase,
-        )
+        if discrete_companion
+            from_voltage = real(modal_voltage_from[mode])
+            to_voltage = real(modal_voltage_to[mode])
+            # The partial admittance history excludes the present-voltage term.
+            # The time-zero update stages the history for the first positive solve.
+            for index in eachindex(state.admittance_coefficients)
+                gain = state.admittance_coefficients[index].current_gain
+                state.admittance_from_state[index] -= gain * from_voltage
+                state.admittance_to_state[index] -= gain * to_voltage
+            end
+            _semlyen_mode_update!(state, from_voltage, to_voltage)
+        else
+            next_step_phase = cis(angular_frequency * line.timestep_s)
+            state.history_current_from = real(
+                (modal_current_from[mode] -
+                 parameters.characteristic_admittance_s * modal_voltage_from[mode]) *
+                next_step_phase,
+            )
+            state.history_current_to = real(
+                (modal_current_to[mode] -
+                 parameters.characteristic_admittance_s * modal_voltage_to[mode]) *
+                next_step_phase,
+            )
+        end
         line.modal_history_current_from[mode] = state.history_current_from
         line.modal_history_current_to[mode] = state.history_current_to
     end
@@ -2090,12 +2123,12 @@ function update!(
     mul!(line.modal_voltage_to, line.phase_to_modal_voltage, line.terminal_voltage_to)
     for mode in eachindex(line.modes)
         state = line.modes[mode]
+        conductance = line.discrete_admittance_s === nothing ?
+            state.parameters.characteristic_admittance_s : line.discrete_admittance_s[mode]
         line.modal_current_from[mode] =
-            state.parameters.characteristic_admittance_s * line.modal_voltage_from[mode] +
-            state.history_current_from
+            conductance * line.modal_voltage_from[mode] + state.history_current_from
         line.modal_current_to[mode] =
-            state.parameters.characteristic_admittance_s * line.modal_voltage_to[mode] +
-            state.history_current_to
+            conductance * line.modal_voltage_to[mode] + state.history_current_to
         _semlyen_mode_update!(state, line.modal_voltage_from[mode], line.modal_voltage_to[mode])
         line.modal_history_current_from[mode] = state.history_current_from
         line.modal_history_current_to[mode] = state.history_current_to
