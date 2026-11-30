@@ -2255,7 +2255,7 @@ function _deck_over5a_source_execution_iform_values(
         for row in rows
             node = row.node_value
             if node > 0
-                standalone_analytic = row.layout_kind == :fixed_field &&
+                standalone_analytic = row.layout_kind in (:fixed_field, :free_field) &&
                     row.iform in BPA_FIXED_ANALYTIC_SOURCE_TYPES && !(previous_iform in (16, 17))
                 if standalone_analytic
                     push!(standalone_analytic_voltage_nodes, node)
