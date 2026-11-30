@@ -496,49 +496,6 @@ function _restart_final_kcl_error(runtime::PreparedDynamicDeckRuntime)
     return maximum(abs, residual; init = 0.0)
 end
 
-function _append_restart_control_outputs(
-    trace::DeckEMTTrace,
-    full_trace::DeckEMTTrace,
-    parsed::DeckParser.DeckParseResult,
-)
-    names = Symbol[]
-    switch_spec = _deck_control_system_switch_current_spec(parsed)
-    switch_spec === nothing || append!(names, switch_spec.output_names)
-    append!(names, _deck_control_system_trace_output_names(parsed))
-    isempty(names) && return trace
-    indices = Int[]
-    for name in names
-        index = findlast(==(name), full_trace.output_channel_names)
-        index === nothing && throw(ArgumentError(
-            "restart control output $name is missing from the runtime trace",
-        ))
-        push!(indices, index)
-    end
-    values = copy(full_trace.output_pu[indices, :])
-    extrema = _sampled_trace_extrema(values, trace.time_s)
-    return DeckEMTTrace(
-        trace.source,
-        trace.dt_s,
-        trace.t_end_s,
-        copy(trace.node_map),
-        copy(trace.node_names),
-        copy(trace.element_names),
-        copy(trace.time_s),
-        copy(trace.voltage_pu),
-        vcat(copy(trace.output_channel_names), names),
-        copy(trace.output_node_indices),
-        vcat(copy(trace.output_pu), values),
-        copy(trace.node_maximum_values),
-        copy(trace.node_maximum_times_s),
-        copy(trace.node_minimum_values),
-        copy(trace.node_minimum_times_s),
-        vcat(copy(trace.output_maximum_values), extrema.maximum_values),
-        vcat(copy(trace.output_maximum_times_s), extrema.maximum_times_s),
-        vcat(copy(trace.output_minimum_values), extrema.minimum_values),
-        vcat(copy(trace.output_minimum_times_s), extrema.minimum_times_s),
-    )
-end
-
 """
 Continue a completed prepared EMT workspace from its typed Julia state.
 
@@ -599,7 +556,7 @@ function restart_emt_study!(
         workspace.parsed,
         boundary_run.trace,
     )
-    trace = _append_restart_control_outputs(
+    trace = _append_recorded_control_outputs(
         requested_trace,
         boundary_run.trace,
         workspace.parsed,

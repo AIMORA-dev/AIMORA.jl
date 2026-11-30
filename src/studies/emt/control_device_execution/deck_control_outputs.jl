@@ -806,6 +806,48 @@ function _deck_control_system_trace_switch_samples(
     return currents, closed_flags
 end
 
+function _append_recorded_control_outputs(
+    trace::DeckEMTTrace,
+    full_trace::DeckEMTTrace,
+    parsed::DeckParser.DeckParseResult,
+)
+    names = Symbol[]
+    switch_spec = _deck_control_system_switch_current_spec(parsed)
+    switch_spec === nothing || append!(names, switch_spec.output_names)
+    append!(names, _deck_control_system_trace_output_names(parsed))
+    isempty(names) && return trace
+    indices = Int[]
+    for name in names
+        index = findlast(==(name), full_trace.output_channel_names)
+        index === nothing && throw(ArgumentError(
+            "recorded control output $name is missing from the runtime trace",
+        ))
+        push!(indices, index)
+    end
+    values = copy(full_trace.output_pu[indices, :])
+    return DeckEMTTrace(
+        trace.source,
+        trace.dt_s,
+        trace.t_end_s,
+        copy(trace.node_map),
+        copy(trace.node_names),
+        copy(trace.element_names),
+        copy(trace.time_s),
+        copy(trace.voltage_pu),
+        vcat(copy(trace.output_channel_names), names),
+        copy(trace.output_node_indices),
+        vcat(copy(trace.output_pu), values),
+        copy(trace.node_maximum_values),
+        copy(trace.node_maximum_times_s),
+        copy(trace.node_minimum_values),
+        copy(trace.node_minimum_times_s),
+        vcat(copy(trace.output_maximum_values), full_trace.output_maximum_values[indices]),
+        vcat(copy(trace.output_maximum_times_s), full_trace.output_maximum_times_s[indices]),
+        vcat(copy(trace.output_minimum_values), full_trace.output_minimum_values[indices]),
+        vcat(copy(trace.output_minimum_times_s), full_trace.output_minimum_times_s[indices]),
+    )
+end
+
 function _append_deck_control_system_outputs(
     trace::DeckEMTTrace,
     parsed::DeckParser.DeckParseResult,

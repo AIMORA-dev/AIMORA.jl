@@ -645,15 +645,7 @@ function _run_deck_emt(
                 boundary_run,
             )
         end
-        initial_control_voltage =
-            boundary_run.steady_state_initial_sample_applied ?
-            boundary_run.steady_state_initial_voltage_values :
-            nothing
-        trace = _append_deck_control_system_outputs(
-            requested_trace,
-            parsed,
-            initial_control_voltage,
-        )
+        trace = _append_recorded_control_outputs(requested_trace, boundary_run.trace, parsed)
         case_random_word === nothing ||
             (case_random_word[] = _deck_case_terminal_random_word(boundary_run.context))
         return _deck_emt_execution_result(
@@ -1603,15 +1595,8 @@ function evaluate_emt_study!(workspace::EMTStudyWorkspace)
             boundary_run,
         )
     end
-    initial_control_voltage =
-        workspace.runtime.steady_state_initial_sample === nothing ?
-        nothing :
-        workspace.runtime.steady_state_initial_sample.node_voltage_values
-    trace = _append_deck_control_system_outputs(
-        requested_trace,
-        workspace.parsed,
-        initial_control_voltage;
-        steady_state_sample = workspace.runtime.steady_state_initial_sample,
+    trace = _append_recorded_control_outputs(
+        requested_trace, boundary_run.trace, workspace.parsed,
     )
     workspace.evaluation_count += 1
     return trace
