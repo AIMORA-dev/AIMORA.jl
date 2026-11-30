@@ -138,11 +138,34 @@ function _terminal_coupled_transformer_state(runtime, parsed)
     end
     ports = collect(zip(winding.nonlinear_from_node_indices, winding.nonlinear_to_node_indices))
     ports == collect(zip(config.nonlinear_from_nodes, abs.(config.nonlinear_to_nodes))) || return nothing
+    modal_states = DeckParser.deck_distributed_transposed_line_modal_branch_states(parsed)
+    config_lines = runtime.step_configs.distributed_line_config
+    distributed_histories = DistributedTransposedLineHistoryState[]
+    if !isempty(modal_states)
+        config_lines === nothing && return nothing
+        length(config_lines.modal_states) == length(config_lines.history_states) ==
+            length(modal_states) || return nothing
+        for (declared, actual) in zip(modal_states, config_lines.modal_states)
+            declared.name == actual.name &&
+                declared.from_node_indices == actual.from_node_indices &&
+                declared.to_node_indices == actual.to_node_indices &&
+                declared.modal_propagation_times_s == actual.modal_propagation_times_s ||
+                return nothing
+            any(context.system.elements) do element
+                element isa DeckParser.DistributedTransposedLineCompanionAdmittance &&
+                    element.line_numbers == declared.line_numbers &&
+                    element.from_node_indices == declared.from_node_indices &&
+                    element.to_node_indices == declared.to_node_indices
+            end || return nothing
+        end
+        distributed_histories = deepcopy(config_lines.history_states)
+    end
     return EMTTerminalCoupledTransformerState(
         deepcopy(branch), copy(owners.element_names),
         collect(zip(winding.winding_from_node_indices, winding.winding_terminal_node_indices,
                     winding.winding_internal_top_node_indices)),
         ports, deepcopy(runtime.timestep_state.nonlinear_inverse),
+        deepcopy(modal_states), distributed_histories,
     )
 end
 
@@ -150,8 +173,36 @@ _deck_requires_coupled_transformer_owners(parsed) =
     _deck_has_coupled_lumped_impedance(parsed) &&
     get(parsed.card_counts, :fixed_card_saturated_transformer_intake, 0) > 0
 
-function _terminal_coupled_transformer_complete(state, branch_names)
+function _terminal_coupled_transformer_complete(state, branch_names, parsed)
     state === nothing && return false
+    intake = _deck_runtime_saturated_transformer_intake(parsed)
+    intake === nothing && return false
+    winding_count = length(intake.windings)
+    modal_states = DeckParser.deck_distributed_transposed_line_modal_branch_states(parsed)
+    length(state.distributed_modes) == length(state.distributed_histories) ==
+        length(modal_states) || return false
+    for (modal, captured, history) in zip(modal_states, state.distributed_modes, state.distributed_histories)
+        captured.name == modal.name &&
+            captured.from_node_indices == modal.from_node_indices &&
+            captured.to_node_indices == modal.to_node_indices &&
+            captured.modal_propagation_times_s == modal.modal_propagation_times_s &&
+            history.line_numbers == modal.line_numbers &&
+            history.modal_sequence_indices == modal.modal_sequence_indices &&
+            history.initialized_from_steady_state &&
+            length(history.storage_lengths) == length(history.history_read_indices) == modal.phase_count &&
+            all(>(0), history.storage_lengths) && all(>(0), history.history_read_indices) &&
+            allequal(history.history_read_indices) &&
+            length(history.packed_history_from_values) ==
+                length(history.packed_history_to_values) ==
+                history.next_history_storage_index - history.history_storage_start_index +
+                    first(history.history_read_indices) &&
+            all(slot -> history.history_storage_start_index <= slot <= history.next_history_storage_index,
+                history.storage_start_indices) &&
+            all(slot -> history.history_storage_start_index <= slot <= history.next_history_storage_index,
+                history.storage_end_indices) &&
+            all(isfinite, history.packed_history_from_values) &&
+            all(isfinite, history.packed_history_to_values) || return false
+    end
     branch = state.coupled_history
     magnetizing = state.magnetizing_state
     return length(branch.a) == length(branch.b) == length(branch.phase_current) ==
@@ -159,8 +210,8 @@ function _terminal_coupled_transformer_complete(state, branch_names)
            branch.initialized && size(branch.phase_admittance) == (3,3) &&
            all(isfinite, branch.phase_admittance) &&
            all(isfinite, branch.phase_current) && all(isfinite, branch.phase_voltage) &&
-           length(state.winding_nodes) == 9 && length(unique(state.winding_nodes)) == 9 &&
-           length(state.winding_names) >= 9 && issubset(state.winding_names, branch_names) &&
+           length(state.winding_nodes) == length(unique(state.winding_nodes)) == winding_count &&
+           length(state.winding_names) >= winding_count && issubset(state.winding_names, branch_names) &&
            length(state.magnetizing_nodes) == length(unique(state.magnetizing_nodes)) == 3 &&
            magnetizing.current_update_count > 0 &&
            all(values -> length(values) == 3 && all(isfinite, values),
@@ -189,7 +240,7 @@ function _terminal_state_complete(
     actual_branch_names = Set(row.name for row in branches)
     issubset(expected_branch_names, actual_branch_names) || return false
     if _deck_requires_coupled_transformer_owners(parsed)
-        _terminal_coupled_transformer_complete(coupled_transformer, actual_branch_names) ||
+        _terminal_coupled_transformer_complete(coupled_transformer, actual_branch_names, parsed) ||
             return false
     end
 

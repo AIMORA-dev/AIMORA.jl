@@ -141,15 +141,29 @@ function _deck_uses_switched_coupled_transformer_startup(parsed::DeckParser.Deck
     sources = parsed.over5a_source_rows
     switches = filter(element -> element isa TimeSwitch, parsed.elements)
     switch_rows = parsed.over5_switch_rows
-    return length(sources) == 3 &&
-           all(source -> source.iform == 14 && source.node_value > 0 &&
+    line_states = DeckParser.deck_distributed_transposed_line_modal_branch_states(parsed)
+    if isempty(line_states)
+        length(sources) == length(switches) == 3 || return false
+        all(row -> row.line_kind === :mutual_source_equivalent, parsed.coupled_line_rows) ||
+            return false
+        all(element -> element isa Union{CapacitorBranch,TheveninSource,TimeSwitch}, parsed.elements) ||
+            return false
+    else
+        length(sources) == 6 && length(switches) == 4 && length(line_states) == 2 ||
+            return false
+        all(line -> line.phase_count == 3, line_states) || return false
+        all(row -> row.line_kind in (:mutual_source_equivalent, :distributed_transmission_line) &&
+                   !row.sampled_frequency_data_requested, parsed.coupled_line_rows) || return false
+        all(element -> element isa Union{ConductanceBranch,SeriesRLBranch,TheveninSource,TimeSwitch,
+                        DeckParser.DistributedTransposedLineCompanionAdmittance}, parsed.elements) ||
+            return false
+    end
+    return all(source -> source.iform == 14 && source.node_value > 0 &&
                          source.tstart < 0.0 && source.sfreq == first(sources).sfreq, sources) &&
-           length(switches) == 3 && all(switch -> switch.initially_closed, switches) &&
+           all(switch -> switch.initially_closed, switches) &&
            length(switch_rows) == length(switches) &&
            all(row -> isfinite(row.open_time_s) && row.open_time_s > 0.0 &&
                       row.layout_kind !== :statistical_current_margin_opening, switch_rows) &&
-           all(row -> row.line_kind === :mutual_source_equivalent, parsed.coupled_line_rows) &&
-           all(element -> element isa Union{CapacitorBranch,TheveninSource,TimeSwitch}, parsed.elements) &&
            !_deck_has_nonlinear_runtime_owners(parsed) &&
            all(isempty, (
                parsed.node_initial_condition_rows, parsed.bergeron_line_rows,

@@ -39,6 +39,7 @@ using ..Lines: distributed_transposed_line_modal_timestep_update!,
                ComplexModalBergeronLine,
                CoupledFrequencyDependentLine,
                DistributedTransposedLineHistoryState,
+               DistributedTransposedLineModalBranchState,
                NestedCableTransientLineState,
                SampledFrequencyDependentLine,
                SampledFrequencyDependentLineGroup,
@@ -624,6 +625,8 @@ struct EMTTerminalCoupledTransformerState
     winding_nodes::Vector{NTuple{3,Int}}
     magnetizing_nodes::Vector{Tuple{Int,Int}}
     magnetizing_state::OVER16NonlinearInverseColumnState
+    distributed_modes::Vector{DistributedTransposedLineModalBranchState}
+    distributed_histories::Vector{DistributedTransposedLineHistoryState}
 end
 
 struct EMTTerminalState
