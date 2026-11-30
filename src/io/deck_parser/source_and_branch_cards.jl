@@ -2713,8 +2713,10 @@ function push_bpa_fixed_source_row!(
         end
         source_sfreq = (h1 - amplitude) / (h2 - time1_or_phase)
     elseif source_type == 14
-        source_time1 = time1_or_phase * (pi / 180.0)
         source_sfreq = 2.0 * pi * frequency
+        # Positive H1 declares TIME1 in seconds instead of degrees.
+        source_time1 = h1 > 0.0 ?
+            source_sfreq * time1_or_phase : time1_or_phase * (pi / 180.0)
     end
 
     name = bpa_fixed_owner_name(result, "source")
