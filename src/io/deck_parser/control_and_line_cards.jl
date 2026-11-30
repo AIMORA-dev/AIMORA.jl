@@ -2552,9 +2552,10 @@ function _fixed_tacs_accumulator_expression!(
         if column == 21 && isempty(operation) && !isempty(operand)
             operation = "+"
         end
-        operation in ("+", "-", "*", "/") ||
+        operation in ("+", "-", "*", "/", "0", ".") ||
             return invalid("unsupported TACS accumulator operation in column $column")
-        function_name in ("", "TRUNC") ||
+        logical = function_name in ("AND.", "OR.", "NOT.", "NAND.", "NOR.")
+        (logical || function_name in ("", "TRUNC")) ||
             return invalid("unsupported TACS accumulator function in columns $(column + 1)-$(column + 5)")
         if column == 45
             value = fixed_float_field!(
@@ -2567,8 +2568,15 @@ function _fixed_tacs_accumulator_expression!(
         elseif !occursin(r"^[A-Za-z_][A-Za-z_0-9]*$", operand)
             return invalid("expected a TACS accumulator signal in columns $(column + 6)-$(column + 11)")
         end
-        term = isempty(function_name) ? operand : "TRUNC($operand)"
-        expression = "($expression $operation ($term))"
+        if logical
+            expression = "($expression .$function_name ($operand))"
+        else
+            term = isempty(function_name) ? operand : "TRUNC($operand)"
+            # CSUP selector 5 raises the accumulator to a power. Selector 6
+            # falls through the computed GO TO to the addition label.
+            operation = operation == "0" ? "**" : operation == "." ? "+" : operation
+            expression = "($expression $operation ($term))"
+        end
         has_term = true
     end
     has_term || return invalid("TACS accumulator requires a nonzero initial value or an operand")

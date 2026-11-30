@@ -89,6 +89,14 @@ const _BPA_CONTROL_EXPRESSION_INTRINSICS = Dict(
     :sequence_six => :bpa_sequence_six,
 )
 
+const _BPA_ACCUMULATOR_LOGIC = Dict(
+    :logical_or => :bpa_accumulator_or,
+    :logical_nor => :bpa_accumulator_nor,
+    :logical_and => :bpa_accumulator_and,
+    :logical_nand => :bpa_accumulator_nand,
+    :logical_not => :bpa_accumulator_not,
+)
+
 function _control_expression_tokens(source_text::AbstractString)
     chars = collect(uppercase(strip(String(source_text))))
     tokens = _ControlExpressionToken[]
@@ -206,16 +214,24 @@ function _parse_control_expression_or!(compiler::_ControlExpressionCompiler)
         operation = _control_expression_current(compiler).kind
         compiler.index += 1
         _parse_control_expression_and!(compiler)
+        if compiler.arithmetic == :bpa_accumulator
+            operation = _BPA_ACCUMULATOR_LOGIC[operation]
+        end
         _control_expression_emit!(compiler, operation)
     end
 end
 
 function _parse_control_expression_and!(compiler::_ControlExpressionCompiler)
     _parse_control_expression_not!(compiler)
-    while _control_expression_current(compiler).kind in (:logical_and, :logical_nand)
+    operations = compiler.arithmetic == :bpa_accumulator ?
+        (:logical_and, :logical_nand, :logical_not) : (:logical_and, :logical_nand)
+    while _control_expression_current(compiler).kind in operations
         operation = _control_expression_current(compiler).kind
         compiler.index += 1
         _parse_control_expression_not!(compiler)
+        if compiler.arithmetic == :bpa_accumulator
+            operation = _BPA_ACCUMULATOR_LOGIC[operation]
+        end
         _control_expression_emit!(compiler, operation)
     end
 end
@@ -368,6 +384,8 @@ end
 const _CONTROL_EXPRESSION_BINARY_OPERATIONS = (
     :add, :subtract, :multiply, :divide, :bpa_divide, :power,
     :logical_or, :logical_nor, :logical_and, :logical_nand,
+    :bpa_accumulator_or, :bpa_accumulator_nor, :bpa_accumulator_and,
+    :bpa_accumulator_nand, :bpa_accumulator_not,
     :equal, :not_equal, :less_than, :less_equal, :greater_than, :greater_equal,
 )
 
@@ -549,6 +567,11 @@ function _control_expression_binary(operation::Symbol, left::Float64, right::Flo
     operation == :less_equal && return left <= right ? 1.0 : 0.0
     operation == :greater_than && return left > right ? 1.0 : 0.0
     operation == :greater_equal && return left >= right ? 1.0 : 0.0
+    operation == :bpa_accumulator_or && return left >= 1.0 || right >= 1.0 ? 1.0 : 0.0
+    operation == :bpa_accumulator_nor && return left < 1.0 && right < 1.0 ? 1.0 : 0.0
+    operation == :bpa_accumulator_and && return left >= 1.0 && right >= 1.0 ? 1.0 : 0.0
+    operation == :bpa_accumulator_nand && return left >= 1.0 && right >= 1.0 ? 0.0 : 1.0
+    operation == :bpa_accumulator_not && return right < 1.0 ? 1.0 : 0.0
     left_truth = _control_expression_truth(left)
     right_truth = _control_expression_truth(right)
     operation == :logical_or && return left_truth || right_truth ? 1.0 : 0.0
