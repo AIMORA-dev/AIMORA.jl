@@ -133,7 +133,7 @@ function parse_deck_lines(
     branch_unit_frequencies = nothing
     distributed_non_rlc_unit_lines = Set{Int}()
     preceding_steady_state_branch_inputs = 0
-    detailed_machine_branch_units = nothing
+    machine_branch_units = nothing
     manual_dc_machine_definition_count = 0
     fixed_branch_vintage_mode = 0
     fixed_card_kc_lee_transform_active = false
@@ -717,21 +717,21 @@ function parse_deck_lines(
                steady_state_generated_branch_input_count(result) >
                    preceding_steady_state_branch_inputs + manual_dc_machine_definition_count
                 active_units = fixed_branch_unit_override(result, branch_unit_frequencies)
-                if detailed_machine_branch_units !== nothing &&
-                   detailed_machine_branch_units.override != active_units
+                if machine_branch_units !== nothing &&
+                   machine_branch_units.override != active_units
                     add_issue!(result.validation, invalid_value(
                         "line $line_no",
-                        "detailed Type 59 requires the same \$UNITS basis at machine and steady-state branch insertion",
+                        "$(machine_branch_units.machine) requires the same \$UNITS basis at machine and steady-state branch insertion",
                     ))
                 elseif active_units !== nothing &&
-                       (detailed_machine_branch_units === nothing ||
-                        detailed_machine_branch_units.generated_count != steady_state_generated_branch_input_count(result))
+                       (machine_branch_units === nothing ||
+                        machine_branch_units.generated_count != steady_state_generated_branch_input_count(result))
                     add_issue!(result.validation, unknown_field(
                         "line $line_no",
                         "\$UNITS is unsupported at steady-state machine or nonlinear branch insertion",
                     ))
                 end
-                detailed_machine_branch_units = nothing
+                machine_branch_units = nothing
             end
             if section_marker.kind == :fixed_card_case_terminator
                 record_case_boundary!(result, :run_termination, tokens, line_no)
@@ -956,7 +956,25 @@ function parse_deck_lines(
                    length(terminal_rows) == 3 &&
                    all(row -> row.source_type == 59, terminal_rows) &&
                    generated_count == length(result.synchronous_machine_model_parameter_rows)
-                    detailed_machine_branch_units = (override=active_units, generated_count=generated_count)
+                    machine_branch_units = (
+                        machine="detailed Type 59", override=active_units, generated_count=generated_count,
+                    )
+                elseif active_units !== nothing &&
+                       length(result.universal_machine_section_rows) == 1 &&
+                       only(result.universal_machine_section_rows).parameter_basis == :physical_si &&
+                       pending_universal_machine_data.initialization_mode == :automatic &&
+                       pending_universal_machine_data.machine_index == 1 &&
+                       pending_universal_machine_data.machine_type == 9 &&
+                       iszero(deck_fixed_time_horizon_options(result).x_frequency_hz) &&
+                       length(result.universal_machine_generated_branch_rows) == 1 &&
+                       any(row -> row.terminal_index == 3 &&
+                           row.terminal_node == only(result.universal_machine_generated_branch_rows).from_node,
+                           result.universal_machine_terminal_rows) &&
+                       generated_count == length(result.universal_machine_definition_rows)
+                    # Keep the generated armature branch in the winding's SI units.
+                    machine_branch_units = (
+                        machine="automatic Type 9", override=active_units, generated_count=generated_count,
+                    )
                 elseif active_units !== nothing &&
                        length(result.universal_machine_section_rows) == 1 &&
                        only(result.universal_machine_section_rows).parameter_basis == :physical_si &&
@@ -1207,7 +1225,7 @@ function parse_deck_lines(
             pending_rational_frequency_line = nothing
             branch_unit_frequencies = nothing
             preceding_steady_state_branch_inputs = steady_state_generated_branch_input_count(result)
-            detailed_machine_branch_units = nothing
+            machine_branch_units = nothing
             manual_dc_machine_definition_count = 0
             fixed_branch_vintage_mode = 0
             fixed_card_kc_lee_transform_active = false
@@ -1412,9 +1430,9 @@ function parse_deck_lines(
     ))
     validate_over5a_controlled_source_rows!(result)
     validate_fixed_source_load_flow_rows!(result)
-    if detailed_machine_branch_units !== nothing && detailed_machine_branch_units.override !== nothing
+    if machine_branch_units !== nothing && machine_branch_units.override !== nothing
         add_issue!(result.validation, missing_data(
-            "end of deck", "detailed Type 59 needs a source-section terminator to verify its \$UNITS basis",
+            "end of deck", "$(machine_branch_units.machine) needs a source-section terminator to verify its \$UNITS basis",
         ))
     end
     if !isempty(distributed_non_rlc_unit_lines)
