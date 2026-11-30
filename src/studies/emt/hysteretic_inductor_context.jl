@@ -137,8 +137,21 @@ function _hysteretic_inductor_declared_or_automatic_point(
     state_start::Int,
     major_loop_start::Int,
 )
-    row.steady_state_current_A == 8888.0 ||
+    if row.steady_state_current_A != 8888.0
+        if vchar[major_loop_start + 1] < 0.0
+            row.source_kind == :major_loop_table ||
+                throw(ArgumentError("declared offset Type 96 requires a direct characteristic table"))
+            bounds = _hysteretic_inductor_major_loop_flux_bounds(
+                cchar, vchar, state_start, major_loop_start, row.steady_state_current_A,
+            )
+            tolerance = 1.0e-12
+            bounds.lower_wb - tolerance <= row.steady_state_flux_Wb <= bounds.upper_wb + tolerance ||
+                throw(ArgumentError("declared Type 96 steady-state point lies outside its major loop"))
+            abs(row.residual_flux_Wb) <= abs(vchar[major_loop_start + 1]) + tolerance ||
+                throw(ArgumentError("declared Type 96 residual flux lies outside its zero-current bound"))
+        end
         return (current_A = row.steady_state_current_A, flux_Wb = row.steady_state_flux_Wb)
+    end
     row.source_kind == :major_loop_table ||
         throw(ArgumentError("automatic Type 96 initialization requires a direct characteristic table"))
 
