@@ -1,13 +1,15 @@
 const _DECK_INCLUDE_CARD = r"^\s*\$INCLUDE(?:[\s,]|$)"i
-const _DECK_INCLUDE_QUALIFIER = r"^\s*\$(?:PREFIX|SUFFIX)(?:[\s,]|$)"i
-const _DECK_INCLUDE_UNSUPPORTED_CARD = r"^\s*\$(?:LEVEL|DUMMY)(?:[\s,]|$)"i
+const _DECK_INCLUDE_CONFIGURATION = r"^\s*\$(?:PREFIX|SUFFIX|DUMMY)(?:[\s,]|$)"i
+const _DECK_INCLUDE_UNSUPPORTED_CARD = r"^\s*\$LEVEL(?:[\s,]|$)"i
 
 using ..ValidationCore: ValidationIssue
 
-mutable struct _DeckIncludeQualifiers
+mutable struct _DeckIncludeState
     entry_directory::String
     prefix::String
     suffix::String
+    dummy_prefix::Union{Nothing,String}
+    dummy_counter::Int
 end
 
 function _include_pointer_row(line::String, location::String)
@@ -53,6 +55,7 @@ end
 
 function _substitute_deck_include_arguments!(
     cards::Vector{String}, arguments, site::String, file::String,
+    state::_DeckIncludeState, entry_include::Bool,
 )
     isempty(arguments) && return 0
     length(arguments) <= 10 || throw(ArgumentError("$site: too many include arguments"))
@@ -62,20 +65,34 @@ function _substitute_deck_include_arguments!(
         startswith(cards[row], "\$EOF") && break
         startswith(cards[row], "C") || push!(data_rows, row)
     end
+    dummy_name = nothing
     for (card_number, index, start, stop, text_flag) in pointers
         card_number <= length(data_rows) || throw(ArgumentError(
             "$site -> $file: include argument refers to missing data card $card_number",
         ))
         row = data_rows[card_number]
         location = "$site -> $file:$row"
-        1 <= index <= length(arguments) || throw(ArgumentError(
-            "$location: unsupported or missing include argument $index",
-        ))
         1 <= start <= stop <= 80 && text_flag in (0, 1) || throw(ArgumentError(
             "$location: invalid include substitution columns or text flag",
         ))
-        argument = replace(arguments[index], '#' => ' ')
         width = stop - start + 1
+        argument = if index == -1
+            entry_include && state.dummy_prefix !== nothing && width == 6 || throw(ArgumentError(
+                "$location: generated include names require an entry-file DUMMY declaration and six columns",
+            ))
+            if dummy_name === nothing
+                state.dummy_counter < 999 || throw(ArgumentError(
+                    "$location: generated include names exceed the three-digit serial range",
+                ))
+                dummy_name = state.dummy_prefix * lpad(string(state.dummy_counter + 1), 3, '0')
+            end
+            dummy_name
+        else
+            1 <= index <= length(arguments) || throw(ArgumentError(
+                "$location: unsupported or missing include argument $index",
+            ))
+            replace(arguments[index], '#' => ' ')
+        end
         isascii(cards[row]) && isascii(argument) && length(argument) <= min(20, width) &&
             (text_flag == 0 || length(argument) == width) || throw(ArgumentError(
                 "$location: include argument $index does not fit columns $start:$stop",
@@ -83,6 +100,7 @@ function _substitute_deck_include_arguments!(
         card = rpad(cards[row], stop)
         cards[row] = card[1:(start - 1)] * lpad(argument, width) * card[(stop + 1):end]
     end
+    dummy_name === nothing || (state.dummy_counter += 1)
     return header_count
 end
 
@@ -99,11 +117,12 @@ end
 
 function _collect_deck_include_cards!(
     expanded::Vector{String}, origins::Vector{String}, cards::Vector{String},
-    root::String, file::String, site::String, stack::Set{String}, qualifiers::_DeckIncludeQualifiers;
+    root::String, file::String, site::String, stack::Set{String}, state::_DeckIncludeState;
     arguments=String[],
     qualifier_changes_allowed::Bool=true,
+    entry_include::Bool=false,
 )
-    header_count = _substitute_deck_include_arguments!(cards, arguments, site, file)
+    header_count = _substitute_deck_include_arguments!(cards, arguments, site, file, state, entry_include)
     saw_include = false
     for row in (header_count + 1):length(cards)
         card = cards[row]
@@ -115,7 +134,7 @@ function _collect_deck_include_cards!(
         occursin(_DECK_INCLUDE_UNSUPPORTED_CARD, card) && throw(ArgumentError(
             "$location: unsupported DATAIN include directive",
         ))
-        if occursin(_DECK_INCLUDE_QUALIFIER, card)
+        if occursin(_DECK_INCLUDE_CONFIGURATION, card)
             qualifier_changes_allowed && !saw_include || throw(ArgumentError(
                 "$location: DATAIN qualifier changes with preceding or pending sibling includes are unsupported",
             ))
@@ -123,19 +142,27 @@ function _collect_deck_include_cards!(
             length(fields) == 2 || throw(ArgumentError(
                 "$location: DATAIN filename qualifier requires exactly one nonblank value",
             ))
-            if uppercase(fields[1]) == "\$PREFIX"
-                qualifiers.prefix = fields[2]
+            keyword = uppercase(fields[1])
+            if keyword == "\$DUMMY"
+                dummy = match(r"^([A-Za-z0-9_]{3})000$", fields[2])
+                isempty(site) && dummy !== nothing || throw(ArgumentError(
+                    "$location: DUMMY requires a three-character prefix and zero serial in the entry deck",
+                ))
+                state.dummy_prefix = dummy.captures[1]
+                state.dummy_counter = 0
+            elseif keyword == "\$PREFIX"
+                state.prefix = fields[2]
             else
-                qualifiers.suffix = fields[2]
+                state.suffix = fields[2]
             end
         elseif occursin(_DECK_INCLUDE_CARD, card)
             fields = deck_tokens(card)
             length(fields) >= 2 || throw(ArgumentError("$location: missing include filename"))
             !isabspath(fields[2]) || throw(ArgumentError("$location: include filename must be relative"))
-            name = qualifiers.prefix * fields[2] * qualifiers.suffix
+            name = state.prefix * fields[2] * state.suffix
             !isabspath(name) || throw(ArgumentError("$location: qualified include filename must be relative"))
-            qualified = !isempty(qualifiers.prefix) || !isempty(qualifiers.suffix)
-            directory = qualified ? qualifiers.entry_directory : dirname(file)
+            qualified = !isempty(state.prefix) || !isempty(state.suffix)
+            directory = qualified ? state.entry_directory : dirname(file)
             path = joinpath(directory, name)
             isfile(path) || throw(ArgumentError("$location: include file does not exist: $path"))
             included = realpath(path)
@@ -146,9 +173,10 @@ function _collect_deck_include_cards!(
             included in stack && throw(ArgumentError("$location: recursive include of $included"))
             push!(stack, included)
             _collect_deck_include_cards!(
-                expanded, origins, readlines(included), root, included, location, stack, qualifiers;
+                expanded, origins, readlines(included), root, included, location, stack, state;
                 arguments=fields[3:end],
                 qualifier_changes_allowed=qualifier_changes_allowed && !_has_later_include_in_case(cards, row),
+                entry_include=isempty(site),
             )
             delete!(stack, included)
             saw_include = true
@@ -175,8 +203,8 @@ function _expand_deck_includes(lines, source, source_path, include_root)
     file = source_path === nothing ? joinpath(root, basename(source)) : abspath(source_path)
     stack = isfile(file) ? Set([realpath(file)]) : Set{String}()
     expanded, origins = String[], String[]
-    qualifiers = _DeckIncludeQualifiers(dirname(file), "", "")
-    _collect_deck_include_cards!(expanded, origins, cards, root, file, "", stack, qualifiers)
+    state = _DeckIncludeState(dirname(file), "", "", nothing, 0)
+    _collect_deck_include_cards!(expanded, origins, cards, root, file, "", stack, state)
     return expanded, origins
 end
 
