@@ -174,7 +174,7 @@ function analytic_source_value(source_type::Integer, crest::Real, time1::Real,
         if source_time1 > 0.0 && ts < source_time1
             return ts / source_time1 * source_crest
         end
-        return source_crest + source_sfreq * (ts - max(source_time1, 0.0))
+        return source_crest + source_sfreq * (ts - source_time1)
     elseif row_type == 14
         return source_crest * cos(source_sfreq * ts + source_time1)
     elseif row_type == 15
