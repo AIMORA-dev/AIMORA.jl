@@ -1713,14 +1713,14 @@ function evaluate_emt_study!(
            length(parsed.universal_machine_section_rows) == 1 &&
            only(parsed.universal_machine_section_rows).detailed_machine_input &&
            context.control_system_runtime !== nothing && context.source_function_runtime !== nothing
-            # Type 60 uses the Type 73 transfer published at the preceding accepted tick.
+            # Type 60 uses the exciter transfer published at the preceding accepted tick.
             network_control = context.control_system_runtime
             plan = context.source_function_runtime.plan
             for row in eachindex(plan.source_iform_values)
                 plan.source_iform_values[row] == 60 && plan.source_node_values[row] < 0 || continue
                 slot = Int(plan.source_sfreq_values[row])
                 name = network_control.signal_slot_names[slot]
-                any(transfer -> transfer.coupling_kind == :exciter_voltage_output &&
+                any(transfer -> transfer.coupling_kind in (:exciter_voltage_output, :exciter_current_output) &&
                                 transfer.signal_name == name, control_runtime.transfer_rows) || continue
                 network_control.state.values[name] = control_runtime.state.values[name]
             end

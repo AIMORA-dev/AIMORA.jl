@@ -3792,7 +3792,7 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                      all(terminal -> terminal.source_type == 59,
                          result.synchronous_machine_terminal_voltage_rows) &&
                      any(transfer -> transfer.machine_index == 1 &&
-                                     transfer.coupling_kind == :exciter_voltage_output &&
+                                     transfer.coupling_kind in (:exciter_voltage_output, :exciter_current_output) &&
                                      transfer.signal_name == row.node,
                          result.synchronous_machine_control_interface_rows))
                 ))
