@@ -100,7 +100,10 @@ struct DeckCaseRun
     initialization_report::Union{Nothing,EMTInitializationReport}
     initialization_failure::Union{Nothing,EMTInitializationFailure}
     initialization_source_case_index::Union{Nothing,Int}
+    ensemble::Union{Nothing,EMTEnsembleResult}
 end
+
+DeckCaseRun(args::Vararg{Any,9}) = DeckCaseRun(args..., nothing)
 
 struct DeckCaseSequenceRun
     source::String
@@ -601,12 +604,20 @@ function _case_execution_kind(
     ))
 end
 
+"""
+Execute each case in deck order. A fixed-card ensemble uses its own deck horizon
+and returns its realizations in `DeckCaseRun.ensemble`. Ordinary cases return a
+single `DeckCaseRun.trace`. Ensemble seeding and optional SANDNM table input follow
+`run_deck_emt_ensemble`.
+"""
 function run_deck_case_sequence_emt(
     sequence::DeckParser.DeckCaseSequence;
     dt_s::Float64=20e-6,
     t_end_s::Float64=0.0,
     time_horizon::Symbol=:arguments,
     output_schedule::Symbol=:all_steps,
+    ensemble_seed::Integer=0,
+    bpa_sandnm_table::Union{Nothing,NTuple{100,Float32}}=nothing,
     impulse_response_fit_control::Union{
         Nothing,
         DeckImpulseResponseFitControl,
@@ -645,7 +656,26 @@ function run_deck_case_sequence_emt(
         initialization_failure = nothing
         initialization_source_case_index = nothing
         trace = nothing
-        if execution_kind in (:emt, :emt_with_auxiliary)
+        ensemble = nothing
+        energizations = DeckParser.deck_output_schedule_options(parsed).energization_count
+        if !iszero(energizations)
+            execution_kind in (:emt, :emt_with_auxiliary) || throw(ArgumentError(
+                "case $(data_case.case_index) declares energizations without an EMT model",
+            ))
+            initialization === nothing || throw(ArgumentError(
+                "case-sequence initialization is unsupported for a fixed-card ensemble",
+            ))
+            if energizations > 0 && _fixed_statistics_sampling_options(parsed) === nothing
+                throw(ArgumentError("positive energization count requires supported fixed STATISTICS sampling"))
+            end
+            ensemble = run_deck_emt_ensemble(
+                parsed;
+                seed=ensemble_seed,
+                bpa_sandnm_table,
+                execution_kwargs=(time_horizon=:deck, output_schedule=output_schedule),
+            )
+            execution_kind = :emt_ensemble
+        elseif execution_kind in (:emt, :emt_with_auxiliary)
             case_random_word = uses_random ? random_word : nothing
             if initialization === nothing
                 trace = _run_deck_emt(
@@ -720,6 +750,7 @@ function run_deck_case_sequence_emt(
                 initialization_report,
                 initialization_failure,
                 initialization_source_case_index,
+                ensemble,
             ),
         )
     end
@@ -734,7 +765,10 @@ function run_deck_case_sequence_emt(
 end
 
 function deck_case_sequence_result(run::DeckCaseSequenceRun; elapsed_s::Float64=0.0)
-    executed_count = count(data_case -> data_case.trace !== nothing, run.cases)
+    executed_count = count(
+        data_case -> data_case.trace !== nothing || data_case.ensemble !== nothing,
+        run.cases,
+    )
     schedule_count = sum(
         data_case -> length(data_case.auxiliary.schedules),
         run.cases;
@@ -883,7 +917,10 @@ function write_deck_case_sequence_summary(
                 "execution_kind = ",
                 _toml_text(String(data_case.execution_kind)),
             )
-            println(io, "emt_executed = ", data_case.trace !== nothing)
+            println(io, "emt_executed = ", data_case.trace !== nothing || data_case.ensemble !== nothing)
+            if data_case.ensemble !== nothing
+                println(io, "ensemble_energization_count = ", data_case.ensemble.energization_count)
+            end
             println(
                 io,
                 "initialization_status = ",
