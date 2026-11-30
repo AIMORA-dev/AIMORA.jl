@@ -135,6 +135,7 @@ using ..Nonlinear: SaturatedTransformerNonlinearArrays,
                    power_semiconductor_bridge_switch,
                    power_semiconductor_bridge_topology_valves,
                    HysteresisLoopPreprocessResult,
+                   OVER16NonlinearInverseColumnState,
                    SATURATED_TRANSFORMER_NONLINEAR_TYPE,
                    HYSTERETIC_INDUCTOR_NONLINEAR_TYPE,
                    SWITCHING_NONLINEAR_RESISTOR_TYPE,
@@ -617,6 +618,14 @@ struct EMTTerminalSwitchState
     open_time_s::Float64
 end
 
+struct EMTTerminalCoupledTransformerState
+    coupled_history::BreqivHistoryInjection
+    winding_names::Vector{Symbol}
+    winding_nodes::Vector{NTuple{3,Int}}
+    magnetizing_nodes::Vector{Tuple{Int,Int}}
+    magnetizing_state::OVER16NonlinearInverseColumnState
+end
+
 struct EMTTerminalState
     source::String
     time_s::Float64
@@ -624,8 +633,12 @@ struct EMTTerminalState
     branches::Vector{EMTTerminalBranchState}
     nonlinear_elements::Vector{EMTTerminalNonlinearState}
     switches::Vector{EMTTerminalSwitchState}
+    coupled_transformer::Union{Nothing,EMTTerminalCoupledTransformerState}
     physical_checks_passed::Bool
 end
+
+EMTTerminalState(source, time_s, nodes, branches, nonlinear_elements, switches, passed) =
+    EMTTerminalState(source, time_s, nodes, branches, nonlinear_elements, switches, nothing, passed)
 
 struct SeriesRLCAlteration
     branch_name::Symbol

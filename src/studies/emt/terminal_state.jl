@@ -112,11 +112,67 @@ function _terminal_nonlinear_owner_rows(parsed::DeckParser.DeckParseResult)
     return rows
 end
 
+function _terminal_coupled_transformer_state(runtime, parsed)
+    _deck_requires_coupled_transformer_owners(parsed) || return nothing
+    runtime.step_configs isa DynamicDeckStepConfigProvider || return nothing
+    config = runtime.step_configs.nonlinear_current_config
+    config === nothing && return nothing
+    hasproperty(config, :saturated_transformer_branch_assembly) || return nothing
+    winding = config.saturated_transformer_branch_assembly
+    owners = saturated_transformer_branch_elements(winding)
+    context = runtime.context
+    histories = DeckParser.deck_coupled_lumped_sequence_impedances(parsed)
+    length(histories) == 1 || return nothing
+    history = only(histories)
+    history_index = findfirst(==(_coupled_lumped_sequence_history_name(history)), context.element_names)
+    history_index === nothing && return nothing
+    branch = context.system.elements[history_index]
+    branch isa BreqivHistoryInjection || return nothing
+    branch.a == history.from_node_indices && branch.b == history.to_node_indices || return nothing
+    for (name, expected) in zip(owners.element_names, owners.elements)
+        index = findfirst(==(name), context.element_names)
+        index === nothing && return nothing
+        actual = context.system.elements[index]
+        typeof(actual) === typeof(expected) && actual.a == expected.a && actual.b == expected.b ||
+            return nothing
+    end
+    ports = collect(zip(winding.nonlinear_from_node_indices, winding.nonlinear_to_node_indices))
+    ports == collect(zip(config.nonlinear_from_nodes, abs.(config.nonlinear_to_nodes))) || return nothing
+    return EMTTerminalCoupledTransformerState(
+        deepcopy(branch), copy(owners.element_names),
+        collect(zip(winding.winding_from_node_indices, winding.winding_terminal_node_indices,
+                    winding.winding_internal_top_node_indices)),
+        ports, deepcopy(runtime.timestep_state.nonlinear_inverse),
+    )
+end
+
+_deck_requires_coupled_transformer_owners(parsed) =
+    _deck_has_coupled_lumped_impedance(parsed) &&
+    get(parsed.card_counts, :fixed_card_saturated_transformer_intake, 0) > 0
+
+function _terminal_coupled_transformer_complete(state, branch_names)
+    state === nothing && return false
+    branch = state.coupled_history
+    magnetizing = state.magnetizing_state
+    return length(branch.a) == length(branch.b) == length(branch.phase_current) ==
+           length(branch.phase_voltage) == 3 &&
+           branch.initialized && size(branch.phase_admittance) == (3,3) &&
+           all(isfinite, branch.phase_admittance) &&
+           all(isfinite, branch.phase_current) && all(isfinite, branch.phase_voltage) &&
+           length(state.winding_nodes) == 9 && length(unique(state.winding_nodes)) == 9 &&
+           length(state.winding_names) >= 9 && issubset(state.winding_names, branch_names) &&
+           length(state.magnetizing_nodes) == length(unique(state.magnetizing_nodes)) == 3 &&
+           magnetizing.current_update_count > 0 &&
+           all(values -> length(values) == 3 && all(isfinite, values),
+               (magnetizing.anonl, magnetizing.vnonl, magnetizing.curr, magnetizing.ilast))
+end
+
 function _terminal_state_complete(
     parsed::DeckParser.DeckParseResult,
     branches,
     nonlinear_elements,
     switches,
+    coupled_transformer=nothing,
 )
     expected_branch_names = Set{Symbol}()
     for (index, element) in enumerate(parsed.elements)
@@ -132,6 +188,10 @@ function _terminal_state_complete(
     end
     actual_branch_names = Set(row.name for row in branches)
     issubset(expected_branch_names, actual_branch_names) || return false
+    if _deck_requires_coupled_transformer_owners(parsed)
+        _terminal_coupled_transformer_complete(coupled_transformer, actual_branch_names) ||
+            return false
+    end
 
     expected_switch_names = Set(DeckParser.deck_time_switch_names(parsed))
     actual_switch_names = Set(row.name for row in switches)
@@ -325,6 +385,8 @@ function electromagnetic_terminal_state(
         branches,
         nonlinear_elements,
         switches,
+        nonlinear_run !== nothing && hasproperty(nonlinear_run, :terminal_coupled_transformer) ?
+            nonlinear_run.terminal_coupled_transformer : nothing,
         false,
     )
     return EMTTerminalState(
@@ -334,12 +396,14 @@ function electromagnetic_terminal_state(
         provisional.branches,
         provisional.nonlinear_elements,
         provisional.switches,
+        provisional.coupled_transformer,
         _terminal_state_checks(provisional) &&
         _terminal_state_complete(
             parsed,
             provisional.branches,
             provisional.nonlinear_elements,
             provisional.switches,
+            provisional.coupled_transformer,
         ),
     )
 end

@@ -2135,6 +2135,7 @@ function run_deck_emt_with_over16_boundary(
     store_step_updates::Bool = true,
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
     case_random_word::Union{Nothing,Base.RefValue{Int64}} = nothing,
+    capture_terminal_owners::Bool = false,
 )
     runtime = _prepare_dynamic_deck_runtime(
         parsed,
@@ -2163,7 +2164,9 @@ function run_deck_emt_with_over16_boundary(
         source_signal_provider = source_signal_provider,
     )
     case_random_word === nothing || _seed_deck_case_random_stream!(runtime.context, case_random_word[])
-    return _run_prepared_dynamic_deck!(runtime)
+    run = _run_prepared_dynamic_deck!(runtime)
+    capture_terminal_owners || return run
+    return merge(run, (terminal_coupled_transformer = _terminal_coupled_transformer_state(runtime, parsed),))
 end
 
 function run_deck_emt_with_over16_boundary(

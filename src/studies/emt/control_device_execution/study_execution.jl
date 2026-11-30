@@ -134,6 +134,33 @@ end
 _deck_has_coupled_lumped_impedance(parsed::DeckParser.DeckParseResult) =
     any(row -> row.line_kind === :mutual_source_equivalent, parsed.coupled_line_rows)
 
+function _deck_uses_switched_coupled_transformer_startup(parsed::DeckParser.DeckParseResult)
+    _deck_has_coupled_lumped_impedance(parsed) &&
+        get(parsed.card_counts, :fixed_card_saturated_transformer_intake, 0) > 0 ||
+        return false
+    sources = parsed.over5a_source_rows
+    switches = filter(element -> element isa TimeSwitch, parsed.elements)
+    switch_rows = parsed.over5_switch_rows
+    return length(sources) == 3 &&
+           all(source -> source.iform == 14 && source.node_value > 0 &&
+                         source.tstart < 0.0 && source.sfreq == first(sources).sfreq, sources) &&
+           length(switches) == 3 && all(switch -> switch.initially_closed, switches) &&
+           length(switch_rows) == length(switches) &&
+           all(row -> isfinite(row.open_time_s) && row.open_time_s > 0.0 &&
+                      row.layout_kind !== :statistical_current_margin_opening, switch_rows) &&
+           all(row -> row.line_kind === :mutual_source_equivalent, parsed.coupled_line_rows) &&
+           all(element -> element isa Union{CapacitorBranch,TheveninSource,TimeSwitch}, parsed.elements) &&
+           !_deck_has_nonlinear_runtime_owners(parsed) &&
+           all(isempty, (
+               parsed.node_initial_condition_rows, parsed.bergeron_line_rows,
+               parsed.coupled_phase_pi_section_rows, parsed.sampled_frequency_line_rows,
+               parsed.semlyen_line_groups, parsed.rational_frequency_line_groups,
+               parsed.generator_equivalent_rows, parsed.universal_machine_definition_rows,
+               parsed.control_system_source_rows, parsed.control_system_function_rows,
+               parsed.control_system_expression_rows, parsed.control_system_device_rows,
+           ))
+end
+
 function _deck_uses_coupled_rl_ac_startup(parsed::DeckParser.DeckParseResult)
     return _deck_has_started_sinusoidal_voltage_sources(parsed) &&
            all(row -> row.condition_kind == :node_voltage_initial_condition &&
@@ -535,11 +562,15 @@ function _run_deck_emt(
             augmented_node_count,
             runtime_dt_s,
         )
+        infer_energized_inlet = time_horizon == :deck &&
+            initial_voltage_source == :none &&
+            saturated_transformer_intake !== nothing &&
+            _deck_uses_switched_coupled_transformer_startup(parsed)
         initial_sample = fixed_voltage_source_runtime ?
             _deck_fixed_source_initial_voltage_sample(
                 parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
             ) : nothing
-        if initial_sample === nothing
+        if initial_sample === nothing && !infer_energized_inlet
             initial_sample = _deck_bpa_initial_sample(
                 parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
             )
@@ -550,7 +581,7 @@ function _run_deck_emt(
             dt_s = runtime_dt_s,
             t_end_s = runtime_t_end_s,
             steady_state_initial_sample_enabled =
-                initial_voltage_source == :steady_state,
+                initial_voltage_source == :steady_state || infer_energized_inlet,
             supplied_initial_sample = initial_sample,
             saturated_transformer_intake = saturated_transformer_intake,
             saturated_transformer_nonlinear_current_enabled =
@@ -566,6 +597,7 @@ function _run_deck_emt(
             recorded_step_indices = runtime_recorded_step_indices,
             series_rlc_alterations = series_rlc_alterations,
             store_step_updates = switched_nonlinear_dynamic_runtime,
+            capture_terminal_owners = C,
             case_random_word,
             source_signal_provider = source_signal_provider,
         )
@@ -813,10 +845,13 @@ function prepare_emt_study(
             schedule = output_schedule,
         ) :
         recorded_step_indices
+    infer_energized_inlet = time_horizon == :deck && initial_voltage_source == :none &&
+        initial_voltage_sample === nothing && _deck_uses_switched_coupled_transformer_startup(parsed)
     saturated_transformer_intake =
-        saturated_transformer_branch_runtime_enabled ?
+        saturated_transformer_branch_runtime_enabled || infer_energized_inlet ?
         _deck_runtime_saturated_transformer_intake(parsed) :
         nothing
+    infer_energized_inlet &= saturated_transformer_intake !== nothing
     saturated_transformer_dynamic_runtime =
         saturated_transformer_intake !== nothing &&
         !isempty(saturated_transformer_intake.breakpoints)
@@ -828,7 +863,7 @@ function prepare_emt_study(
             parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
         )
     end
-    if initial_voltage_sample === nothing
+    if initial_voltage_sample === nothing && !infer_energized_inlet
         initial_voltage_sample = _deck_bpa_initial_sample(
             parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
         )
@@ -874,7 +909,7 @@ function prepare_emt_study(
         dt_s = runtime_dt_s,
         t_end_s = runtime_t_end_s,
         steady_state_initial_sample_enabled =
-            initial_voltage_source == :steady_state,
+            initial_voltage_source == :steady_state || infer_energized_inlet,
         supplied_initial_sample = initial_voltage_sample,
         saturated_transformer_intake = saturated_transformer_intake,
         saturated_transformer_nonlinear_current_enabled =
