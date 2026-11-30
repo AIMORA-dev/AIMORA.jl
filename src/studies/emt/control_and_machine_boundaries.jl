@@ -1602,7 +1602,8 @@ function deck_over16_boundary_plan(parsed::DeckParser.DeckParseResult)
     DeckParser.assert_deck_valid!(parsed)
     source_inputs = DeckParser.deck_over5a_source_update_inputs(parsed; for_execution = true)
     named_control_rows = findall(eachindex(source_inputs.iform_values)) do index
-        abs(source_inputs.iform_values[index]) >= 60 && iszero(source_inputs.sfreq_values[index])
+        source_type = abs(source_inputs.iform_values[index])
+        (source_type == 17 || source_type >= 60) && iszero(source_inputs.sfreq_values[index])
     end
     if !isempty(named_control_rows)
         signal_names = _deck_control_system_signal_slot_names(parsed)
@@ -1611,6 +1612,10 @@ function deck_over16_boundary_plan(parsed::DeckParser.DeckParseResult)
             slot = findfirst(==(name), signal_names)
             slot === nothing && throw(ArgumentError("controlled source $name has no named TACS signal"))
             source_inputs.sfreq_values[index] = slot
+            if source_inputs.iform_values[index] == 17
+                # OVER5 and OVER15 seed a named Type 17 from its successor's crest.
+                source_inputs.crest_values[index] = source_inputs.crest_values[index + 1]
+            end
         end
     end
     control_device_rows = DeckParser.deck_control_system_device_rows(parsed)

@@ -3765,14 +3765,6 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                     "OVER5A type-16 source row requires a successor source row",
                 ),
             )
-        elseif row.iform == 17 && (!isinteger(row.sfreq) || row.sfreq <= 0.0)
-            add_issue!(
-                result.validation,
-                invalid_value(
-                    "line $(row.line_no)",
-                    "OVER5A type-17 source row requires positive integer XTCS index in SFREQ",
-                ),
-            )
         elseif row.iform == 18 && (!isinteger(row.time1) || row.time1 <= 0.0)
             add_issue!(
                 result.validation,
@@ -3781,17 +3773,23 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                     "OVER5A type-18 source row requires positive integer F index in TIME1",
                 ),
             )
-        elseif abs(row.iform) >= 60 && (!isinteger(row.sfreq) || row.sfreq <= 0.0)
+        elseif (row.iform == 17 || abs(row.iform) >= 60) &&
+               (!isinteger(row.sfreq) || row.sfreq <= 0.0)
             named_control = row.layout_kind == :fixed_field && iszero(row.sfreq) &&
                 any(control -> control.name == row.node, result.control_system_function_rows)
-            named_control && continue
-            add_issue!(
-                result.validation,
-                invalid_value(
+            if !named_control
+                source_kind = row.iform == 17 ? "type-17" : "type-60-plus"
+                add_issue!(result.validation, invalid_value(
                     "line $(row.line_no)",
-                    "OVER5A type-60-plus source row requires positive integer XTCS index in SFREQ or a matching named TACS function",
-                ),
-            )
+                    "OVER5A $source_kind source row requires positive integer XTCS index in SFREQ or a matching named TACS function",
+                ))
+            elseif row.iform == 17 && (index == length(rows) ||
+                   rows[index + 1].iform != 11 || rows[index + 1].layout_kind != :fixed_field)
+                add_issue!(result.validation, invalid_value(
+                    "line $(row.line_no)",
+                    "named OVER5A type-17 source row requires an immediate fixed Type 11 successor",
+                ))
+            end
         end
     end
     return result
