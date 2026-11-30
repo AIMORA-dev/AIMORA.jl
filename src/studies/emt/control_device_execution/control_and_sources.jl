@@ -307,6 +307,7 @@ function _advance_control_system_supplemental_devices!(
         deltat = state.deltat_s,
         onehalf = 0.5,
         nuk = length(runtime.ordinary_signal_names),
+        bpa_relay_comparison = true,
     )
     for (index, row) in enumerate(runtime.rows)
         row.device_type == 53 || continue
