@@ -733,6 +733,26 @@ function _deck_switch_grounded_conductance_current_batches(
     )
 end
 
+_deck_endpoint_element_count(::Tuple{}, ::Int, ::AbstractVector{Float64}, ::Float64) = 0
+
+function _deck_endpoint_element_count(
+    batches::Tuple,
+    endpoint::Int,
+    voltage::AbstractVector{Float64},
+    dt_s::Float64,
+)
+    connected = count(first(batches)) do element
+        if element isa Union{TheveninSource,CurrentInjection}
+            return element.node == endpoint
+        elseif element isa TwoTerminalTheveninSource
+            return element.a == endpoint || element.b == endpoint
+        end
+        snapshot = branch_companion_snapshot(element, voltage, dt_s)
+        return snapshot !== nothing && (snapshot.a == endpoint || snapshot.b == endpoint)
+    end
+    return connected + _deck_endpoint_element_count(Base.tail(batches), endpoint, voltage, dt_s)
+end
+
 function _deck_closed_switch_grounded_path_current(
     boundary_run,
     switch_index::Int,
@@ -760,15 +780,12 @@ function _deck_closed_switch_grounded_path_current(
         ground_current === nothing && continue
         source_runtime = context.source_function_runtime
         source_runtime !== nothing && endpoint in source_runtime.plan.source_node_values && continue
-        connected_elements = count(context.system.elements) do element
-            if element isa Union{TheveninSource,CurrentInjection}
-                return element.node == endpoint
-            elseif element isa TwoTerminalTheveninSource
-                return element.a == endpoint || element.b == endpoint
-            end
-            snapshot = branch_companion_snapshot(element, voltage_values, context.dt_s)
-            return snapshot !== nothing && (snapshot.a == endpoint || snapshot.b == endpoint)
-        end
+        connected_elements = _deck_endpoint_element_count(
+            context.system.elements.contiguous_type_batches,
+            endpoint,
+            voltage_values,
+            context.dt_s,
+        )
         connected_elements == 1 && return sign * ground_current
     end
     return nothing
