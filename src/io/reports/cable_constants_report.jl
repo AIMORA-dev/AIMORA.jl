@@ -1,12 +1,14 @@
 using ..CableConstantsStudy:
     CableConstantsStudyResult
 using ..Lines:
-    NestedCableTransientLineState
+    NestedCableTransientLineState, SemlyenFrequencyDependentLine,
+    SemlyenFrequencyScanFitResult, _semlyen_fitted_check_constants
 
 export CableConstantsReportArtifact,
        cable_constants_report_artifact,
        cable_constants_report_text,
        write_cable_constants_report_text,
+       semlyen_fitted_constants_report_text,
        NestedCableTransientReportArtifact,
        nested_cable_transient_report_artifact,
        nested_cable_transient_report_text,
@@ -16,6 +18,25 @@ struct CableConstantsReportArtifact
     title::String
     result::CableConstantsStudyResult
 end
+
+"""
+Report modal series impedance and shunt admittance at each mode's check frequency.
+The report evaluates the two-exponential fits with unity DC propagation gain.
+"""
+function semlyen_fitted_constants_report_text(line::SemlyenFrequencyDependentLine)
+    io = IOBuffer()
+    println(io, "mode frequency_Hz R_ohm X_ohm G_S B_S")
+    for (index, mode) in enumerate(line.modes)
+        row = _semlyen_fitted_check_constants(mode.parameters)
+        @printf(io, "%d %.12e %.12e %.12e %.12e %.12e\n",
+            index, row.frequency_hz, real(row.series_impedance), imag(row.series_impedance),
+            real(row.shunt_admittance), imag(row.shunt_admittance))
+    end
+    return String(take!(io))
+end
+
+semlyen_fitted_constants_report_text(fit::SemlyenFrequencyScanFitResult) =
+    semlyen_fitted_constants_report_text(fit.line)
 
 struct NestedCableTransientReportArtifact
     title::String

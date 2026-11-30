@@ -1618,6 +1618,30 @@ function _semlyen_modal_terminal_admittance(parameters::SemlyenModeParameters)
     return self_admittance, mutual_admittance
 end
 
+function _semlyen_fitted_check_constants(parameters::SemlyenModeParameters)
+    propagation = parameters.propagation_terms
+    admittance = parameters.admittance_terms
+    length(propagation) == length(admittance) == 2 &&
+        all(term -> !term.conjugate_pair, propagation) &&
+        all(term -> !term.conjugate_pair, admittance) || throw(ArgumentError(
+            "Semlyen fitted constants require two real exponentials for each response",
+        ))
+    frequency_hz = parameters.phasor_frequency_hz
+    s = complex(0.0, 2.0 * pi * frequency_hz)
+    # OVER45 evaluates the propagation fit with unity DC gain. Rounded
+    # punched amplitudes may no longer sum to exactly one.
+    propagation_gain = 1.0 - sum(term.residue * s / (s + term.pole) for term in propagation)
+    characteristic_admittance = parameters.characteristic_admittance_s +
+        _rational_terms_value(admittance, s)
+    !iszero(propagation_gain) && !iszero(characteristic_admittance) || throw(ArgumentError(
+        "Semlyen fitted constants are undefined for a zero propagation gain or characteristic admittance",
+    ))
+    electrical_length = -log(propagation_gain) + s * parameters.travel_time_s
+    series_impedance = electrical_length / characteristic_admittance
+    shunt_admittance = electrical_length * characteristic_admittance
+    return (; frequency_hz, series_impedance, shunt_admittance)
+end
+
 function _semlyen_modal_pi_parameters(
     parameters::SemlyenModeParameters,
     frequency_hz::Float64,
