@@ -2248,6 +2248,25 @@ function _deck_over5a_source_execution_iform_values(
         row.node_value for row in rows
         if row.node_value > 0 && row.iform == 14 && row.layout_kind == :fixed_field
     )
+    type15_voltage_nodes = Set{Int}()
+    if !type18 && any(row -> row.iform == 15 && row.node_value > 0, rows)
+        unsupported_voltage_nodes = Set{Int}()
+        previous_iform = 0
+        for row in rows
+            node = row.node_value
+            if node > 0
+                standalone_analytic = row.layout_kind == :fixed_field &&
+                    row.iform in BPA_FIXED_ANALYTIC_SOURCE_TYPES && !(previous_iform in (16, 17))
+                if standalone_analytic
+                    row.iform == 15 && push!(type15_voltage_nodes, node)
+                else
+                    push!(unsupported_voltage_nodes, node)
+                end
+            end
+            previous_iform = row.iform
+        end
+        setdiff!(type15_voltage_nodes, unsupported_voltage_nodes)
+    end
     voltage_nodes = Set{Int}()
     return map(rows) do row
         node = row.node_value
@@ -2259,8 +2278,9 @@ function _deck_over5a_source_execution_iform_values(
         additive_form_supported = if type18
             row.iform in BPA_FIXED_ANALYTIC_SOURCE_TYPES
         else
-            node in type14_voltage_nodes && row.layout_kind == :fixed_field &&
-                row.iform in (11, 12, 13, 14)
+            node in type15_voltage_nodes ||
+                (node in type14_voltage_nodes && row.layout_kind == :fixed_field &&
+                 row.iform in (11, 12, 13, 14))
         end
         return repeats_voltage_node && additive_form_supported ? -row.iform : row.iform
     end
