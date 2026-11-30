@@ -2699,7 +2699,11 @@ function push_bpa_fixed_source_row!(
     source_layout_count::Union{Nothing,Symbol}=nothing,
     source_layout_kind::Symbol=:fixed_field,
 )::Bool
-    source_tstop = bpa_fixed_source_stop_time(source_type, tstop)
+    source_tstop = if source_layout_kind == :fixed_field && source_type >= 60 && iszero(tstop)
+        Inf
+    else
+        bpa_fixed_source_stop_time(source_type, tstop)
+    end
     source_tstart = source_type == 14 ? tstart : max(tstart, 0.0)
     source_time1 = time1_or_phase
     source_time2 = h2
