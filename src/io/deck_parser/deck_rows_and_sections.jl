@@ -2271,6 +2271,17 @@ function deck_over5a_source_update_inputs(
     for_execution::Bool = false,
 )
     rows = deck_over5a_source_rows(result)
+    tstart_values = [row.tstart for row in rows]
+    if for_execution
+        for (index, row) in enumerate(rows)
+            # OVER15 resets Type 14 clocks after the phasor pass. The
+            # Type 16 successor slot holds a recurrence operand instead.
+            controlled_successor = index > 1 && rows[index - 1].iform == 16
+            if abs(row.iform) == 14 && !controlled_successor
+                tstart_values[index] = max(row.tstart, 0.0)
+            end
+        end
+    end
     return DeckOVER5ASourceUpdateInputs(
         [row.name for row in rows],
         [row.node for row in rows],
@@ -2278,7 +2289,7 @@ function deck_over5a_source_update_inputs(
         _deck_over5a_source_execution_iform_values(rows; compose_standalone_type14 = for_execution),
         [row.line_no for row in rows],
         [row.layout_kind for row in rows],
-        [row.tstart for row in rows],
+        tstart_values,
         [row.tstop for row in rows],
         deck_over5a_source_crest_values(rows),
         [row.time1 for row in rows],
