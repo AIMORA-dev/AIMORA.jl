@@ -273,6 +273,18 @@ function sampled_line_weighting_coefficients(
     admittance::LineWeightingSamples,
     timestep_s::Real,
     characteristic_impedance_ohm::Real;
+    kwargs...,
+)
+    return _fit_sampled_line_weighting(
+        propagation, admittance, timestep_s, characteristic_impedance_ohm; kwargs...,
+    ).coefficients
+end
+
+function _fit_sampled_line_weighting(
+    propagation::LineWeightingSamples,
+    admittance::LineWeightingSamples,
+    timestep_s::Real,
+    characteristic_impedance_ohm::Real;
     propagation_peak_index::Integer,
     admittance_rise_index::Integer,
     propagation_cutoff_fraction::Real = 0.01,
@@ -382,7 +394,7 @@ function sampled_line_weighting_coefficients(
               tail_dc_gain(discrete_propagation_tail)
     isfinite(dc_gain) && dc_gain >= -1.0e-12 && dc_gain <= 1.0 + 1.0e-10 ||
         throw(ArgumentError("sampled line weighting response is not passive at zero frequency"))
-    return SampledLineWeightingCoefficients(
+    coefficients = SampledLineWeightingCoefficients(
         dt,
         zinf,
         admittance_result.eta,
@@ -399,6 +411,13 @@ function sampled_line_weighting_coefficients(
         coefficient_sum,
         dc_gain,
     )
+    return (; coefficients, continuous_tails=(admittance_raw_tail, propagation_raw_tail))
+end
+
+struct SampledLinePiStartup
+    surge_impedance_ohm::Float64
+    series_resistance_ohm::Float64
+    travel_time_s::Float64
 end
 
 mutable struct SampledFrequencyDependentLine <: EMTElement
@@ -462,6 +481,22 @@ function sampled_frequency_dependent_line(
     )
 end
 
+struct SampledCurrentWaveLine <: EMTElement
+    state::SampledFrequencyDependentLine
+    pi_startup::SampledLinePiStartup
+    continuous_tails::NTuple{2,NTuple{3,Float64}}
+end
+
+function sampled_current_wave_line(
+    a::Integer, b::Integer, fit, startup::SampledLinePiStartup,
+)
+    state = sampled_frequency_dependent_line(a, b, fit.coefficients; loss_factor=0.0)
+    # The tail uses the last finite panel and the preceding wave.
+    push!(state.from_wave_history, 0.0)
+    push!(state.to_wave_history, 0.0)
+    return SampledCurrentWaveLine(state, startup, fit.continuous_tails)
+end
+
 function _sampled_line_history_value(history::AbstractVector{Float64}, newest::Int, lag::Int)
     index = mod1(newest - lag, length(history))
     return history[index]
@@ -494,10 +529,18 @@ function _sampled_line_tail_update(
            decay * previous_tail
 end
 
-function sampled_line_history_convolution!(line::SampledFrequencyDependentLine)
+function sampled_line_history_convolution!(
+    line::SampledFrequencyDependentLine; current_waves::Bool=false,
+)
     coefficients = line.coefficients
     newest = line.write_index
     propagation_lag = max(coefficients.propagation_delay_steps - 1, 0)
+    admittance_tail_lag = 0
+    propagation_tail_lag = propagation_lag
+    if current_waves
+        admittance_tail_lag += length(coefficients.admittance_weights) - 1
+        propagation_tail_lag += length(coefficients.propagation_weights) - 1
+    end
     admittance_from = _sampled_line_weighted_history(
         coefficients.admittance_weights,
         line.from_wave_history,
@@ -527,28 +570,28 @@ function sampled_line_history_convolution!(line::SampledFrequencyDependentLine)
         coefficients.admittance_tail,
         line.from_wave_history,
         newest,
-        0,
+        admittance_tail_lag,
     )
     line.admittance_tail_to = _sampled_line_tail_update(
         line.admittance_tail_to,
         coefficients.admittance_tail,
         line.to_wave_history,
         newest,
-        0,
+        admittance_tail_lag,
     )
     line.propagation_tail_from = _sampled_line_tail_update(
         line.propagation_tail_from,
         coefficients.propagation_tail,
         line.from_wave_history,
         newest,
-        propagation_lag,
+        propagation_tail_lag,
     )
     line.propagation_tail_to = _sampled_line_tail_update(
         line.propagation_tail_to,
         coefficients.propagation_tail,
         line.to_wave_history,
         newest,
-        propagation_lag,
+        propagation_tail_lag,
     )
     # The first table cross-couples terminal histories; the delayed second
     # table propagates the same-terminal wave. This is the single-mode form
@@ -595,11 +638,102 @@ function line_surge_admittance(line::SampledFrequencyDependentLine)::Float64
     return inv(line.coefficients.characteristic_impedance_ohm * line.coefficients.eta)
 end
 
+function _sampled_line_wave_admittance(line::SampledFrequencyDependentLine)
+    return line_surge_admittance(line) + inv(line.coefficients.characteristic_impedance_ohm)
+end
+
+function sampled_line_startup_terminal_admittance(
+    line::SampledCurrentWaveLine,
+    frequency_hz::Real,
+)
+    series_admittance, shunt_admittance = _sampled_line_pi_admittances(line.pi_startup, frequency_hz)
+    diagonal = series_admittance + shunt_admittance
+    return ComplexF64[diagonal -series_admittance; -series_admittance diagonal]
+end
+
+function _sampled_line_pi_admittances(startup::SampledLinePiStartup, frequency_hz::Real)
+    if iszero(frequency_hz)
+        return inv(startup.series_resistance_ohm), 0.0
+    end
+    pi_terms = _distributed_line_modal_pi_term(
+        startup.surge_impedance_ohm,
+        -startup.series_resistance_ohm,
+        startup.travel_time_s,
+        2.0 * pi * frequency_hz,
+    )
+    return inv(pi_terms.series_impedance), pi_terms.shunt_admittance
+end
+
+function initialize_sampled_line_steady_state!(
+    current_line::SampledCurrentWaveLine,
+    from_voltage::ComplexF64,
+    to_voltage::ComplexF64,
+    frequency_hz::Float64;
+    pi_prehistory::Bool,
+)
+    line = current_line.state
+    line.update_count == 0 || throw(ArgumentError("sampled line startup requires fresh state"))
+    coefficients = line.coefficients
+    omega = 2.0 * pi * frequency_hz
+    step_angle = omega * coefficients.timestep_s
+    if pi_prehistory
+        series_admittance, shunt_admittance = _sampled_line_pi_admittances(current_line.pi_startup, frequency_hz)
+        series_current = series_admittance * (from_voltage - to_voltage)
+        from_current = series_current + shunt_admittance * from_voltage
+        to_current = -series_current + shunt_admittance * to_voltage
+    else
+        from_current, to_current = sampled_line_steady_state_terminal_admittance(
+            current_line, frequency_hz,
+        ) * [from_voltage, to_voltage]
+    end
+    base_admittance = inv(coefficients.characteristic_impedance_ohm)
+    wave_from = base_admittance * to_voltage + to_current
+    wave_to = base_admittance * from_voltage + from_current
+    for lag in 1:(length(line.from_wave_history) - 1)
+        position = mod1(line.write_index - lag, length(line.from_wave_history))
+        rotation = cis(-lag * step_angle)
+        line.from_wave_history[position] = real(wave_from * rotation)
+        line.to_wave_history[position] = real(wave_to * rotation)
+    end
+    function continuous_tail_response(fit)
+        amplitude, rate, start = fit
+        iszero(start) && return 0.0
+        return (amplitude / complex(rate, omega)) * cis(-omega * start)
+    end
+    admittance_fit, propagation_fit = current_line.continuous_tails
+    if pi_prehistory
+        admittance_history = continuous_tail_response(admittance_fit)
+        propagation_history = continuous_tail_response(propagation_fit)
+    else
+        inverse_rotation = cis(-step_angle)
+        propagation_lag = max(coefficients.propagation_delay_steps - 1, 0)
+        admittance_history = _sampled_line_harmonic_tail(
+            coefficients.admittance_tail, length(coefficients.admittance_weights), inverse_rotation,
+        )
+        propagation_history = _sampled_line_harmonic_tail(
+            coefficients.propagation_tail,
+            propagation_lag + length(coefficients.propagation_weights), inverse_rotation,
+        )
+    end
+    line.admittance_tail_from = real(admittance_history * wave_from)
+    line.admittance_tail_to = real(admittance_history * wave_to)
+    line.propagation_tail_from = real(propagation_history * wave_from)
+    line.propagation_tail_to = real(propagation_history * wave_to)
+    conductance = line_surge_admittance(line)
+    line.history_current_from = real(from_current - conductance * from_voltage)
+    line.history_current_to = real(to_current - conductance * to_voltage)
+    _update_sampled_line_terminals!(
+        line, real(from_voltage), real(to_voltage); current_waves=true,
+    )
+    return current_line
+end
+
 function _sampled_line_harmonic_weighting(
     weights::AbstractVector{<:Real},
     tail::NTuple{3,Float64},
     initial_lag::Int,
     step_rotation::ComplexF64,
+    tail_lag::Int=initial_lag,
 )
     inverse_rotation = inv(step_rotation)
     finite_response = zero(ComplexF64)
@@ -608,15 +742,18 @@ function _sampled_line_harmonic_weighting(
         finite_response += Float64(weight) * lag_rotation
         lag_rotation *= inverse_rotation
     end
+    return finite_response + _sampled_line_harmonic_tail(tail, tail_lag, inverse_rotation)
+end
+
+function _sampled_line_harmonic_tail(tail, tail_lag::Int, inverse_rotation::ComplexF64)
     current_gain, previous_gain, decay = tail
     tail_denominator = 1.0 - decay * inverse_rotation
     abs(tail_denominator) > eps(Float64) || throw(ArgumentError(
         "sampled-line steady-state tail recurrence is singular",
     ))
-    tail_response = inverse_rotation^initial_lag *
+    return inverse_rotation^tail_lag *
         (current_gain + previous_gain * inverse_rotation) /
         tail_denominator
-    return finite_response + tail_response
 end
 
 """
@@ -629,6 +766,43 @@ current wave slot and both weighting recurrences are updated for the next
 timestep. Phasors use peak-value cosine convention.
 """
 function sampled_line_steady_state_terminal_admittance(
+    current_line::SampledCurrentWaveLine,
+    frequency_hz::Real,
+)
+    line = current_line.state
+    frequency = Float64(frequency_hz)
+    isfinite(frequency) && frequency >= 0.0 || throw(ArgumentError(
+        "sampled-line steady-state frequency must be finite and nonnegative",
+    ))
+    coefficients = line.coefficients
+    step_rotation = cis(2.0 * pi * frequency * coefficients.timestep_s)
+    propagation_lag = max(coefficients.propagation_delay_steps - 1, 0)
+    admittance = _sampled_line_harmonic_weighting(
+        coefficients.admittance_weights, coefficients.admittance_tail, 0,
+        step_rotation, length(coefficients.admittance_weights) - 1,
+    )
+    propagation = _sampled_line_harmonic_weighting(
+        coefficients.propagation_weights, coefficients.propagation_tail, propagation_lag,
+        step_rotation, propagation_lag + length(coefficients.propagation_weights) - 1,
+    )
+    conductance = line_surge_admittance(line)
+    wave_admittance = _sampled_line_wave_admittance(line)
+    function modal_admittance(response)
+        causal_response = response / step_rotation
+        denominator = 1.0 + causal_response
+        abs(denominator) > eps(Float64) || throw(ArgumentError(
+            "sampled-line harmonic current recurrence is singular",
+        ))
+        return conductance - wave_admittance * causal_response / denominator
+    end
+    common = modal_admittance(admittance + propagation)
+    differential = modal_admittance(admittance - propagation)
+    self_admittance = (common + differential) / 2.0
+    mutual_admittance = (common - differential) / 2.0
+    return ComplexF64[self_admittance mutual_admittance; mutual_admittance self_admittance]
+end
+
+function sampled_line_steady_state_terminal_admittance(
     line::SampledFrequencyDependentLine,
     frequency_hz::Real,
 )
@@ -638,13 +812,13 @@ function sampled_line_steady_state_terminal_admittance(
     ))
     coefficients = line.coefficients
     step_rotation = cis(2.0 * pi * frequency * coefficients.timestep_s)
+    propagation_lag = max(coefficients.propagation_delay_steps - 1, 0)
     admittance_response = _sampled_line_harmonic_weighting(
         coefficients.admittance_weights,
         coefficients.admittance_tail,
         0,
         step_rotation,
     )
-    propagation_lag = max(coefficients.propagation_delay_steps - 1, 0)
     propagation_response = _sampled_line_harmonic_weighting(
         coefficients.propagation_weights,
         coefficients.propagation_tail,
@@ -697,14 +871,24 @@ end
 function update!(
     line::SampledFrequencyDependentLine,
     voltages::Union{AbstractVector{Float64},NTuple{2,Float64}},
-    timestep_s::Float64,
+    timestep_s::Float64;
+    current_waves::Bool=false,
 )
     abs(timestep_s - line.coefficients.timestep_s) <=
         64.0 * eps(Float64) * max(timestep_s, line.coefficients.timestep_s) ||
         throw(ArgumentError("sampled line timestep does not match its weighting coefficients"))
-    conductance = line_surge_admittance(line)
     from_voltage = line.a == 0 ? 0.0 : voltages[line.a]
     to_voltage = line.b == 0 ? 0.0 : voltages[line.b]
+    return _update_sampled_line_terminals!(line, from_voltage, to_voltage; current_waves)
+end
+
+function _update_sampled_line_terminals!(
+    line::SampledFrequencyDependentLine,
+    from_voltage::Float64,
+    to_voltage::Float64;
+    current_waves::Bool=false,
+)
+    conductance = line_surge_admittance(line)
     from_current = conductance * from_voltage + line.history_current_from
     to_current = conductance * to_voltage + line.history_current_to
     previous_from_wave = line.from_wave_history[line.write_index]
@@ -713,13 +897,22 @@ function update!(
     # Each endpoint history stores the wave arriving from the opposite
     # terminal.  OVER16 overwrites the current ring slot before applying the
     # two weighting tables, so voltage and attenuation both cross terminals.
-    line.from_wave_history[line.write_index] =
-        impedance * to_voltage - line.loss_factor * previous_to_wave
-    line.to_wave_history[line.write_index] =
-        impedance * from_voltage - line.loss_factor * previous_from_wave
-    convolution = sampled_line_history_convolution!(line)
-    line.history_current_from = -conductance * convolution.from
-    line.history_current_to = -conductance * convolution.to
+    if !current_waves
+        line.from_wave_history[line.write_index] =
+            impedance * to_voltage - line.loss_factor * previous_to_wave
+        line.to_wave_history[line.write_index] =
+            impedance * from_voltage - line.loss_factor * previous_from_wave
+    else
+        wave_admittance = _sampled_line_wave_admittance(line)
+        line.from_wave_history[line.write_index] =
+            wave_admittance * to_voltage + line.history_current_to
+        line.to_wave_history[line.write_index] =
+            wave_admittance * from_voltage + line.history_current_from
+    end
+    convolution = sampled_line_history_convolution!(line; current_waves)
+    history_scale = current_waves ? 1.0 : conductance
+    line.history_current_from = -history_scale * convolution.from
+    line.history_current_to = -history_scale * convolution.to
     line.terminal_voltage_from = from_voltage
     line.terminal_voltage_to = to_voltage
     line.terminal_current_from = from_current
@@ -758,6 +951,40 @@ function trace_output_values!(
     output[first_channel + 2, sample] = line.history_current_from
     output[first_channel + 3, sample] = line.history_current_to
     return first_channel + 4
+end
+
+line_terminal_voltages(line::SampledCurrentWaveLine) = line_terminal_voltages(line.state)
+line_terminal_currents(line::SampledCurrentWaveLine) = line_terminal_currents(line.state)
+line_history_currents(line::SampledCurrentWaveLine) = line_history_currents(line.state)
+
+function stamp!(
+    y::AbstractMatrix{Float64}, rhs::AbstractVector{Float64},
+    line::SampledCurrentWaveLine, time_s::Float64, timestep_s::Float64,
+)
+    return stamp!(y, rhs, line.state, time_s, timestep_s)
+end
+
+function update!(
+    line::SampledCurrentWaveLine,
+    voltages::Union{AbstractVector{Float64},NTuple{2,Float64}},
+    timestep_s::Float64,
+)
+    return update!(line.state, voltages, timestep_s; current_waves=true)
+end
+
+trace_output_channel_count(line::SampledCurrentWaveLine) = trace_output_channel_count(line.state)
+
+function trace_output_channel_names!(
+    names::Vector{Symbol}, element_name::Symbol, line::SampledCurrentWaveLine,
+)
+    return trace_output_channel_names!(names, element_name, line.state)
+end
+
+function trace_output_values!(
+    output::AbstractMatrix{Float64}, first_channel::Int, sample::Int,
+    line::SampledCurrentWaveLine, voltage::AbstractVector{Float64},
+)
+    return trace_output_values!(output, first_channel, sample, line.state, voltage)
 end
 
 mutable struct SampledFrequencyDependentLineGroup <: EMTElement

@@ -326,7 +326,8 @@ end
 
 function _portable_sampled_line_state_fields(
     line::SampledFrequencyDependentLine,
-    prefix::AbstractString,
+    prefix::AbstractString;
+    wave_unit::String="V",
 )
     coefficients = line.coefficients
     return PortableSnapshotStateField[
@@ -340,21 +341,21 @@ function _portable_sampled_line_state_fields(
         _portable_emt_array_field("$prefix.admittance_tail", "emt.sampled_line", :checkpoint, "1", ["coefficient"], collect(coefficients.admittance_tail)),
         _portable_emt_array_field("$prefix.propagation_tail", "emt.sampled_line", :checkpoint, "1", ["coefficient"], collect(coefficients.propagation_tail)),
         _portable_emt_state_field("$prefix.loss_factor", "emt.sampled_line", :checkpoint, "1", line.loss_factor),
-        _portable_emt_array_field("$prefix.from_wave_history", "emt.sampled_line", :delayed, "V", ["delay"], line.from_wave_history),
-        _portable_emt_array_field("$prefix.to_wave_history", "emt.sampled_line", :delayed, "V", ["delay"], line.to_wave_history),
+        _portable_emt_array_field("$prefix.from_wave_history", "emt.sampled_line", :delayed, wave_unit, ["delay"], line.from_wave_history),
+        _portable_emt_array_field("$prefix.to_wave_history", "emt.sampled_line", :delayed, wave_unit, ["delay"], line.to_wave_history),
         _portable_emt_state_field("$prefix.write_index", "emt.sampled_line", :delayed, "1", line.write_index),
-        _portable_emt_state_field("$prefix.admittance_tail_from", "emt.sampled_line", :history, "V", line.admittance_tail_from),
-        _portable_emt_state_field("$prefix.admittance_tail_to", "emt.sampled_line", :history, "V", line.admittance_tail_to),
-        _portable_emt_state_field("$prefix.propagation_tail_from", "emt.sampled_line", :history, "V", line.propagation_tail_from),
-        _portable_emt_state_field("$prefix.propagation_tail_to", "emt.sampled_line", :history, "V", line.propagation_tail_to),
+        _portable_emt_state_field("$prefix.admittance_tail_from", "emt.sampled_line", :history, wave_unit, line.admittance_tail_from),
+        _portable_emt_state_field("$prefix.admittance_tail_to", "emt.sampled_line", :history, wave_unit, line.admittance_tail_to),
+        _portable_emt_state_field("$prefix.propagation_tail_from", "emt.sampled_line", :history, wave_unit, line.propagation_tail_from),
+        _portable_emt_state_field("$prefix.propagation_tail_to", "emt.sampled_line", :history, wave_unit, line.propagation_tail_to),
         _portable_emt_state_field("$prefix.history_current_from", "emt.sampled_line", :history, "A", line.history_current_from),
         _portable_emt_state_field("$prefix.history_current_to", "emt.sampled_line", :history, "A", line.history_current_to),
         _portable_emt_state_field("$prefix.terminal_voltage_from", "emt.sampled_line", :algebraic, "V", line.terminal_voltage_from),
         _portable_emt_state_field("$prefix.terminal_voltage_to", "emt.sampled_line", :algebraic, "V", line.terminal_voltage_to),
         _portable_emt_state_field("$prefix.terminal_current_from", "emt.sampled_line", :algebraic, "A", line.terminal_current_from),
         _portable_emt_state_field("$prefix.terminal_current_to", "emt.sampled_line", :algebraic, "A", line.terminal_current_to),
-        _portable_emt_state_field("$prefix.convolution_from", "emt.sampled_line", :history, "V", line.convolution_from),
-        _portable_emt_state_field("$prefix.convolution_to", "emt.sampled_line", :history, "V", line.convolution_to),
+        _portable_emt_state_field("$prefix.convolution_from", "emt.sampled_line", :history, wave_unit, line.convolution_from),
+        _portable_emt_state_field("$prefix.convolution_to", "emt.sampled_line", :history, wave_unit, line.convolution_to),
         _portable_emt_state_field("$prefix.update_count", "emt.sampled_line", :scheduler, "1", line.update_count),
     ]
 end
@@ -362,24 +363,33 @@ end
 function _restore_portable_sampled_line_state!(
     line::SampledFrequencyDependentLine,
     fields::Dict{String,PortableSnapshotStateField},
-    prefix::AbstractString,
+    prefix::AbstractString;
+    wave_unit::String="V",
 )
-    _restore_portable_emt_array!(line.from_wave_history, fields, "$prefix.from_wave_history", :delayed, "V", ["delay"])
-    _restore_portable_emt_array!(line.to_wave_history, fields, "$prefix.to_wave_history", :delayed, "V", ["delay"])
+    schema_field = "$prefix.current_wave_schema"
+    if wave_unit == "V"
+        haskey(fields, schema_field) &&
+            throw(ArgumentError("sampled-line current waves cannot restore into voltage-wave state"))
+    else
+        haskey(fields, schema_field) && _portable_emt_integer(fields, schema_field, :checkpoint) == 1 ||
+            throw(ArgumentError("sampled-line current-wave restore requires a version 1 current history"))
+    end
+    _restore_portable_emt_array!(line.from_wave_history, fields, "$prefix.from_wave_history", :delayed, wave_unit, ["delay"])
+    _restore_portable_emt_array!(line.to_wave_history, fields, "$prefix.to_wave_history", :delayed, wave_unit, ["delay"])
     line.write_index = _portable_emt_integer(fields, "$prefix.write_index", :delayed)
     for (field_name, family, unit) in (
-        (:admittance_tail_from, :history, "V"),
-        (:admittance_tail_to, :history, "V"),
-        (:propagation_tail_from, :history, "V"),
-        (:propagation_tail_to, :history, "V"),
+        (:admittance_tail_from, :history, wave_unit),
+        (:admittance_tail_to, :history, wave_unit),
+        (:propagation_tail_from, :history, wave_unit),
+        (:propagation_tail_to, :history, wave_unit),
         (:history_current_from, :history, "A"),
         (:history_current_to, :history, "A"),
         (:terminal_voltage_from, :algebraic, "V"),
         (:terminal_voltage_to, :algebraic, "V"),
         (:terminal_current_from, :algebraic, "A"),
         (:terminal_current_to, :algebraic, "A"),
-        (:convolution_from, :history, "V"),
-        (:convolution_to, :history, "V"),
+        (:convolution_from, :history, wave_unit),
+        (:convolution_to, :history, wave_unit),
     )
         setfield!(line, field_name, _portable_emt_scalar(fields, "$prefix.$(String(field_name))", family, unit, Float64))
     end
@@ -403,6 +413,35 @@ function _restore_portable_emt_element_state!(
     index::Integer,
 )
     return _restore_portable_sampled_line_state!(line, fields, _portable_emt_element_prefix(index))
+end
+
+function _portable_emt_element_state_fields(
+    line::SampledCurrentWaveLine,
+    index::Integer,
+    name::Symbol,
+)
+    prefix = _portable_emt_element_prefix(index)
+    fields = _portable_emt_element_identity_field(index, name, "sampled_current_wave_line")
+    append!(fields, _portable_sampled_line_state_fields(line.state, prefix; wave_unit="A"))
+    startup = line.pi_startup
+    append!(fields, (
+        _portable_emt_state_field("$prefix.current_wave_schema", "emt.sampled_line", :checkpoint, "1", 1),
+        _portable_emt_state_field("$prefix.startup_impedance", "emt.sampled_line", :checkpoint, "ohm", startup.surge_impedance_ohm),
+        _portable_emt_state_field("$prefix.startup_resistance", "emt.sampled_line", :checkpoint, "ohm", startup.series_resistance_ohm),
+        _portable_emt_state_field("$prefix.startup_travel_time", "emt.sampled_line", :checkpoint, "s", startup.travel_time_s),
+    ))
+    return fields
+end
+
+function _restore_portable_emt_element_state!(
+    line::SampledCurrentWaveLine,
+    fields::Dict{String,PortableSnapshotStateField},
+    index::Integer,
+)
+    _restore_portable_sampled_line_state!(
+        line.state, fields, _portable_emt_element_prefix(index); wave_unit="A",
+    )
+    return line
 end
 
 function _portable_emt_element_state_fields(

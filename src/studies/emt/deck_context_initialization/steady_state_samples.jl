@@ -373,20 +373,26 @@ function _stamp_sampled_frequency_line_steady_state_admittance!(
     matrix::AbstractMatrix{ComplexF64},
     parsed::DeckParser.DeckParseResult,
     frequency_partition::DeckParser.DeckSteadyStateFrequencyPartition=
-        DeckParser.deck_steady_state_frequency_partition(parsed),
+        DeckParser.deck_steady_state_frequency_partition(parsed);
+    startup::Bool=false,
 )
     options = DeckParser.deck_fixed_time_horizon_options(parsed)
     default_frequency_hz = _deck_steady_state_frequency_hz(parsed)
     for line in DeckParser.deck_sampled_frequency_line_elements(parsed, options.dt_s)
-        nodes = line isa SampledFrequencyDependentLineGroup ?
-            vcat(line.from_nodes, line.to_nodes) :
+        nodes = if line isa SampledFrequencyDependentLineGroup
+            vcat(line.from_nodes, line.to_nodes)
+        elseif line isa SampledCurrentWaveLine
+            [line.state.a, line.state.b]
+        else
             [line.a, line.b]
+        end
         frequency_hz = _steady_state_terminal_frequency_hz(
             frequency_partition,
             nodes,
             default_frequency_hz,
         )
-        terminal_admittance =
+        terminal_admittance = startup && line isa SampledCurrentWaveLine ?
+            sampled_line_startup_terminal_admittance(line, frequency_hz) :
             sampled_line_steady_state_terminal_admittance(line, frequency_hz)
         for column in eachindex(nodes), row in eachindex(nodes)
             row_node = nodes[row]
@@ -532,7 +538,8 @@ function _deck_steady_state_nodal_equations(
     _stamp_sampled_frequency_line_steady_state_admittance!(
         admittance,
         parsed,
-        frequency_partition,
+        frequency_partition;
+        startup=bpa_fixed_source_startup,
     )
     _stamp_semlyen_line_steady_state_admittance!(
         admittance,

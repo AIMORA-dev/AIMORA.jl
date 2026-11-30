@@ -1282,44 +1282,54 @@ function _deck_single_phase_distributed_line_modal_branch_states(result::DeckPar
     ]
 end
 
+function _deck_sampled_line_weighting_fit(
+    result::DeckParseResult, row::DeckSampledFrequencyLineRow, timestep_s::Real,
+)
+    configured_epsilon = deck_fixed_time_horizon_options(result).epsilon
+    tail_relative_tolerance = configured_epsilon > 0.0 ? configured_epsilon : 1.0e-8
+    return _fit_sampled_line_weighting(
+        line_weighting_samples(
+            row.propagation_time_s,
+            row.propagation_amplitude,
+        ),
+        line_weighting_samples(
+            row.admittance_time_s,
+            row.admittance_amplitude,
+        ),
+        timestep_s,
+        row.characteristic_impedance_ohm;
+        propagation_peak_index = row.propagation_peak_index,
+        admittance_rise_index = row.admittance_rise_index,
+        propagation_cutoff_fraction = row.propagation_cutoff_fraction,
+        admittance_cutoff_fraction = row.admittance_cutoff_fraction,
+        total_resistance_ohm = row.total_resistance_ohm,
+        maximum_tail_iterations = row.maximum_tail_iterations,
+        tail_relative_tolerance = tail_relative_tolerance,
+    )
+end
+
 function deck_sampled_frequency_line_coefficients(
     result::DeckParseResult,
     timestep_s::Real,
 )
-    coefficients = SampledLineWeightingCoefficients[]
-    configured_epsilon = deck_fixed_time_horizon_options(result).epsilon
-    tail_relative_tolerance = configured_epsilon > 0.0 ? configured_epsilon : 1.0e-8
-    for row in result.sampled_frequency_line_rows
-        push!(
-            coefficients,
-            sampled_line_weighting_coefficients(
-                line_weighting_samples(
-                    row.propagation_time_s,
-                    row.propagation_amplitude,
-                ),
-                line_weighting_samples(
-                    row.admittance_time_s,
-                    row.admittance_amplitude,
-                ),
-                timestep_s,
-                row.characteristic_impedance_ohm;
-                propagation_peak_index = row.propagation_peak_index,
-                admittance_rise_index = row.admittance_rise_index,
-                propagation_cutoff_fraction = row.propagation_cutoff_fraction,
-                admittance_cutoff_fraction = row.admittance_cutoff_fraction,
-                total_resistance_ohm = row.total_resistance_ohm,
-                maximum_tail_iterations = row.maximum_tail_iterations,
-                tail_relative_tolerance = tail_relative_tolerance,
-            ),
-        )
-    end
-    return coefficients
+    return SampledLineWeightingCoefficients[
+        _deck_sampled_line_weighting_fit(result, row, timestep_s).coefficients
+        for row in result.sampled_frequency_line_rows
+    ]
 end
 
 function deck_sampled_frequency_line_elements(
     result::DeckParseResult,
     timestep_s::Real,
 )
+    if length(result.sampled_frequency_line_rows) == 1
+        row = only(result.sampled_frequency_line_rows)
+        startup = _deck_sampled_line_pi_startup(result, result.coupled_line_rows[row.branch_row_index])
+        if startup !== nothing
+            fit = _deck_sampled_line_weighting_fit(result, row, timestep_s)
+            return Any[sampled_current_wave_line(row.from_node_index, row.to_node_index, fit, startup)]
+        end
+    end
     coefficients = deck_sampled_frequency_line_coefficients(result, timestep_s)
     elements = Any[]
     row_index = 1
@@ -1353,19 +1363,30 @@ function deck_sampled_frequency_line_elements(
         branch.phase_index == 1 || throw(ArgumentError(
             "sampled frequency-dependent line phase rows must be grouped as [-1, -2, -3]",
         ))
-        loss = _sampled_frequency_line_loss_factor(branch)
         push!(
             elements,
             sampled_frequency_dependent_line(
                 row.from_node_index,
                 row.to_node_index,
                 coefficients[row_index];
-                loss_factor = loss,
+                loss_factor = _sampled_frequency_line_loss_factor(branch),
             ),
         )
         row_index += 1
     end
     return elements
+end
+
+function _deck_sampled_line_pi_startup(result::DeckParseResult, branch::DeckCoupledLineRow)
+    any(card -> card.kind === :sampled_line_impedance_speed && card.line_no == branch.line_no,
+        result.control_cards) || return nothing
+    impedance = abs(_required_line_numeric_value(branch.raw_inductance, branch, :raw_inductance))
+    length = _required_line_numeric_value(branch.line_length, branch, :line_length)
+    speed = _required_line_numeric_value(branch.raw_capacitance, branch, :raw_capacitance)
+    resistance = _required_line_numeric_value(branch.raw_resistance, branch, :raw_resistance)
+    impedance > 0 && length > 0 && speed > 0 && resistance >= 0 ||
+        throw(ArgumentError("sampled-line startup requires positive impedance, length and speed and nonnegative resistance"))
+    return SampledLinePiStartup(impedance, max(resistance * length, 1.0e-5), length / speed)
 end
 
 function _sampled_frequency_line_loss_factor(branch::DeckCoupledLineRow)

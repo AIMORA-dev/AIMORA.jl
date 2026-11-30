@@ -1060,6 +1060,7 @@ function _emt_initialization_state_inventory(prepared::PreparedEMTStudy)
         :delayed_history,
         count(element -> element isa Union{
             SemlyenFrequencyDependentLine,
+            SampledCurrentWaveLine,
             SampledFrequencyDependentLine,
             SampledFrequencyDependentLineGroup,
         }, elements),

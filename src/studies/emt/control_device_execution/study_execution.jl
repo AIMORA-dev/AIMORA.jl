@@ -267,6 +267,15 @@ function _deck_bpa_initial_sample(
     saturated_transformer_intake = nothing,
 )
     time_horizon == :deck && initial_voltage_source == :none || return nothing
+    if length(parsed.sampled_frequency_line_rows) == 1 &&
+       any(row -> DeckParser._deck_sampled_line_pi_startup(
+            parsed, parsed.coupled_line_rows[row.branch_row_index],
+        ) !== nothing, parsed.sampled_frequency_line_rows) &&
+       any(DeckParser._active_steady_state_frequency_source, parsed.over5a_source_rows)
+        return _deck_fixed_source_initial_voltage_sample(
+            parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
+        )
+    end
     if _deck_uses_piecewise_dc_startup(parsed)
         sample = _deck_node_voltage_initial_sample(parsed)
         sample === nothing && (sample = _deck_zero_initial_voltage_sample(parsed))

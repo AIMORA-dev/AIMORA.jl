@@ -491,6 +491,17 @@ function _seed_steady_state_network_state!(
            hasproperty(sample, :node_voltage_phasors)
             _seed_semlyen_line_steady_state!(element, sample, frequency_hz)
             continue
+        elseif element isa SampledCurrentWaveLine && has_phasors
+            line = element.state
+            element_frequency_hz = _steady_state_branch_frequency_hz(
+                sample, line.a, line.b, frequency_hz,
+            )
+            initialize_sampled_line_steady_state!(
+                element, _steady_state_node_voltage_phasor(sample, line.a),
+                _steady_state_node_voltage_phasor(sample, line.b), element_frequency_hz;
+                pi_prehistory = get(sample, :source, nothing) === :bpa_fixed_source_startup_voltage_phasors,
+            )
+            continue
         elseif element isa BreqivHistoryInjection
             history = coupled_histories !== nothing && index <= length(context.element_names) ?
                 get(coupled_histories, context.element_names[index], nothing) : nothing

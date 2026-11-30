@@ -2067,8 +2067,15 @@ function _prepare_dynamic_deck_runtime(
         _steady_state_initial_output_values(context)
     # The BPA phasor sample supplies the initialized companion histories.
     # Its residual at tick zero is not a transient current source.
+    exact_sampled_line_histories = any(
+        element -> element isa SampledCurrentWaveLine,
+        context.system.elements,
+    ) && all(context.system.elements) do element
+        element isa Union{ConductanceBranch,TheveninSource,SampledCurrentWaveLine}
+    end
     steady_state_initial_current_injections =
         network_initial_sample === nothing || _uses_bpa_startup_sample(network_initial_sample) ||
+        exact_sampled_line_histories ||
         (
             hasproperty(steady_state_initial_sample, :exact_discrete_histories) &&
             steady_state_initial_sample.exact_discrete_histories
