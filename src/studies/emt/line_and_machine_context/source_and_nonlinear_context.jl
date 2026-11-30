@@ -1658,11 +1658,14 @@ function _apply_dense_primary_hysteretic_companion_admittance!(
             nonlinear_current_config,
             context.system.node_count,
         )
-        from_node = reference_to_nodal[only(nonlinear_current_config.nonlinear_from_nodes)]
-        to_node = reference_to_nodal[abs(only(nonlinear_current_config.nonlinear_to_nodes))]
-        history = gslope[only(state_starts)]
-        from_node != 0 && (context.system.rhs[from_node] -= history)
-        to_node != 0 && (context.system.rhs[to_node] += history)
+        for index in eachindex(state_starts)
+            types[index] == HYSTERETIC_INDUCTOR_NONLINEAR_TYPE || continue
+            from_node = reference_to_nodal[nonlinear_current_config.nonlinear_from_nodes[index]]
+            to_node = reference_to_nodal[abs(nonlinear_current_config.nonlinear_to_nodes[index])]
+            history = gslope[state_starts[index]]
+            from_node != 0 && (context.system.rhs[from_node] -= history)
+            to_node != 0 && (context.system.rhs[to_node] += history)
+        end
         if source_voltage_constraint_result.applied
             Nodal._apply_voltage_constraints!(
                 context.system.y,
