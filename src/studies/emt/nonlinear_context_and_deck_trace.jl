@@ -851,6 +851,7 @@ function _nonlinear_branch_report(run, config::NamedTuple)
     currents = zeros(Float64, length(indices), steps)
     fluxes = fill(NaN, length(indices), steps)
     segments = zeros(Int, length(indices), steps)
+    hysteretic_harmonic_startup = get(config, :hysteretic_harmonic_startup, false)
     for (step, update) in enumerate(run.over16_updates)
         times[step] = Float64(update.t_s)
         result = update.over16_update.nonlinear_current_result
@@ -874,13 +875,19 @@ function _nonlinear_branch_report(run, config::NamedTuple)
                     ] * voltage
             elseif nonlinear_type == HYSTERETIC_INDUCTOR_NONLINEAR_TYPE
                 state_start = config.nonlinear_admittance_nodes[nonlinear_index]
-                result.anonl[nonlinear_index] + result.gslope[state_start + 1] * voltage
+                if hysteretic_harmonic_startup
+                    # The Type 96 update stores accepted flux in VCHAR and
+                    # saves VNONL and the companion current for the next solve.
+                    fluxes[position, step] = result.vchar[state_start + 2]
+                    result.curr[nonlinear_index]
+                else
+                    fluxes[position, step] = result.vnonl[nonlinear_index]
+                    result.anonl[nonlinear_index] + result.gslope[state_start + 1] * voltage
+                end
             else
                 result.curr[nonlinear_index]
             end
             segments[position, step] = result.ilast[nonlinear_index]
-            nonlinear_type == -96 &&
-                (fluxes[position, step] = result.vnonl[nonlinear_index])
         end
     end
     return (
