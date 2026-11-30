@@ -3754,10 +3754,10 @@ function parse_bpa_fixed_source_card!(result::DeckParseResult, line::AbstractStr
     )
 end
 
-function _type60_machine_transfer_supported(transfer, shaft_mass_limit::Int)
-    return transfer.coupling_kind in (:exciter_voltage_output, :exciter_current_output) ||
-           (transfer.coupling_kind == :universal_rotor_mass_output &&
-            1 <= transfer.interface_code <= 2 * shaft_mass_limit)
+function _type60_machine_transfer_supported(transfer)
+    return transfer.coupling_kind in (
+        :exciter_voltage_output, :exciter_current_output, :universal_rotor_mass_output,
+    )
 end
 
 function validate_over5a_controlled_source_rows!(result::DeckParseResult)
@@ -3799,8 +3799,7 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                          result.synchronous_machine_terminal_voltage_rows) &&
                      any(transfer -> transfer.machine_index == 1 &&
                                      transfer.signal_name == row.node &&
-                                     _type60_machine_transfer_supported(transfer,
-                                         only(result.universal_machine_section_rows).maximum_shaft_mass_count),
+                                     _type60_machine_transfer_supported(transfer),
                          result.synchronous_machine_control_interface_rows))
                 ))
             )
