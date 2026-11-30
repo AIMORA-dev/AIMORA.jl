@@ -2523,9 +2523,15 @@ function parse_control_system_function_coefficient_card!(
 end
 
 function _is_fixed_tacs_accumulator(image::AbstractString, group_type::Int)
-    return group_type == 98 && fixed_field(image, 11, 11) != "=" &&
+    return group_type in (88, 98, 99) && fixed_field(image, 11, 11) != "=" &&
         (isempty(fixed_field(image, 9, 10)) || fixed_int_value(image, 9, 10) == 0)
 end
+
+const _FIXED_TACS_NUMERIC_FUNCTIONS = (
+    "", "SIN", "COS", "TAN", "COTAN", "SINH", "COSH", "TANH", "ASIN", "ACOS", "ATAN",
+    "EXP", "LOG", "LOG10", "SQRT", "ABS", "TRUNC", "MINUS", "INVRS", "RAD", "DEG",
+    "SEQ6", "SIGN",
+)
 
 function _fixed_tacs_accumulator_expression!(
     result::DeckParseResult,
@@ -2555,7 +2561,7 @@ function _fixed_tacs_accumulator_expression!(
         operation in ("+", "-", "*", "/", "0", ".") ||
             return invalid("unsupported TACS accumulator operation in column $column")
         logical = function_name in ("AND.", "OR.", "NOT.", "NAND.", "NOR.")
-        (logical || function_name in ("", "TRUNC")) ||
+        (logical || function_name in _FIXED_TACS_NUMERIC_FUNCTIONS) ||
             return invalid("unsupported TACS accumulator function in columns $(column + 1)-$(column + 5)")
         if column == 45
             value = fixed_float_field!(
@@ -2571,7 +2577,7 @@ function _fixed_tacs_accumulator_expression!(
         if logical
             expression = "($expression .$function_name ($operand))"
         else
-            term = isempty(function_name) ? operand : "TRUNC($operand)"
+            term = isempty(function_name) ? operand : "$function_name($operand)"
             # CSUP selector 5 raises the accumulator to a power. Selector 6
             # falls through the computed GO TO to the addition label.
             operation = operation == "0" ? "**" : operation == "." ? "+" : operation
