@@ -62,22 +62,28 @@ function _parse_sequence_case(
     case_index::Int,
     start_line_no::Int,
     end_line_no::Int,
+    sample_fixed_statistics::Bool,
 )
     padded = vcat(fill("", start_line_no - 1), lines[start_line_no:end_line_no])
     parsed = parse_deck_lines(
         padded;
         source="$(source)#case$(case_index):$(start_line_no)-$(end_line_no)",
+        sample_fixed_statistics,
     )
     return DeckExecutableCase(case_index, start_line_no, end_line_no, parsed)
 end
 
 """
-    parse_deck_case_sequence(lines; source="deck")
+    parse_deck_case_sequence(lines; source="deck", sample_fixed_statistics=false)
 
 Split a physical deck stream at DATAIN lifecycle boundaries, discard aborted
 cases, and parse every surviving case with isolated model/state ownership.
 """
-function parse_deck_case_sequence(lines; source::AbstractString="deck")
+function parse_deck_case_sequence(
+    lines;
+    source::AbstractString="deck",
+    sample_fixed_statistics::Bool=false,
+)
     physical_lines = String.(collect(lines))
     source_text = String(source)
     boundaries = DeckCaseBoundaryRow[]
@@ -99,6 +105,7 @@ function parse_deck_case_sequence(lines; source::AbstractString="deck")
                     length(cases) + 1,
                     case_start,
                     end_line_no,
+                    sample_fixed_statistics,
                 ),
             )
         end
@@ -192,6 +199,6 @@ function parse_deck_case_sequence(lines; source::AbstractString="deck")
     )
 end
 
-function parse_deck_file_sequence(path::AbstractString)
-    return parse_deck_case_sequence(readlines(path); source=String(path))
+function parse_deck_file_sequence(path::AbstractString; sample_fixed_statistics::Bool=false)
+    return parse_deck_case_sequence(readlines(path); source=String(path), sample_fixed_statistics)
 end
