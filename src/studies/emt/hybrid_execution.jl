@@ -1400,19 +1400,9 @@ end
 
 function _emt_hybrid_trace(integrator::EMTHybridStepIntegrator)
     workspace = integrator.workspace
-    trace = _deck_requested_electrical_trace(
-        workspace.parsed,
-        deck_trace(workspace.runtime.context),
-    )
-    initial_control_voltage =
-        workspace.runtime.steady_state_initial_sample === nothing ? nothing :
-        workspace.runtime.steady_state_initial_sample.node_voltage_values
-    return _append_deck_control_system_outputs(
-        trace,
-        workspace.parsed,
-        initial_control_voltage;
-        steady_state_sample = workspace.runtime.steady_state_initial_sample,
-    )
+    recorded_trace = deck_trace(workspace.runtime.context)
+    trace = _deck_requested_electrical_trace(workspace.parsed, recorded_trace)
+    return _append_recorded_control_outputs(trace, recorded_trace, workspace.parsed)
 end
 
 function evaluate_emt_hybrid_study!(integrator::EMTHybridStepIntegrator)
