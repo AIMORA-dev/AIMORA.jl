@@ -133,6 +133,7 @@ function parse_deck_lines(
     branch_unit_frequencies = nothing
     distributed_non_rlc_unit_lines = Set{Int}()
     preceding_steady_state_branch_inputs = 0
+    detailed_machine_branch_units = nothing
     fixed_branch_vintage_mode = 0
     fixed_card_kc_lee_transform_active = false
     fixed_source_load_flow_requested = false
@@ -712,12 +713,23 @@ function parse_deck_lines(
             end
             # OVER8 forms steady-state equivalents after source intake, before output cards.
             if section_marker.kind == :fixed_card_source_section_end &&
-               fixed_branch_unit_override(result, branch_unit_frequencies) !== nothing &&
                steady_state_generated_branch_input_count(result) > preceding_steady_state_branch_inputs
-                add_issue!(result.validation, unknown_field(
-                    "line $line_no",
-                    "\$UNITS is unsupported at steady-state machine or nonlinear branch insertion",
-                ))
+                active_units = fixed_branch_unit_override(result, branch_unit_frequencies)
+                if detailed_machine_branch_units !== nothing &&
+                   detailed_machine_branch_units.override != active_units
+                    add_issue!(result.validation, invalid_value(
+                        "line $line_no",
+                        "detailed Type 59 requires the same \$UNITS basis at machine and steady-state branch insertion",
+                    ))
+                elseif active_units !== nothing &&
+                       (detailed_machine_branch_units === nothing ||
+                        detailed_machine_branch_units.generated_count != steady_state_generated_branch_input_count(result))
+                    add_issue!(result.validation, unknown_field(
+                        "line $line_no",
+                        "\$UNITS is unsupported at steady-state machine or nonlinear branch insertion",
+                    ))
+                end
+                detailed_machine_branch_units = nothing
             end
             if section_marker.kind == :fixed_card_case_terminator
                 record_case_boundary!(result, :run_termination, tokens, line_no)
@@ -933,12 +945,22 @@ function parse_deck_lines(
         if pending_universal_machine_data !== nothing
             # OVER5A generates the machine branches after the U.M. input terminator.
             if universal_machine_data_terminator(tokens) &&
-               pending_universal_machine_data.phase in (:await_terminator, :await_detailed_machine_terminator) &&
-               fixed_branch_unit_override(result, branch_unit_frequencies) !== nothing
-                add_issue!(result.validation, unknown_field(
-                    "line $line_no",
-                    "\$UNITS is unsupported at universal-machine branch insertion",
-                ))
+               pending_universal_machine_data.phase in (:await_terminator, :await_detailed_machine_terminator)
+                active_units = fixed_branch_unit_override(result, branch_unit_frequencies)
+                terminal_rows = result.synchronous_machine_terminal_voltage_rows
+                generated_count = steady_state_generated_branch_input_count(result)
+                if pending_universal_machine_data.phase == :await_detailed_machine_terminator &&
+                   length(result.universal_machine_section_rows) == 1 &&
+                   length(terminal_rows) == 3 &&
+                   all(row -> row.source_type == 59, terminal_rows) &&
+                   generated_count == length(result.synchronous_machine_model_parameter_rows)
+                    detailed_machine_branch_units = (override=active_units, generated_count=generated_count)
+                elseif active_units !== nothing
+                    add_issue!(result.validation, unknown_field(
+                        "line $line_no",
+                        "\$UNITS is unsupported at universal-machine branch insertion",
+                    ))
+                end
             end
             finished = parse_universal_machine_data_card!(
                 result,
@@ -1174,6 +1196,7 @@ function parse_deck_lines(
             pending_rational_frequency_line = nothing
             branch_unit_frequencies = nothing
             preceding_steady_state_branch_inputs = steady_state_generated_branch_input_count(result)
+            detailed_machine_branch_units = nothing
             fixed_branch_vintage_mode = 0
             fixed_card_kc_lee_transform_active = false
         end
@@ -1377,6 +1400,11 @@ function parse_deck_lines(
     ))
     validate_over5a_controlled_source_rows!(result)
     validate_fixed_source_load_flow_rows!(result)
+    if detailed_machine_branch_units !== nothing && detailed_machine_branch_units.override !== nothing
+        add_issue!(result.validation, missing_data(
+            "end of deck", "detailed Type 59 needs a source-section terminator to verify its \$UNITS basis",
+        ))
+    end
     if !isempty(distributed_non_rlc_unit_lines)
         for group in _distributed_transposed_line_row_groups(result.coupled_line_rows), row in group
             row.line_no in distributed_non_rlc_unit_lines || continue
