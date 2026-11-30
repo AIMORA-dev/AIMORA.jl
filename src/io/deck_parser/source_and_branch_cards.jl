@@ -3778,11 +3778,14 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                 ),
             )
         elseif abs(row.iform) >= 60 && (!isinteger(row.sfreq) || row.sfreq <= 0.0)
+            named_control = row.layout_kind == :fixed_field && iszero(row.sfreq) &&
+                any(control -> control.name == row.node, result.control_system_function_rows)
+            named_control && continue
             add_issue!(
                 result.validation,
                 invalid_value(
                     "line $(row.line_no)",
-                    "OVER5A type-60-plus source row requires positive integer XTCS index in SFREQ",
+                    "OVER5A type-60-plus source row requires positive integer XTCS index in SFREQ or a matching named TACS function",
                 ),
             )
         end

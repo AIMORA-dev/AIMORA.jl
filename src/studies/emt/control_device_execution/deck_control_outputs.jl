@@ -207,16 +207,18 @@ function _deck_control_system_network_runtime(
     )
     signal_slot_names = _deck_control_system_signal_slot_names(parsed)
     slot_count = length(signal_slot_names)
-    for row in DeckParser.deck_over5a_source_rows(parsed)
-        source_type = abs(row.iform)
+    plan = deck_over16_boundary_plan(parsed)
+    for (iform, sfreq, line_no) in zip(
+        plan.source_iform_values, plan.source_sfreq_values, plan.source_line_numbers,
+    )
+        source_type = abs(iform)
         source_type == 17 || source_type >= 60 || continue
-        slot = round(Int, row.sfreq)
+        slot = round(Int, sfreq)
         1 <= slot <= slot_count || throw(ArgumentError(
-            "source row on line $(row.line_no) references control-system signal " *
+            "source row on line $line_no references control-system signal " *
             "slot $slot, but only $slot_count slots are defined",
         ))
     end
-    plan = deck_over16_boundary_plan(parsed)
     for (slot, line_no) in zip(
         plan.source_tacs_override_xtcs_indices,
         plan.source_tacs_override_line_numbers,

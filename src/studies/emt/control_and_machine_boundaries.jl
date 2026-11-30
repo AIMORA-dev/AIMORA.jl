@@ -1601,6 +1601,18 @@ end
 function deck_over16_boundary_plan(parsed::DeckParser.DeckParseResult)
     DeckParser.assert_deck_valid!(parsed)
     source_inputs = DeckParser.deck_over5a_source_update_inputs(parsed; for_execution = true)
+    named_control_rows = findall(eachindex(source_inputs.iform_values)) do index
+        abs(source_inputs.iform_values[index]) >= 60 && iszero(source_inputs.sfreq_values[index])
+    end
+    if !isempty(named_control_rows)
+        signal_names = _deck_control_system_signal_slot_names(parsed)
+        for index in named_control_rows
+            name = source_inputs.nodes[index]
+            slot = findfirst(==(name), signal_names)
+            slot === nothing && throw(ArgumentError("controlled source $name has no named TACS signal"))
+            source_inputs.sfreq_values[index] = slot
+        end
+    end
     control_device_rows = DeckParser.deck_control_system_device_rows(parsed)
     full_control_device_execution =
         !isempty(control_device_rows) &&
