@@ -1517,9 +1517,43 @@ function _cable_phase_average_matrix(constants::CableGeometryConstants)
     return average
 end
 
-function _line_skin_effect_bessel_i0_i1_k0_k1(x::ComplexF64, scaled::Bool)
+function _scaled_annular_bessel_i(order::Int, x::ComplexF64)
+    if abs(x) <= 30.0
+        term = order == 0 ? one(x) : x / 2
+        total = term
+        x_squared_over_four = x * x / 4
+        for k in 1:200
+            term *= x_squared_over_four / (k * (k + order))
+            total += term
+            if abs(term) <= eps(Float64) * abs(total)
+                return total * exp(-x)
+            end
+        end
+        error("scaled annular Bessel I series did not converge")
+    end
+
+    term = total = one(x)
+    for k in 1:200
+        next_term = term * ((2 * k - 1)^2 - 4 * order^2) / (8 * k * x)
+        # Stop at the least term if the asymptotic series begins to diverge.
+        abs(next_term) >= abs(term) && break
+        total += next_term
+        term = next_term
+        abs(term) <= eps(Float64) * abs(total) && break
+    end
+    return total / (sqrt(2.0 * pi) * sqrt(x))
+end
+
+function _line_skin_effect_bessel_i0_i1_k0_k1(
+    x::ComplexF64,
+    scaled::Bool;
+    annular_scaled_i::Bool = false,
+)
     xa = abs(x)
-    if xa <= LINE_SKIN_EFFECT_I_APPROX_LIMIT
+    if annular_scaled_i
+        i0 = _scaled_annular_bessel_i(0, x)
+        i1 = _scaled_annular_bessel_i(1, x)
+    elseif xa <= LINE_SKIN_EFFECT_I_APPROX_LIMIT
         y = x / LINE_SKIN_EFFECT_I_APPROX_LIMIT
         y1 = y * y
         y2 = y1 * y1
@@ -1682,9 +1716,9 @@ function cable_skin_effect_internal_impedance(
     x1 = ComplexF64(inner) * sjw
     use_scaled = abs(x2) >= 10.0 && abs(x1) > LINE_SKIN_EFFECT_I_APPROX_LIMIT
     _, inner_i1, _, inner_k1 =
-        _line_skin_effect_bessel_i0_i1_k0_k1(x1, use_scaled)
+        _line_skin_effect_bessel_i0_i1_k0_k1(x1, use_scaled; annular_scaled_i = use_scaled)
     outer_i0, outer_i1, outer_k0, outer_k1 =
-        _line_skin_effect_bessel_i0_i1_k0_k1(x2, use_scaled)
+        _line_skin_effect_bessel_i0_i1_k0_k1(x2, use_scaled; annular_scaled_i = use_scaled)
     if use_scaled
         exponent = x2 - x1
         if abs(exponent) > overflow_limit
