@@ -1,6 +1,7 @@
 module LineConstantsStudy
 
 using Printf
+using LinearAlgebra: Diagonal, diag, norm
 
 using ..DeckParser:
     DeckLineConstantsFrequencyCard,
@@ -16,12 +17,28 @@ using ..Lines:
     LINE_MILE_LENGTH_M,
     OverheadLineConductor,
     OverheadLineConstants,
+    LineModalSolution,
     cable_frequency_scan_loop_schedule,
+    line_modal_solution,
     overhead_line_constants
 
 export LineConstantsStudyResult,
+       LineConstantsModalResult,
        run_line_constants_study,
        write_line_constants_report
+
+"""
+Complex modal line constants in SI units. If `T = solution.transform.modal_to_phase`,
+phase voltage is `T * modal_voltage` and phase current is `transpose(inv(T)) *
+modal_current`. The transpose is the dual for reciprocal line equations.
+"""
+struct LineConstantsModalResult
+    frequency_hz::Float64
+    solution::LineModalSolution
+    series_impedance_ohm_per_m::Vector{ComplexF64}
+    shunt_admittance_s_per_m::Vector{ComplexF64}
+    characteristic_impedance_ohm::Vector{ComplexF64}
+end
 
 struct LineConstantsStudyResult
     source::String
@@ -29,10 +46,13 @@ struct LineConstantsStudyResult
     frequency_results::Vector{OverheadLineConstants}
     physical_checks_passed::Bool
     metric_report::Bool
+    modal_result::Union{Nothing,LineConstantsModalResult}
 end
 
 LineConstantsStudyResult(source, conductors, results, passed) =
-    LineConstantsStudyResult(source, conductors, results, passed, false)
+    LineConstantsStudyResult(source, conductors, results, passed, false, nothing)
+LineConstantsStudyResult(source, conductors, results, passed, metric_report) =
+    LineConstantsStudyResult(source, conductors, results, passed, metric_report, nothing)
 
 function _overhead_line_conductor(row::DeckLineConstantsPhysicalConductor)
     return OverheadLineConductor(
@@ -66,6 +86,32 @@ function _line_constants_card_frequencies(card::DeckLineConstantsFrequencyCard)
     ).frequencies_hz
 end
 
+function _line_constants_modal_result(result::OverheadLineConstants)
+    series = result.equivalent_phase_impedance_matrix_ohm_per_mile / LINE_MILE_LENGTH_M
+    # The ordinary overhead study uses a capacitive phase shunt, as
+    # reflected in the accepted sequence rows. The frequency-card
+    # conductance is retained for separate fitting and reporting callers.
+    shunt = (im * result.angular_frequency_rad_s / LINE_MILE_LENGTH_M) *
+        result.equivalent_phase_capacitance_matrix_f_per_mile
+    solution = line_modal_solution(series * shunt, result.frequency_hz)
+    voltage = solution.transform.modal_to_phase
+    inverse_voltage = solution.transform.phase_to_modal
+    modal_series = inverse_voltage * series * transpose(inverse_voltage)
+    modal_shunt = transpose(voltage) * shunt * voltage
+    z = diag(modal_series)
+    y = diag(modal_shunt)
+    roots = solution.propagation_roots
+    # The independent modes must account for both accepted phase matrices.
+    for (phase, reconstructed) in (
+        (series, voltage * Diagonal(z) * transpose(voltage)),
+        (shunt, transpose(inverse_voltage) * Diagonal(y) * inverse_voltage),
+    )
+        norm(phase - reconstructed, Inf) <= 1e-10 * norm(phase, Inf) ||
+            throw(ArgumentError("LINE CONSTANTS modal transform does not reconstruct the phase matrices"))
+    end
+    return LineConstantsModalResult(result.frequency_hz, solution, z, y, z ./ roots)
+end
+
 function run_line_constants_study(parsed::DeckParseResult)
     assert_deck_valid!(parsed)
     physical_rows = deck_line_constants_physical_conductors(parsed)
@@ -82,6 +128,23 @@ function run_line_constants_study(parsed::DeckParseResult)
     embedded = any(parsed.control_cards) do card
         card.kind === :fixed_card_line_constants_section_end &&
             any(token -> lowercase(token) == "imbedded", card.tokens)
+    end
+    modal_requested = !embedded && any(frequency_cards) do card
+        !iszero(card.modal_output_flag) || !iszero(card.transform_output_flag)
+    end
+    metric_report = line_constants_metric_units(parsed)
+    if modal_requested
+        length(frequency_cards) == 1 && isempty(parsed.elements) && !metric_report ||
+            throw(ArgumentError("LINE CONSTANTS modal output requires a standalone English single-frequency study"))
+        card = only(frequency_cards)
+        phase_indices = Set(row.phase_number for row in physical_rows if row.phase_number > 0)
+        card.modal_output_flag == 1 && card.transform_output_flag == 0 &&
+            iszero(card.frequency_decade_count) && card.frequency_hz > 0 &&
+            iszero(card.punch_request) && iszero(card.line_model_punch_request) &&
+            all(iszero, card.alternate_punch_flags) && card.historical_earth_layers === nothing &&
+            phase_indices == Set(1:3) || throw(ArgumentError(
+                "LINE CONSTANTS modal output requires IMODAL=1 and three phases without transform, earth-layer, scan or punch overrides",
+            ))
     end
     has_scan = !embedded && any(card -> !iszero(card.frequency_decade_count), frequency_cards)
     if has_scan && (length(frequency_cards) != 1 || !isempty(parsed.elements))
@@ -114,7 +177,8 @@ function run_line_constants_study(parsed::DeckParseResult)
         physical_rows,
         results,
         checks,
-        line_constants_metric_units(parsed),
+        metric_report,
+        modal_requested ? _line_constants_modal_result(only(results)) : nothing,
     )
 end
 
@@ -276,6 +340,25 @@ function _write_frequency_result(io::IO, result::OverheadLineConstants, metric::
     return nothing
 end
 
+function _write_modal_result(io::IO, result::LineConstantsModalResult)
+    println(io, "\nCOMPLEX MODAL LINE CONSTANTS")
+    @printf(io, "FREQUENCY_HZ %.12g\n", result.frequency_hz)
+    transform = result.solution.transform
+    _write_complex_matrix(io, "PHASE VOLTAGE FROM MODAL VOLTAGE", transform.modal_to_phase, "1")
+    _write_complex_matrix(io, "PHASE CURRENT FROM MODAL CURRENT",
+        transpose(transform.phase_to_modal), "1")
+    println(io, "\nMODE SERIES_Z(OHM/M) SHUNT_Y(S/M) CHARACTERISTIC_Z(OHM) PROPAGATION(1/M)")
+    for i in eachindex(result.series_impedance_ohm_per_m)
+        @printf(io, "%3d", i)
+        for value in (result.series_impedance_ohm_per_m[i], result.shunt_admittance_s_per_m[i],
+                      result.characteristic_impedance_ohm[i], result.solution.propagation_roots[i])
+            @printf(io, " %16.8e%+16.8ej", real(value), imag(value))
+        end
+        println(io)
+    end
+    return nothing
+end
+
 function write_line_constants_report(
     path::AbstractString,
     result::LineConstantsStudyResult,
@@ -290,6 +373,7 @@ function write_line_constants_report(
         for frequency_result in result.frequency_results
             _write_frequency_result(io, frequency_result, result.metric_report)
         end
+        result.modal_result === nothing || _write_modal_result(io, result.modal_result)
     end
     return abspath(path)
 end
