@@ -2367,44 +2367,104 @@ function control_system_optional_fixed_name(
     return isempty(name) ? missing : Symbol(name)
 end
 
+function _scalar_model_literal(text)
+    value = tryparse(Float64, replace(text, 'D' => 'E'))
+    return value !== nothing && isfinite(value) ? value : nothing
+end
+
 function parse_scalar_control_model!(result::DeckParseResult, cards, line_no::Int)
     rows = uppercase.(strip.(cards))
     unsupported() = add_issue!(result.validation, unknown_field(
         "line $line_no",
-        "COPY MODEL/USE requires one scalar state, constant INIT, additive EXEC, and a named output binding",
+        "COPY MODEL/USE requires scalar additive instances, finite literal DATA, and unique named output bindings",
     ))
-    length(rows) == 14 || return unsupported()
-    rows[[5, 7, 8, 10, 11, 14]] ==
-        ["INIT", "ENDINIT", "EXEC", "ENDEXEC", "ENDMODEL", "ENDUSE"] || return unsupported()
-    output = match(r"^OUTPUT\s+([A-Z][A-Z0-9_]{0,5})$", rows[1])
+    length(rows) >= 14 || return unsupported()
+    output_header = match(r"^OUTPUT\s+(.+)$", rows[1])
     model = match(r"^MODEL\s+([A-Z][A-Z0-9_]*)$", rows[2])
-    state = match(r"^VAR\s+([A-Z][A-Z0-9_]*)$", rows[3])
-    use = match(r"^USE\s+([A-Z][A-Z0-9_]*)\s+AS\s+([A-Z][A-Z0-9_]*)$", rows[12])
-    initial = match(r"^([A-Z][A-Z0-9_]*)\s*:=\s*(.+)$", rows[6])
-    advance = match(r"^([A-Z][A-Z0-9_]*)\s*:=\s*([A-Z][A-Z0-9_]*)\s*([+-])\s*(.+)$", rows[9])
-    binding = match(r"^OUTPUT\s+([A-Z][A-Z0-9_]*)\s*:=\s*([A-Z][A-Z0-9_]*)$", rows[13])
-    any(isnothing, (output, model, state, use, initial, advance, binding)) &&
-        return unsupported()
-    output_name = output.captures[1]
-    state_name = state.captures[1]
-    split(rows[4]) == ["OUTPUT", state_name] &&
-        model.captures[1] == use.captures[1] &&
-        initial.captures[1] == advance.captures[1] == advance.captures[2] == state_name &&
-        binding.captures[1] == output_name && binding.captures[2] == state_name ||
-        return unsupported()
-    seed = tryparse(Float64, replace(initial.captures[2], 'D' => 'E'))
-    increment = tryparse(Float64, replace(advance.captures[4], 'D' => 'E'))
-    seed !== nothing && increment !== nothing && isfinite(seed) && isfinite(increment) ||
-        return unsupported()
-    step_increment = advance.captures[3] == "-" ? -increment : increment
-    initial_output = seed + step_increment
-    isfinite(initial_output) || return unsupported()
+    any(isnothing, (output_header, model)) && return unsupported()
+    outputs = strip.(split(only(output_header.captures), ','))
+    all(name -> occursin(r"^[A-Z][A-Z0-9_]{0,5}$", name), outputs) &&
+        allunique(outputs) || return unsupported()
     any(row -> row.initial_model_output !== nothing, result.control_system_expression_rows) &&
         return unsupported()
-    push!(result.control_system_expression_rows, DeckControlSystemExpressionRow(
-        line_no, 0, Symbol(output_name), "$output_name + ($step_increment)",
-        join(cards, "\n"), initial_output,
-    ))
+
+    defaults = Dict{String,Float64}()
+    index = 3
+    while index <= length(rows) && startswith(rows[index], "DATA ")
+        declaration = match(r"^DATA\s+([A-Z][A-Z0-9_]*)\s*\{DFLT\s*:\s*(.+)\}$", rows[index])
+        declaration === nothing && return unsupported()
+        name, text = declaration.captures
+        value = _scalar_model_literal(strip(text))
+        (value === nothing || haskey(defaults, name)) && return unsupported()
+        defaults[name] = value
+        index += 1
+    end
+
+    index + 8 <= length(rows) || return unsupported()
+    body = @view rows[index:(index + 8)]
+    body[[3, 5, 6, 8, 9]] == ["INIT", "ENDINIT", "EXEC", "ENDEXEC", "ENDMODEL"] ||
+        return unsupported()
+    state = match(r"^VAR\s+([A-Z][A-Z0-9_]*)$", body[1])
+    initial = match(r"^([A-Z][A-Z0-9_]*)\s*:=\s*(.+)$", body[4])
+    advance = match(r"^([A-Z][A-Z0-9_]*)\s*:=\s*([A-Z][A-Z0-9_]*)\s*([+-])\s*(.+)$", body[7])
+    any(isnothing, (state, initial, advance)) && return unsupported()
+    state_name = only(state.captures)
+    split(body[2]) == ["OUTPUT", state_name] &&
+        initial.captures[1] == advance.captures[1] == advance.captures[2] == state_name || return unsupported()
+    haskey(defaults, state_name) && return unsupported()
+
+    instances = Set{String}()
+    bindings = Dict{String,Tuple{Float64,Float64}}()
+    index += 9
+    while index <= length(rows)
+        use = match(r"^USE\s+([A-Z][A-Z0-9_]*)\s+AS\s+([A-Z][A-Z0-9_]*)$", rows[index])
+        use === nothing && return unsupported()
+        model_name, instance = use.captures
+        (model_name != only(model.captures) || instance in instances) && return unsupported()
+        push!(instances, instance)
+        index += 1
+        overrides = Dict{String,Float64}()
+        if index <= length(rows) && rows[index] == "DATA"
+            index += 1
+            while index <= length(rows) && !startswith(rows[index], "OUTPUT ")
+                assignment = match(r"^([A-Z][A-Z0-9_]*)\s*:=\s*(.+)$", rows[index])
+                assignment === nothing && return unsupported()
+                name, text = assignment.captures
+                value = _scalar_model_literal(text)
+                (value === nothing || !haskey(defaults, name) || haskey(overrides, name)) &&
+                    return unsupported()
+                overrides[name] = value
+                index += 1
+            end
+        end
+        index + 1 <= length(rows) && rows[index + 1] == "ENDUSE" || return unsupported()
+        binding = match(r"^OUTPUT\s+([A-Z][A-Z0-9_]*)\s*:=\s*([A-Z][A-Z0-9_]*)$", rows[index])
+        binding === nothing && return unsupported()
+        output, variable = binding.captures
+        output in outputs && variable == state_name && !haskey(bindings, output) ||
+            return unsupported()
+
+        seed_text = strip(initial.captures[2])
+        increment_text = strip(advance.captures[4])
+        seed = get(overrides, seed_text, get(defaults, seed_text, _scalar_model_literal(seed_text)))
+        increment = get(overrides, increment_text,
+                        get(defaults, increment_text, _scalar_model_literal(increment_text)))
+        (seed === nothing || increment === nothing) && return unsupported()
+        step_increment = advance.captures[3] == "-" ? -increment : increment
+        initial_output = seed + step_increment
+        isfinite(initial_output) || return unsupported()
+        bindings[output] = (initial_output, step_increment)
+        index += 2
+    end
+    length(bindings) == length(outputs) || return unsupported()
+
+    raw = join(cards, "\n")
+    for output in outputs
+        initial_output, increment = bindings[output]
+        push!(result.control_system_expression_rows, DeckControlSystemExpressionRow(
+            line_no, 0, Symbol(output), "$output + ($increment)", raw, initial_output,
+        ))
+    end
     return record_card!(result, :scalar_control_model)
 end
 
