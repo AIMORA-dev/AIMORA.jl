@@ -1517,7 +1517,7 @@ function _cable_phase_average_matrix(constants::CableGeometryConstants)
     return average
 end
 
-function _scaled_annular_bessel_i(order::Int, x::ComplexF64)
+function _annular_bessel_i(order::Int, x::ComplexF64, scaled::Bool)
     if abs(x) <= 30.0
         term = order == 0 ? one(x) : x / 2
         total = term
@@ -1526,10 +1526,10 @@ function _scaled_annular_bessel_i(order::Int, x::ComplexF64)
             term *= x_squared_over_four / (k * (k + order))
             total += term
             if abs(term) <= eps(Float64) * abs(total)
-                return total * exp(-x)
+                return scaled ? total * exp(-x) : total
             end
         end
-        error("scaled annular Bessel I series did not converge")
+        error("annular Bessel I series did not converge")
     end
 
     term = total = one(x)
@@ -1541,7 +1541,62 @@ function _scaled_annular_bessel_i(order::Int, x::ComplexF64)
         term = next_term
         abs(term) <= eps(Float64) * abs(total) && break
     end
-    return total / (sqrt(2.0 * pi) * sqrt(x))
+    value = total / (sqrt(2.0 * pi) * sqrt(x))
+    return scaled ? value : value * exp(x)
+end
+
+# 32-point Gauss–Legendre rule on [0, √45], stored as (squared node, weight).
+const LINE_ANNULAR_K_QUADRATURE = (
+    (8.4222584760627189e-05, 0.023541133633104741),
+    (0.0023290717501343824, 0.054585979366454464),
+    (0.013969109601902528, 0.085167576180936164),
+    (0.047668713185512301, 0.11495803098753844),
+    (0.12092965584398137, 0.143675969782422),
+    (0.25526380266697773, 0.17105269084685359),
+    (0.47516523884714634, 0.19683243332393643),
+    (0.80692219712745328, 0.2207744468371195),
+    (1.2773156180467058, 0.24265517027038308),
+    (1.9122558393100284, 0.26227029960813519),
+    (2.7354116228742416, 0.27943668886164669),
+    (3.7668863884009984, 0.29399405749197094),
+    (5.0219951019349249, 0.30580648580407155),
+    (6.5101918188297541, 0.31476368347844652),
+    (8.2341925258273658, 0.32078201906749848),
+    (10.189330865873117, 0.32380530070916663),
+    (12.363175821821347, 0.32380530070916663),
+    (14.735430797053208, 0.32078201906749848),
+    (17.278123120175916, 0.31476368347844652),
+    (19.956082204630675, 0.30580648580407155),
+    (22.727693814279583, 0.29399405749197094),
+    (25.545907524824568, 0.27943668886164669),
+    (28.359464915144336, 0.26227029960813519),
+    (31.114307629906392, 0.24265517027038308),
+    (33.755117540440494, 0.2207744468371195),
+    (36.226936057404558, 0.19683243332393643),
+    (38.476806420632634, 0.17105269084685359),
+    (40.455381665316317, 0.143675969782422),
+    (42.118442130383798, 0.11495803098753844),
+    (43.428270611039693, 0.085167576180936164),
+    (44.354847091287219, 0.054585979366454464),
+    (44.876958005811439, 0.023541133633104741),
+)
+
+function _moderate_annular_bessel_i0_i1_k0_k1(x::ComplexF64)
+    # eˣKₙ(x) uses v = √(2Re(x)) sinh(t/2) in the decaying integral.
+    # On the admitted diffusion ray, the e⁻⁴⁵ tail is less than 1.1e-20.
+    real_argument = real(x)
+    inverse_real_argument = inv(real_argument)
+    normalized_argument = x * inverse_real_argument
+    k0 = k1 = zero(x)
+    for (node_squared, weight) in LINE_ANNULAR_K_QUADRATURE
+        sinh_squared = 0.5 * node_squared * inverse_real_argument
+        common = weight * exp(-normalized_argument * node_squared) / sqrt(1.0 + sinh_squared)
+        k0 += common
+        k1 += common * (1.0 + 2.0 * sinh_squared)
+    end
+    scaling = sqrt(2.0 * inverse_real_argument) * exp(-x)
+    return _annular_bessel_i(0, x, false), _annular_bessel_i(1, x, false),
+        scaling * k0, scaling * k1
 end
 
 function _line_skin_effect_bessel_i0_i1_k0_k1(
@@ -1551,8 +1606,8 @@ function _line_skin_effect_bessel_i0_i1_k0_k1(
 )
     xa = abs(x)
     if annular_scaled_i
-        i0 = _scaled_annular_bessel_i(0, x)
-        i1 = _scaled_annular_bessel_i(1, x)
+        i0 = _annular_bessel_i(0, x, true)
+        i1 = _annular_bessel_i(1, x, true)
     elseif xa <= LINE_SKIN_EFFECT_I_APPROX_LIMIT
         y = x / LINE_SKIN_EFFECT_I_APPROX_LIMIT
         y1 = y * y
@@ -1715,10 +1770,15 @@ function cable_skin_effect_internal_impedance(
 
     x1 = ComplexF64(inner) * sjw
     use_scaled = abs(x2) >= 10.0 && abs(x1) > LINE_SKIN_EFFECT_I_APPROX_LIMIT
-    _, inner_i1, _, inner_k1 =
-        _line_skin_effect_bessel_i0_i1_k0_k1(x1, use_scaled; annular_scaled_i = use_scaled)
-    outer_i0, outer_i1, outer_k0, outer_k1 =
-        _line_skin_effect_bessel_i0_i1_k0_k1(x2, use_scaled; annular_scaled_i = use_scaled)
+    if !use_scaled && abs(x1) > LINE_SKIN_EFFECT_I_APPROX_LIMIT
+        _, inner_i1, _, inner_k1 = _moderate_annular_bessel_i0_i1_k0_k1(x1)
+        outer_i0, outer_i1, outer_k0, outer_k1 = _moderate_annular_bessel_i0_i1_k0_k1(x2)
+    else
+        _, inner_i1, _, inner_k1 =
+            _line_skin_effect_bessel_i0_i1_k0_k1(x1, use_scaled; annular_scaled_i = use_scaled)
+        outer_i0, outer_i1, outer_k0, outer_k1 =
+            _line_skin_effect_bessel_i0_i1_k0_k1(x2, use_scaled; annular_scaled_i = use_scaled)
+    end
     if use_scaled
         exponent = x2 - x1
         if abs(exponent) > overflow_limit
