@@ -277,6 +277,7 @@ function _parse_deck_records(
     abort_data_case_line = nothing
     statistics_output_cards = String[]
     statistics_output_line = 0
+    sampled_section_end_pending = false
     for (line_no, line) in deck_logical_records!(result, lines)
         tokens = deck_tokens(line)
         if !isempty(statistics_output_cards) && begin_new_data_case_card(tokens)
@@ -838,6 +839,14 @@ function _parse_deck_records(
         end
         output_end_sentinels_before = get(result.card_counts, :bpa_fixed_output_end_sentinel, 0)
         section_marker = fixed_card_short_section_marker(active_section, tokens)
+        if length(tokens) == 1 && normalized_deck_token(tokens[1]) == "blank" &&
+           length(result.sampled_frequency_line_rows) == 1 &&
+           length(result.coupled_line_rows) == 1
+            section_marker = sampled_fixed_card_section_end(active_section)
+            if section_marker !== nothing
+                sampled_section_end_pending = true
+            end
+        end
         if section_marker === nothing
             section_marker = fixed_card_section_marker(tokens)
         end
@@ -880,6 +889,9 @@ function _parse_deck_records(
                     ))
                 end
                 machine_branch_units = nothing
+            end
+            if section_marker.kind == :fixed_card_plot_section_end
+                sampled_section_end_pending = false
             end
             if section_marker.kind == :fixed_card_case_terminator
                 record_case_boundary!(result, :run_termination, tokens, line_no)
@@ -1630,6 +1642,11 @@ function _parse_deck_records(
     validate_over16_branch_voltage_outputs!(result)
     validate_over16_branch_current_outputs!(result)
     validate_over16_branch_power_outputs!(result)
+    if sampled_section_end_pending
+        add_issue!(result.validation, missing_data(
+            result.validation.source, "expected remaining fixed-card section terminators through plots",
+        ))
+    end
     return result
 end
 
@@ -1968,6 +1985,17 @@ function record_fixed_statistics_bins!(result, line, line_no)
     fields = [fixed_field(image, 25, 32), fixed_field(image, 33, 40)]
     return record_control_card!(result, :fixed_statistics_bins,
         [isempty(field) ? "0" : field for field in fields], line_no)
+end
+
+function sampled_fixed_card_section_end(section)
+    section === :blank_branch && return (kind = :fixed_card_branch_section_end, next_section = :blank_switch)
+    section === :blank_switch && return (kind = :fixed_card_switch_section_end, next_section = :blank_source)
+    section === :blank_source &&
+        return (kind = :fixed_card_source_section_end, next_section = :blank_initial_condition_or_output)
+    section in (:blank_initial_condition_or_output, :blank_output) &&
+        return (kind = :fixed_card_output_section_end, next_section = :blank_plot)
+    section === :blank_plot && return (kind = :fixed_card_plot_section_end, next_section = nothing)
+    return nothing
 end
 
 function fixed_card_short_section_marker(current_section, tokens)

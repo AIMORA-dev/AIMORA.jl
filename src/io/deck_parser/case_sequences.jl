@@ -100,6 +100,7 @@ function parse_deck_case_sequence(
     aborted_case_count = 0
     discarded_card_count = 0
     run_terminated = false
+    sampled_branch_candidate = false
 
     function finish_case!(end_line_no::Int)
         if case_start > 0 && !aborted && case_has_payload && end_line_no >= case_start
@@ -151,7 +152,28 @@ function parse_deck_case_sequence(
             continue
         end
 
+        if boundary_kind == :run_termination && length(tokens) == 1 &&
+           sampled_branch_candidate && case_start > 0
+            # The per-case parser owns section context. Only an ordinary scalar
+            # sampled branch can make this otherwise terminal marker nonterminal.
+            prefix = _parse_sequence_case(physical_lines, source_text, length(cases) + 1,
+                case_start, line_no, sample_fixed_statistics, origins).parsed
+            ends_section = any(prefix.control_cards) do card
+                card.line_no == line_no && card.kind in (
+                    :fixed_card_branch_section_end,
+                    :fixed_card_switch_section_end,
+                    :fixed_card_source_section_end,
+                    :fixed_card_output_section_end,
+                    :fixed_card_plot_section_end,
+                )
+            end
+            if ends_section
+                boundary_kind = nothing
+            end
+        end
+
         if boundary_kind == :new_data_case
+            sampled_branch_candidate = false
             finish_case!(line_no - 1)
             case_start = line_no
             case_has_payload = false
@@ -172,13 +194,18 @@ function parse_deck_case_sequence(
         if boundary_kind == :abort_data_case
             aborted_case_count += 1
             aborted = true
+            sampled_branch_candidate = false
             case_has_payload = false
             continue
         end
 
         case_has_payload |= _case_sequence_payload_line(tokens)
+        if startswith(line, "-1") && ncodeunits(line) >= 54
+            sampled_branch_candidate |= something(fixed_int_value(fixed_image(line), 53, 54), 0) < 0
+        end
 
         if boundary_kind == :end_data_case
+            sampled_branch_candidate = false
             finish_case!(line_no)
             case_start = 0
             case_has_payload = false
