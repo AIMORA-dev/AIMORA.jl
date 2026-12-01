@@ -160,6 +160,52 @@ function _apply_deck_card_activity!(cards::Vector{String}, origins, source::Abst
     return cards
 end
 
+const _FIXED_LMFS_TOPOLOGY_CARDS = (
+    "NO. OF PHASES:", "SENDING END NODES:", "RECEIVING END NODES:",
+)
+
+function _record_fixed_lmfs_topology_card!(result, line, line_no, card, phase_count)
+    integers = Int[]
+    names = String[]
+    if card == 1
+        field = strip(fixed_field(line, 16, 80))
+        count = tryparse(Int, field)
+        if length(field) != 1 || count === nothing || !(1 <= count <= 9)
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "expected one LINE MODEL FREQ SCAN phase-count digit from 1 to 9",
+            ))
+            return 0
+        end
+        phase_count = count
+        push!(integers, count)
+    elseif phase_count > 0
+        first_col = card == 2 ? 19 : 21
+        for phase in 1:phase_count
+            col = first_col + 6 * (phase - 1)
+            push!(names, strip(fixed_field(line, col, col + 5)))
+        end
+        if any(isempty, names) || !isempty(strip(fixed_field(
+            line, first_col + 6 * phase_count, 80,
+        )))
+            add_issue!(result.validation, invalid_value(
+                "line $line_no",
+                "expected exactly $phase_count nonblank six-column LINE MODEL FREQ SCAN node names",
+            ))
+            return phase_count
+        end
+    else
+        return phase_count
+    end
+    kind = (:line_model_scan_phase_count, :line_model_scan_sending_nodes,
+            :line_model_scan_receiving_nodes)[card]
+    push!(result.study_option_request_rows, DeckStudyOptionRequestRow(
+        line_no, kind, Float64[], integers, names, line,
+    ))
+    record_card!(result, :fixed_field)
+    record_card!(result, kind)
+    return phase_count
+end
+
 function _parse_deck_records(
     lines;
     source::AbstractString,
@@ -291,6 +337,9 @@ function _parse_deck_records(
     sampled_section_end_pending = false
     scalar_model_cards = String[]
     scalar_model_line = 0
+    lmfs_next_card = 1
+    lmfs_phase_count = 0
+    lmfs_header_line = 0
     for (line_no, line) in deck_logical_records!(result, lines)
         tokens = deck_tokens(line)
         if scalar_model_line != 0
@@ -1239,6 +1288,35 @@ function _parse_deck_records(
                 continue
             end
         end
+        lmfs_card = findfirst(prefix -> startswith(line, prefix), _FIXED_LMFS_TOPOLOGY_CARDS)
+        if lmfs_card !== nothing
+            if active_section != :blank_branch || lmfs_card != lmfs_next_card ||
+               !any(row -> row.request_kind === :line_model_frequency_scan,
+                    result.study_option_request_rows)
+                add_issue!(result.validation, invalid_value(
+                    "line $line_no", "unexpected or out-of-order LINE MODEL FREQ SCAN topology card",
+                ))
+                continue
+            end
+            if lmfs_card == 1
+                lmfs_header_line = line_no
+                add_issue!(result.validation, invalid_value(
+                    "line $line_no",
+                    "fixed LINE MODEL FREQ SCAN execution requires the historical excitation include and raw modal records",
+                ))
+            end
+            lmfs_phase_count = _record_fixed_lmfs_topology_card!(
+                result, line, line_no, lmfs_card, lmfs_phase_count,
+            )
+            lmfs_next_card += 1
+            continue
+        elseif 2 <= lmfs_next_card <= 3
+            expected = _FIXED_LMFS_TOPOLOGY_CARDS[lmfs_next_card]
+            add_issue!(result.validation, missing_data(
+                "line $line_no", "expected $expected in LINE MODEL FREQ SCAN topology",
+            ))
+            lmfs_next_card = 4
+        end
         if active_section == :blank_branch && !fixed_saturated_transformer_intake_active &&
            fixed_card_saturated_transformer_header_card(tokens)
             fixed_saturated_transformer_intake_active = true
@@ -1627,6 +1705,12 @@ function _parse_deck_records(
     isempty(statistics_output_cards) || add_issue!(result.validation, missing_data(
         "line $statistics_output_line", "expected a final STATISTICS output continuation card",
     ))
+    if 2 <= lmfs_next_card <= 3
+        add_issue!(result.validation, missing_data(
+            "line $lmfs_header_line",
+            "expected $(_FIXED_LMFS_TOPOLOGY_CARDS[lmfs_next_card]) before the end of the case",
+        ))
+    end
     validate_over5a_controlled_source_rows!(result)
     if scalar_model_line != 0
         add_issue!(result.validation, missing_data(
