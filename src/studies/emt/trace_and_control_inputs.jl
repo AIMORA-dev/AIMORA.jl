@@ -1773,22 +1773,31 @@ function evaluate_emt_study!(
         end
         workspace.accepted_step = 0
     end
+    field_angle_sources = [
+        row.node for row in DeckParser.deck_over5a_source_rows(parsed)
+        if DeckParser._named_direct_machine_field_angle_source(parsed, row)
+    ]
+    universal_transfer = length(parsed.universal_machine_section_rows) == 1 &&
+        only(parsed.universal_machine_section_rows).detailed_machine_input
     for step_index in (workspace.accepted_step + 1):through_step
         if source_type == 59 && step_index > 1 && control_runtime !== nothing &&
-           length(parsed.universal_machine_section_rows) == 1 &&
-           only(parsed.universal_machine_section_rows).detailed_machine_input &&
            context.control_system_runtime !== nothing && context.source_function_runtime !== nothing
-            # Type 60 uses the machine transfer published at the preceding accepted tick.
+            # The network consumes the named control value from the preceding accepted step.
             network_control = context.control_system_runtime
-            plan = context.source_function_runtime.plan
-            for row in eachindex(plan.source_iform_values)
-                plan.source_iform_values[row] == 60 && plan.source_node_values[row] < 0 || continue
-                slot = Int(plan.source_sfreq_values[row])
-                name = network_control.signal_slot_names[slot]
-                any(transfer -> transfer.signal_name == name &&
-                                DeckParser._type60_machine_transfer_supported(transfer),
-                    control_runtime.transfer_rows) || continue
+            for name in field_angle_sources
                 network_control.state.values[name] = control_runtime.state.values[name]
+            end
+            if universal_transfer
+                plan = context.source_function_runtime.plan
+                for row in eachindex(plan.source_iform_values)
+                    plan.source_iform_values[row] == 60 && plan.source_node_values[row] < 0 || continue
+                    slot = Int(plan.source_sfreq_values[row])
+                    name = network_control.signal_slot_names[slot]
+                    any(transfer -> transfer.signal_name == name &&
+                                    DeckParser._type60_machine_transfer_supported(transfer),
+                        control_runtime.transfer_rows) || continue
+                    network_control.state.values[name] = control_runtime.state.values[name]
+                end
             end
         end
         _advance_source_function_network!(context)

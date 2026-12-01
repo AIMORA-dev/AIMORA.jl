@@ -3782,6 +3782,27 @@ function _type60_machine_transfer_supported(transfer)
     )
 end
 
+function _named_direct_machine_field_angle_source(result, row)
+    row.layout_kind == :fixed_field && row.iform == 60 &&
+        row.node_value < 0 && iszero(row.sfreq) || return false
+    isempty(result.universal_machine_section_rows) || return false
+    terminals = result.synchronous_machine_terminal_voltage_rows
+    length(terminals) == 3 && all(terminal -> terminal.source_type == 59, terminals) ||
+        return false
+    definitions = filter(model -> model.parameter_kind == :definition,
+                         result.synchronous_machine_model_parameter_rows)
+    length(definitions) == 1 || return false
+    definition = only(definitions)
+    length(definition.positional_values) >= 3 &&
+        definition.positional_values[3] === 0.0 || return false
+    any(control -> control.source_type == 92 && control.name == row.node,
+        result.control_system_source_rows) || return false
+    return any(transfer -> transfer.machine_index == definition.machine_index &&
+                           transfer.coupling_kind == :machine_state_output &&
+                           transfer.variable_index == 13 && transfer.signal_name == row.node,
+               result.synchronous_machine_control_interface_rows)
+end
+
 function _direct_machine_product_source(result::DeckParseResult, device::DeckControlSystemDeviceRow)
     device.device_type == 67 && isempty(result.universal_machine_section_rows) &&
         length(result.synchronous_machine_terminal_voltage_rows) == 3 &&
@@ -3823,6 +3844,7 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                     any(control -> control.source_type in (11, 14, 23, 24, 90, 91, 93) && control.name == row.node,
                         result.control_system_source_rows) ||
                     any(control -> control.name == row.node, result.control_system_expression_rows) ||
+                    _named_direct_machine_field_angle_source(result, row) ||
                     any(control -> control.name == row.node && (
                             control.device_type in 50:66 ||
                             (control.device_type == 67 && length(control.parameter_values) == 3 &&
