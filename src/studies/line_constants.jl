@@ -3,6 +3,7 @@ module LineConstantsStudy
 using Printf
 
 using ..DeckParser:
+    DeckLineConstantsFrequencyCard,
     DeckLineConstantsPhysicalConductor,
     DeckParseResult,
     assert_deck_valid!,
@@ -40,6 +41,23 @@ function _overhead_line_conductor(row::DeckLineConstantsPhysicalConductor)
     )
 end
 
+function _line_constants_card_frequencies(card::DeckLineConstantsFrequencyCard)
+    iszero(card.frequency_decade_count) && return [card.frequency_hz]
+    if card.frequency_decade_count != 1 || card.points_per_decade <= 0 ||
+       card.punch_request != 0 || card.line_model_punch_request != 0 ||
+       card.modal_output_flag != 0 || card.transform_output_flag != 0 ||
+       any(!iszero, card.alternate_punch_flags) ||
+       card.historical_earth_layers !== nothing ||
+       !(card.frequency_hz > 0 && isfinite(10.0 * card.frequency_hz))
+        throw(ArgumentError(
+            "line constants scan requires one positive geometric decade without punch, modal, transform or alternate output",
+        ))
+    end
+    return cable_frequency_scan_loop_schedule(
+        card.frequency_hz, card.frequency_decade_count, card.points_per_decade,
+    ).frequencies_hz
+end
+
 function run_line_constants_study(parsed::DeckParseResult)
     assert_deck_valid!(parsed)
     physical_rows = deck_line_constants_physical_conductors(parsed)
@@ -51,14 +69,11 @@ function run_line_constants_study(parsed::DeckParseResult)
     conductors = OverheadLineConductor[
         _overhead_line_conductor(row) for row in physical_rows
     ]
-    overhead_cable = get(parsed.card_counts, :overhead_cable_constants_case, 0) > 0
-    frequencies_by_card = [
-        overhead_cable && card.frequency_decade_count > 0 ?
-            cable_frequency_scan_loop_schedule(
-                card.frequency_hz, card.frequency_decade_count, card.points_per_decade,
-            ).frequencies_hz : [card.frequency_hz]
-        for card in frequency_cards
-    ]
+    if any(card -> !iszero(card.frequency_decade_count), frequency_cards) &&
+       (length(frequency_cards) != 1 || !isempty(parsed.elements))
+        throw(ArgumentError("line constants scan requires a standalone study with one frequency card"))
+    end
+    frequencies_by_card = _line_constants_card_frequencies.(frequency_cards)
     results = OverheadLineConstants[
         overhead_line_constants(
             conductors,
