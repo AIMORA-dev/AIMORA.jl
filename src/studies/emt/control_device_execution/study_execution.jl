@@ -441,6 +441,23 @@ function _deck_uses_primary_mixed_nonlinear_runtime(
     return isempty(source_rows) || all(row -> abs(row.iform) in (11, 14), source_rows)
 end
 
+function _deck_uses_primary_gapless_zinc_oxide_runtime(parsed::DeckParser.DeckParseResult)
+    zinc_oxide = DeckParser.deck_zinc_oxide_nonlinear_rows(parsed)
+    initialization = DeckParser.deck_zinc_oxide_initialization_rows(parsed)
+    return length(zinc_oxide) == 1 && length(initialization) == 1 &&
+           only(zinc_oxide).source_kind != :copy_reference &&
+           only(initialization).gap_voltage <= 0.0 &&
+           isempty(DeckParser.deck_piecewise_nonlinear_inductor_rows(parsed)) &&
+           isempty(DeckParser.deck_nonlinear_resistance_rows(parsed)) &&
+           isempty(DeckParser.deck_triggered_timed_resistance_rows(parsed)) &&
+           isempty(DeckParser.deck_switching_nonlinear_resistor_rows(parsed)) &&
+           isempty(DeckParser.deck_hysteretic_inductor_rows(parsed)) &&
+           isempty(DeckParser.deck_arrester_nonlinear_rows(parsed)) &&
+           all(element -> element isa Union{ConductanceBranch,TheveninSource,CurrentInjection},
+               parsed.elements) &&
+           _deck_uses_primary_mixed_nonlinear_runtime(parsed)
+end
+
 function _deck_emt_execution_result(
     trace::DeckEMTTrace,
     parsed::DeckParser.DeckParseResult,
@@ -940,6 +957,15 @@ function prepare_emt_study(
             parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
         )
     end
+    primary_gapless_zinc_oxide =
+        initial_voltage_source == :none && initial_voltage_sample === nothing &&
+        saturated_transformer_intake === nothing && !coupled_lumped_sequence_history_enabled &&
+        source_signal_provider isa IdentitySourceSignalProvider &&
+        external_current_injection_provider === nothing && isempty(series_rlc_alterations) &&
+        _deck_uses_primary_gapless_zinc_oxide_runtime(parsed)
+    if primary_gapless_zinc_oxide
+        initial_voltage_sample = _deck_runtime_initial_voltage_sample(parsed, :zero)
+    end
     dynamic_network_runtime =
         distributed_transposed_line_runtime_enabled &&
         (
@@ -983,6 +1009,7 @@ function prepare_emt_study(
         steady_state_initial_sample_enabled =
             initial_voltage_source == :steady_state || infer_energized_inlet,
         supplied_initial_sample = initial_voltage_sample,
+        primary_gapless_zinc_oxide,
         saturated_transformer_intake = saturated_transformer_intake,
         saturated_transformer_nonlinear_current_enabled =
             saturated_transformer_intake !== nothing,
@@ -996,7 +1023,7 @@ function prepare_emt_study(
             _deck_uses_current_zero_switching(parsed),
         recorded_step_indices = runtime_recorded_step_indices,
         series_rlc_alterations = series_rlc_alterations,
-        store_step_updates = _deck_uses_dynamic_nonlinear_runtime(parsed) ||
+        store_step_updates = primary_gapless_zinc_oxide || _deck_uses_dynamic_nonlinear_runtime(parsed) ||
             hasproperty(initial_voltage_sample, :piecewise_inductor_dc_startup),
         source_signal_provider = source_signal_provider,
         over16_step_configs = external_current_injection_provider,
@@ -1632,6 +1659,9 @@ function evaluate_emt_study!(workspace::EMTStudyWorkspace)
     requested_trace =
         _deck_requested_electrical_trace(workspace.parsed, boundary_run.trace)
     if _deck_uses_dynamic_nonlinear_runtime(workspace.parsed) ||
+       (workspace.runtime.step_configs isa DynamicDeckStepConfigProvider &&
+        workspace.runtime.step_configs.nonlinear_current_config !== nothing &&
+        get(workspace.runtime.step_configs.nonlinear_current_config, :primary_gapless_zinc_oxide, false)) ||
        hasproperty(workspace.runtime.steady_state_initial_sample, :piecewise_inductor_dc_startup)
         requested_trace = _append_deck_nonlinear_outputs(
             requested_trace,

@@ -1584,6 +1584,14 @@ end
 function (provider::DynamicDeckStepConfigProvider{N,D,I,E,F,P,T,O,L,R})(
     context::EMTStepContext,
 ) where {N,D,I,E,F,P,T,O,L,R}
+    nonlinear_config = provider.nonlinear_current_config
+    if nonlinear_config !== nothing && get(nonlinear_config, :primary_gapless_zinc_oxide, false)
+        # Match the primary dense solve's source stamps and nonlinear operands.
+        return merge(
+            _deck_nonlinear_current_step_config(nonlinear_config, provider.timestep_state, context),
+            (dense_primary_nonlinear_compensation = true,),
+        )
+    end
     return merge(
         _deck_over16_step_config(
             provider.plan,
@@ -1810,6 +1818,7 @@ function _run_prepared_dynamic_deck!(
     runtime::PreparedDynamicDeckRuntime;
     collect_run_diagnostics::Bool=true,
 )
+    record_initial = runtime.context.step_index == 0 && runtime.steady_state_initial_sample !== nothing
     run = run_deck_emt_with_over16_boundary(
         runtime.context,
         runtime.timestep_state;
@@ -1832,7 +1841,10 @@ function _run_prepared_dynamic_deck!(
         runtime.step_configs isa DynamicDeckStepConfigProvider ?
         runtime.step_configs.nonlinear_current_config : nothing
     nonlinear_config === nothing && return run
-    return _with_nonlinear_reports(run, nonlinear_config)
+    return _with_nonlinear_reports(
+        run, nonlinear_config;
+        recorded_initial_sample = record_initial && get(nonlinear_config, :primary_gapless_zinc_oxide, false),
+    )
 end
 
 function _prepare_dynamic_deck_runtime(
@@ -1850,6 +1862,7 @@ function _prepare_dynamic_deck_runtime(
     coupled_lumped_sequence_history_enabled::Bool = false,
     steady_state_initial_sample_enabled::Bool = false,
     supplied_initial_sample = nothing,
+    primary_gapless_zinc_oxide::Bool = false,
     time_switch_event_delay_s::Float64 = 0.0,
     current_zero_switching::Bool = false,
     recorded_step_indices = nothing,
@@ -1945,6 +1958,16 @@ function _prepare_dynamic_deck_runtime(
         deck_nonlinear_current_config = merge(
             deck_nonlinear_current_config,
             (dense_primary_nonlinear_compensation = true,),
+        )
+    end
+    if primary_gapless_zinc_oxide
+        deck_nonlinear_current_config = merge(
+            deck_nonlinear_current_config,
+            (
+                primary_gapless_zinc_oxide = true,
+                accepted_voltage_values = fill(NaN, length(parsed.node_map)),
+                accepted_voltage_tolerance = 1.0e-12,
+            ),
         )
     end
     distributed_transposed_line_config =
