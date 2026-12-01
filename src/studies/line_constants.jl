@@ -59,6 +59,7 @@ function run_line_constants_study(parsed::DeckParseResult)
             earth_return_correction_tolerance = card.carson_correction_factor,
             segmented_shield_wires = card.alternate_punch_flags[4] > 0,
             historical_earth_layers = card.historical_earth_layers,
+            fixed_solid_skin_resistance = true,
         )
         for card in frequency_cards
     ]

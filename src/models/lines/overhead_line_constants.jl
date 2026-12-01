@@ -196,6 +196,22 @@ function _overhead_line_internal_impedance(
     )
 end
 
+function _overhead_line_solid_skin_resistance(
+    conductor::OverheadLineConductor, frequency_hz::Float64,
+)
+    resistance_per_m = conductor.resistance_ohm_per_mile / LINE_MILE_LENGTH_M
+    permeability = LINE_VACUUM_PERMEABILITY_H_PER_M * conductor.relative_permeability
+    # Substituting ρ = πa²Rdc into the solid-cylinder diffusion argument
+    # eliminates the radius. Rdc remains in Ω/m throughout the calculation.
+    argument = sqrt(ComplexF64(0.0, 2 * frequency_hz * permeability / resistance_per_m))
+    isfinite(argument) || throw(ArgumentError("nonfinite solid-wire diffusion argument"))
+    iszero(argument) && return resistance_per_m
+    scaled = abs(argument) > 10.0
+    i0 = _annular_bessel_i(0, argument, scaled)
+    i1 = _annular_bessel_i(1, argument, scaled)
+    return resistance_per_m * real((argument / (2 * i1)) * i0)
+end
+
 function _overhead_line_effective_radius(
     conductor::OverheadLineConductor,
     frequency_hz::Float64,
@@ -231,6 +247,7 @@ function _overhead_line_physical_impedance(
     earth_return_correction_applied::Bool,
     segmented_shield_wires::Bool,
     historical_earth_layers::Union{Nothing,HistoricalOverheadEarthLayers} = nothing,
+    fixed_solid_skin_resistance::Bool = false,
 )
     count = length(conductors)
     omega = 2.0 * pi * frequency_hz
@@ -264,9 +281,16 @@ function _overhead_line_physical_impedance(
         end
         value = if row == column
             effective_radius = _overhead_line_effective_radius(first, frequency_hz)
-            internal = first.reactance_specification == 4 ?
-                _overhead_line_internal_impedance(first, frequency_hz) :
+            internal = if first.reactance_specification == 4
+                _overhead_line_internal_impedance(first, frequency_hz)
+            elseif fixed_solid_skin_resistance && first.reactance_specification in (0, 1) &&
+                   first.skin_depth_parameter == 0.5 && first.resistance_ohm_per_mile > 0.0
+                # Fixed reactance cards specify X through GMR. Only the real
+                # skin-effect term contributes alongside that supplied X.
+                ComplexF64(_overhead_line_solid_skin_resistance(first, frequency_hz))
+            else
                 ComplexF64(first.resistance_ohm_per_mile / LINE_MILE_LENGTH_M)
+            end
             internal +
             ComplexF64(0.0, air_scale * log(height_sum / effective_radius)) + earth
         else
@@ -425,6 +449,7 @@ function overhead_line_constants(
     earth_return_correction_tolerance::Real = 1.0e-6,
     segmented_shield_wires::Bool = false,
     historical_earth_layers::Union{Nothing,HistoricalOverheadEarthLayers} = nothing,
+    fixed_solid_skin_resistance::Bool = false,
 )
     isempty(conductors) &&
         throw(ArgumentError("overhead line requires physical conductors"))
@@ -458,6 +483,7 @@ function overhead_line_constants(
         correction_applied,
         segmented_shield_wires,
         historical_earth_layers,
+        fixed_solid_skin_resistance,
     )
     phase_capacitance, phase_impedance = _overhead_line_phase_matrices(
         conductor_rows,
