@@ -1394,7 +1394,7 @@ function _parse_deck_records(
             end
             continue
         end
-        parse_deck_card!(result, tokens, line_no)
+        parse_deck_card!(result, line, tokens, line_no)
         study_option_request_kind(tokens) == :fixed_source_declaration &&
             (fixed_source_load_flow_requested = true)
         active_section = next_deck_section(active_section, tokens)
@@ -1890,6 +1890,19 @@ function fixed_card_section_marker(tokens)
     isempty(tokens) && return nothing
     normalized_deck_token(tokens[1]) == "blank" || return nothing
     length(tokens) == 1 && return (kind = :fixed_card_case_terminator, next_section = nothing)
+    # DATAIN passes an empty image for these annotated blanks. OVER44
+    # consumes them within LINE CONSTANTS before returning to JMARTI SETUP.
+    if length(tokens) == 11 && deck_phrase_match(tokens[2:3], ("card", "ending")) &&
+       deck_phrase_match(tokens[5:end], ("cards", "of", "imbedded", "\"line", "constants\"", "data", "case"))
+        kind = normalized_deck_token(tokens[4])
+        kind == "conductor" &&
+            return (kind = :fixed_card_conductor_section_end, next_section = :line_constants_frequency)
+        kind == "frequency" &&
+            return (kind = :fixed_card_frequency_section_end, next_section = :line_constants_conductor)
+    elseif length(tokens) == 8 &&
+           deck_phrase_match(tokens[2:end], ("card", "ending", "imbedded", "\"line", "constants\"", "data", "case"))
+        return (kind = :fixed_card_line_constants_section_end, next_section = nothing)
+    end
     all_tail = Set(normalized_deck_token(token) for token in tokens[2:end])
     if ("terminating" in all_tail || "ending" in all_tail) && "case" in all_tail
         return (kind = :fixed_card_case_terminator, next_section = nothing)

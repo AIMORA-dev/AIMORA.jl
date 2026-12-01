@@ -578,7 +578,17 @@ function request_integer_values(values::AbstractVector{<:Real}, count::Int)
     return Int[trunc(Int, values[index]) for index in 1:count]
 end
 
-function diagnostic_code_values!(result::DeckParseResult, tokens, line_no::Int)
+function diagnostic_code_values!(result::DeckParseResult, line::AbstractString, tokens, line_no::Int)
+    image = fixed_image(line)
+    if uppercase(fixed_field(image, 1, 20)) == "DIAGNOSTIC"
+        codes = Int[]
+        for col in 21:2:79
+            value = fixed_int_or_default!(result, image, line_no, col, col + 1, "diagnostic code", 0)
+            value === nothing && return nothing
+            push!(codes, value)
+        end
+        return codes
+    end
     payload = join(String.(tokens[2:end]), "")
     if isempty(payload)
         add_issue!(
@@ -620,7 +630,7 @@ function automatic_branch_naming_value(result::DeckParseResult)
     return isodd(prior_count) ? 0 : 1
 end
 
-function parse_study_option_request!(result::DeckParseResult, tokens, line_no::Int)
+function parse_study_option_request!(result::DeckParseResult, line::AbstractString, tokens, line_no::Int)
     request_kind = study_option_request_kind(tokens)
     if request_kind === nothing
         add_issue!(
@@ -652,7 +662,7 @@ function parse_study_option_request!(result::DeckParseResult, tokens, line_no::I
         numeric_values = values[1:3]
         integer_values = request_integer_values(values[4:4], 1)
     elseif request_kind == :diagnostic_codes
-        codes = diagnostic_code_values!(result, tokens, line_no)
+        codes = diagnostic_code_values!(result, line, tokens, line_no)
         codes === nothing && return result
         integer_values = codes
     elseif request_kind == :user_identification

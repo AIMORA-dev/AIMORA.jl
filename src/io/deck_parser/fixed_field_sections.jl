@@ -2011,7 +2011,7 @@ const BPA_BLANK_SECTION_KINDS = Dict(
     "synchronous_machine" => :blank_synchronous_machine,
 )
 
-function parse_deck_card!(result::DeckParseResult, tokens::Vector{SubString{String}},
+function parse_deck_card!(result::DeckParseResult, line::AbstractString, tokens::Vector{SubString{String}},
                           line_no::Int)
     card = normalized_deck_token(tokens[1])
     if card in ("begin", "end", "section") || end_last_data_case_card(tokens)
@@ -2035,7 +2035,7 @@ function parse_deck_card!(result::DeckParseResult, tokens::Vector{SubString{Stri
     elseif simulation_control_request_card(tokens)
         parse_simulation_control_request!(result, tokens, line_no)
     elseif study_option_request_card(tokens)
-        parse_study_option_request!(result, tokens, line_no)
+        parse_study_option_request!(result, line, tokens, line_no)
     elseif card == "blank"
         parse_blank_control_card!(result, tokens, line_no)
     elseif card in ("branch", "bpa_branch")
