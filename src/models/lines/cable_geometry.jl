@@ -1586,6 +1586,30 @@ function _line_skin_effect_bessel_i0_i1_k0_k1(x::ComplexF64, scaled::Bool)
     return ComplexF64(i0), ComplexF64(i1), ComplexF64(k0), ComplexF64(k1)
 end
 
+function _thin_annular_surface_ratio(
+    relative_wall::Float64,
+    diffusion_span_squared::ComplexF64,
+)
+    denominator_term = 1.0 + 0.0im
+    numerator_term = 0.0 + 0.0im
+    previous_numerator_term = 1.0 + 0.0im
+    denominator = numerator = 1.0 + 0.0im
+
+    # In the normalized wall coordinate t, D'=N-r*D/(1+r*t) and N'=δ²*D,
+    # with D(0)=0 and N(0)=1. Evaluate their series at the outer wall, t=1.
+    for k in 1:20
+        next_denominator_term =
+            (numerator_term + relative_wall * previous_numerator_term) / (k + 1) -
+            relative_wall * denominator_term
+        next_numerator_term = diffusion_span_squared * denominator_term / (k + 1)
+        denominator += next_denominator_term
+        numerator += next_numerator_term
+        denominator_term = next_denominator_term
+        previous_numerator_term, numerator_term = numerator_term, next_numerator_term
+    end
+    return numerator / denominator
+end
+
 function cable_skin_effect_internal_impedance(
     inner_diffusion_factor::Real,
     outer_diffusion_factor::Real,
@@ -1596,8 +1620,8 @@ function cable_skin_effect_internal_impedance(
 )
     inner = _checked_line_nonnegative(inner_diffusion_factor, "skin-effect inner diffusion factor")
     outer = _checked_line_positive(outer_diffusion_factor, "skin-effect outer diffusion factor")
-    inner <= outer ||
-        throw(ArgumentError("skin-effect inner diffusion factor must not exceed the outer factor"))
+    inner < outer ||
+        throw(ArgumentError("skin-effect inner diffusion factor must be less than the outer factor"))
     permeability_ratio =
         _checked_line_positive(relative_permeability, "skin-effect relative_permeability")
     frequency = _checked_line_positive(frequency_hz, "skin-effect frequency_hz")
@@ -1610,6 +1634,12 @@ function cable_skin_effect_internal_impedance(
     sjw = sqrt(cjw)
     u2p = LINE_VACUUM_PERMEABILITY_H_PER_M / (2.0 * pi)
     x2 = ComplexF64(outer) * sjw
+    wall = outer - inner
+    if wall <= inner / 99 && wall * abs(sjw) <= 0.25
+        # Factor jω/(x₂ δ) as a real value to retain a small inductive component.
+        ratio = _thin_annular_surface_ratio(wall / inner, (wall * wall) * cjw)
+        return (u2p * permeability_ratio / (outer * wall)) * ratio
+    end
     small_inner_threshold = 0.5 * tolerance / 1000.0 * 1.0e-3 / 100.0
     if inner < small_inner_threshold
         i0, i1, _, _ = _line_skin_effect_bessel_i0_i1_k0_k1(x2, true)
