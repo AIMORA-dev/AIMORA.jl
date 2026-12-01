@@ -1485,6 +1485,29 @@ function parse_synchronous_machine_model_parameter!(
         values === nothing && return true
         positional_values = synchronous_machine_model_positional_values(line, parameter_kind)
     end
+    if parameter_kind == :definition && state.input_family == :universal_machine_section &&
+       iszero(coalesce(first(positional_values), 0.0))
+        image = fixed_image(line)
+        if !isempty(fixed_field(image, 17, 30))
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "alternate rotor mass count requires blank columns 17–30",
+            ))
+            return true
+        end
+        alternate_count = fixed_float_or_default!(
+            result, image, line_no, 11, 16, "alternate rotor mass count", 0.0,
+        )
+        alternate_count === nothing && return true
+        if !(isinteger(alternate_count) && 0 < alternate_count < typemax(Int))
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "alternate rotor mass count must be a positive integer",
+            ))
+            return true
+        end
+        positional_values[1] = alternate_count
+        # The F6.0 count occupies the first part of the participation field.
+        positional_values[5] = missing
+    end
     push!(
         result.synchronous_machine_model_parameter_rows,
         DeckSynchronousMachineModelParameterRow(
@@ -1497,7 +1520,9 @@ function parse_synchronous_machine_model_parameter!(
         ),
     )
     if parameter_kind == :definition && !isempty(values)
-        expected_mass_count = round(Int, values[1])
+        declared_count = state.input_family == :universal_machine_section ?
+            coalesce(first(positional_values), values[1]) : values[1]
+        expected_mass_count = round(Int, declared_count)
         if expected_mass_count <= 0
             add_issue!(
                 result.validation,
