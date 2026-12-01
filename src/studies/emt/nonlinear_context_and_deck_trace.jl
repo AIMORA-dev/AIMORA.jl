@@ -835,7 +835,7 @@ end
 
 const _REPORTED_NONLINEAR_BRANCH_TYPES = (921, 922, 923, 94, -96, -97)
 
-function _nonlinear_branch_report(run, config::NamedTuple)
+function _nonlinear_branch_report(run, config::NamedTuple; recorded_initial_sample::Bool=false)
     types = Int.(get(config, :nonlinear_types, Int[]))
     indices = findall(type -> type in _REPORTED_NONLINEAR_BRANCH_TYPES, types)
     count = length(types)
@@ -845,14 +845,31 @@ function _nonlinear_branch_report(run, config::NamedTuple)
     from_nodes = Int.(get(config, :nonlinear_from_nodes, Int[]))
     to_nodes = abs.(Int.(get(config, :nonlinear_to_nodes, Int[])))
     node_mapping = Int.(get(config, :deck_to_runtime_node_indices, Int[]))
-    steps = length(run.over16_updates)
+    initial_column = findfirst(iszero, run.trace.time_s)
+    seeded_gapless_initial_row =
+        recorded_initial_sample && initial_column !== nothing &&
+        all(==(921), types) &&
+        all(==(config.fltinf), config.initial_stored_voltage_values)
+    initial_rows = Int(seeded_gapless_initial_row)
+    steps = length(run.over16_updates) + initial_rows
     times = zeros(Float64, steps)
     voltages = zeros(Float64, length(indices), steps)
     currents = zeros(Float64, length(indices), steps)
     fluxes = fill(NaN, length(indices), steps)
     segments = zeros(Int, length(indices), steps)
     hysteretic_harmonic_startup = get(config, :hysteretic_harmonic_startup, false)
-    for (step, update) in enumerate(run.over16_updates)
+    if seeded_gapless_initial_row
+        reference_voltage = zeros(Float64, Int(config.nonlinear_required_node_count))
+        reference_voltage[node_mapping] .= view(run.trace.voltage_pu, :, initial_column)
+        for (position, nonlinear_index) in enumerate(indices)
+            voltages[position, 1] = reference_voltage[from_nodes[nonlinear_index]] -
+                                    reference_voltage[to_nodes[nonlinear_index]]
+            currents[position, 1] = config.initial_current_segment_values[nonlinear_index]
+            segments[position, 1] = config.initial_table_index_values[nonlinear_index]
+        end
+    end
+    for (update_index, update) in enumerate(run.over16_updates)
+        step = update_index + initial_rows
         times[step] = Float64(update.t_s)
         result = update.over16_update.nonlinear_current_result
         result === nothing && throw(ArgumentError(
@@ -990,7 +1007,7 @@ function _append_nonlinear_report_outputs(trace::DeckEMTTrace, report)
     )
 end
 
-function _with_nonlinear_reports(run, nonlinear_config::NamedTuple)
+function _with_nonlinear_reports(run, nonlinear_config::NamedTuple; recorded_initial_sample::Bool=false)
     reports = NamedTuple()
     types = Int.(get(nonlinear_config, :nonlinear_types, Int[]))
     if any(==(SWITCHING_NONLINEAR_RESISTOR_TYPE), types)
@@ -1030,7 +1047,10 @@ function _with_nonlinear_reports(run, nonlinear_config::NamedTuple)
     if any(type -> type in _REPORTED_NONLINEAR_BRANCH_TYPES, types)
         reports = merge(
             reports,
-            (nonlinear_branch_report = _nonlinear_branch_report(run, nonlinear_config),),
+            (
+                nonlinear_branch_report =
+                    _nonlinear_branch_report(run, nonlinear_config; recorded_initial_sample),
+            ),
         )
     end
     if !isempty(get(nonlinear_config, :safety_shunt_resistor_names, Symbol[]))
@@ -1190,7 +1210,9 @@ function _run_primary_nonlinear_deck(
             init = 0,
         ),
     )
-    return _with_nonlinear_reports(run, nonlinear_current_config)
+    return _with_nonlinear_reports(
+        run, nonlinear_current_config; recorded_initial_sample = !includes_inductive_state,
+    )
 end
 
 function _ensure_float_vector_length!(values::Vector{Float64}, count::Int)
