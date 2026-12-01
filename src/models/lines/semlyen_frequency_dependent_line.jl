@@ -545,7 +545,8 @@ of the reduced tail are unchanged.
 function pole_residue_transfer_for_timestep(
     response::PoleResidueTransfer,
     timestep_s::Real,
-    minimum_pole_step::Real,
+    minimum_pole_step::Real;
+    preserve_pole_order::Bool=false,
 )
     timestep = Float64(timestep_s)
     threshold = Float64(minimum_pole_step)
@@ -560,7 +561,7 @@ function pole_residue_transfer_for_timestep(
     if term_count < 3
         return PoleResidueReductionResult(response, term_count, threshold, false, 0.0, 0.0)
     end
-    issorted(response.poles) || throw(ArgumentError(
+    (preserve_pole_order || issorted(response.poles)) || throw(ArgumentError(
         "pole-residue reduction requires poles in ascending order",
     ))
     effective_threshold = max(threshold, 1.0)

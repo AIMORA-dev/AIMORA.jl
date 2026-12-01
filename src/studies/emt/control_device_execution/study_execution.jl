@@ -266,6 +266,29 @@ function _deck_bpa_initial_sample(
     initial_voltage_source::Symbol,
     saturated_transformer_intake = nothing,
 )
+    marti_lines = filter(element -> element isa HistoricalMartiLine, parsed.elements)
+    if !isempty(marti_lines)
+        initial_voltage_source == :none || throw(ArgumentError(
+            "historical JMARTI uses its fixed-card source startup convention",
+        ))
+        length(marti_lines) == 1 &&
+            all(element -> element isa Union{HistoricalMartiLine,ConductanceBranch,TheveninSource}, parsed.elements) &&
+            isempty(parsed.over5_switch_rows) &&
+            isempty(parsed.sampled_frequency_line_rows) &&
+            isempty(parsed.rational_frequency_line_groups) &&
+            isempty(parsed.semlyen_line_groups) ||
+            throw(ArgumentError("historical JMARTI supports one fixed line with memoryless loads and sources"))
+        sources = parsed.over5a_source_rows
+        length(sources) == 3 && first(sources).sfreq > 0.0 &&
+            sort!(getfield.(sources, :node_value)) == sort(only(marti_lines).line.from_nodes) &&
+            all(row -> row.iform == 14 && row.sfreq == first(sources).sfreq, sources) ||
+            throw(ArgumentError("historical JMARTI requires one fixed Type 14 source per sending node at one frequency"))
+        all(row -> row.tstart == 0.0, sources) && return _deck_zero_initial_voltage_sample(parsed)
+        all(row -> row.tstart < 0.0, sources) ||
+            throw(ArgumentError("historical JMARTI sources must share cold or harmonic startup"))
+        sample = deck_steady_state_voltage_phasors(parsed)
+        return merge(sample, (exact_discrete_histories = true,))
+    end
     time_horizon == :deck && initial_voltage_source == :none || return nothing
     if length(parsed.sampled_frequency_line_rows) == 1 &&
        any(row -> DeckParser._deck_sampled_line_pi_startup(

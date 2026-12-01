@@ -7,10 +7,10 @@ mutable struct RationalLineModeCardBuilder
     to_node_index::Int
     mode_index::Int
     pole_reduction_threshold::Float64
-    characteristic_impedance_order::Int
-    characteristic_impedance_infinity_ohm::Float64
-    characteristic_impedance_residues::Vector{Float64}
-    characteristic_impedance_poles::Vector{Float64}
+    characteristic_order::Int
+    characteristic_direct_term::Float64
+    characteristic_residues::Vector{Float64}
+    characteristic_poles::Vector{Float64}
     propagation_order::Int
     travel_time_s::Float64
     propagation_residues::Vector{Float64}
@@ -19,7 +19,9 @@ end
 
 mutable struct RationalLineCardParseState
     phase_count::Int
+    model_kind::Int
     modes::Vector{DeckRationalLineModeRow}
+    marti_modes::Vector{DeckSemlyenModeRow}
     current_mode::Union{Nothing,RationalLineModeCardBuilder}
     stage::Symbol
     transform_row::Int
@@ -45,7 +47,8 @@ function rational_frequency_line_header_card(
     model_kind = _rational_line_fixed_integer(image, 53, 54)
     phase_count = _rational_line_fixed_integer(image, 55, 56)
     mode_type !== nothing && mode_type < 0 || return false
-    model_kind == -2 || return false
+    (model_kind == -2 || (model_kind == -4 && phase_count !== nothing && phase_count > 0)) ||
+        return false
     return !require_phase_count ||
         (mode_type == -1 && phase_count !== nothing && phase_count > 0)
 end
@@ -56,10 +59,17 @@ function _rational_line_mode_builder!(
     line_no::Int,
     phase_count::Int,
     expected_mode::Int,
+    model_kind::Int,
 )
     rational_frequency_line_header_card(line; require_phase_count = false) ||
         throw(ArgumentError("expected a rational frequency-dependent line mode header"))
     image = rpad(String(line), 80)
+    _rational_line_fixed_integer(image, 53, 54) == model_kind ||
+        throw(ArgumentError("rational line modes mix incompatible header types"))
+    if model_kind == -4
+        _rational_line_fixed_integer(image, 57, 58) == 1 ||
+            throw(ArgumentError("historical JMARTI requires the constant real transformation card form"))
+    end
     mode_index = -something(_rational_line_fixed_integer(image, 1, 2), 0)
     mode_index == expected_mode || throw(ArgumentError(
         "rational frequency-dependent line modes must be ordered 1:$phase_count",
@@ -108,13 +118,19 @@ function start_rational_frequency_line_parse!(
         1 <= phase_count <= 18 || throw(ArgumentError(
             "rational frequency-dependent line phase count must be in 1:18",
         ))
-        builder = _rational_line_mode_builder!(result, image, line_no, phase_count, 1)
+        kind = _rational_line_fixed_integer(image, 53, 54)
+        kind == -4 && phase_count != 3 && throw(ArgumentError(
+            "historical JMARTI currently requires three active phases",
+        ))
+        builder = _rational_line_mode_builder!(result, image, line_no, phase_count, 1, kind)
         record_card!(result, :marti_frequency_dependent_line_header)
         return RationalLineCardParseState(
             phase_count,
+            kind,
             DeckRationalLineModeRow[],
+            DeckSemlyenModeRow[],
             builder,
-            :characteristic_impedance_header,
+            :characteristic_header,
             1,
             Float64[],
             Float64[],
@@ -160,10 +176,10 @@ function _finish_rational_line_mode!(
     state::RationalLineCardParseState,
 )
     builder = something(state.current_mode)
-    impedance_cards = PoleResidueTransfer(
-        builder.characteristic_impedance_infinity_ohm,
-        builder.characteristic_impedance_residues,
-        builder.characteristic_impedance_poles,
+    characteristic_cards = PoleResidueTransfer(
+        builder.characteristic_direct_term,
+        builder.characteristic_residues,
+        builder.characteristic_poles,
     )
     propagation_cards = PoleResidueTransfer(
         0.0,
@@ -171,18 +187,43 @@ function _finish_rational_line_mode!(
         builder.propagation_poles,
     )
     timestep_s = deck_fixed_time_horizon_options(result).dt_s
-    impedance_reduction = pole_residue_transfer_for_timestep(
-        impedance_cards,
+    if state.model_kind == -4
+        builder.travel_time_s > timestep_s ||
+            throw(ArgumentError("historical JMARTI travel time must exceed the timestep"))
+        for table in (characteristic_cards, propagation_cards)
+            all(<(1.0e14), table.poles) && all(residue -> abs(residue) < 1.0e13, table.residues) ||
+                throw(ArgumentError("historical JMARTI complex pole encodings are unsupported"))
+        end
+    end
+    characteristic_reduction = pole_residue_transfer_for_timestep(
+        characteristic_cards,
         timestep_s,
-        builder.pole_reduction_threshold,
+        builder.pole_reduction_threshold;
+        preserve_pole_order = state.model_kind == -4,
     )
     propagation_reduction = pole_residue_transfer_for_timestep(
         propagation_cards,
         timestep_s,
-        builder.pole_reduction_threshold,
+        builder.pole_reduction_threshold;
+        preserve_pole_order = state.model_kind == -4,
     )
+    if state.model_kind == -4
+        parameters = historical_marti_mode_parameters(
+            characteristic_reduction.response, propagation_reduction.response,
+            builder.travel_time_s, _deck_nominal_steady_state_frequency_hz(result),
+        )
+        push!(state.marti_modes, DeckSemlyenModeRow(
+            builder.header_line_no, copy(builder.detail_line_numbers),
+            builder.from_node, builder.to_node, builder.from_node_index, builder.to_node_index,
+            builder.mode_index, parameters,
+        ))
+        state.current_mode = nothing
+        state.stage = length(state.marti_modes) == state.phase_count ? :marti_transform_header : :mode_header
+        record_card!(result, :historical_marti_line_mode)
+        return state
+    end
     conversion = rational_frequency_dependent_mode_parameters(
-        impedance_reduction.response,
+        characteristic_reduction.response,
         propagation_reduction.response,
         builder.travel_time_s,
         _deck_nominal_steady_state_frequency_hz(result),
@@ -198,7 +239,7 @@ function _finish_rational_line_mode!(
             builder.to_node_index,
             builder.mode_index,
             conversion,
-            impedance_reduction,
+            characteristic_reduction,
             propagation_reduction,
         ),
     )
@@ -284,6 +325,42 @@ function _parse_rational_line_transform!(
     return state
 end
 
+function _parse_historical_marti_transform!(result, state, line, line_no)
+    push!(state.transform_line_numbers, line_no)
+    if state.stage == :marti_transform_header
+        order, value = _rational_line_order_and_value(line, "JMARTI transform")
+        order == 1 || throw(ArgumentError("historical JMARTI transform entries must be constant"))
+        push!(state.transform_real_values, value)
+        state.stage = :marti_transform_residue
+    elseif state.stage == :marti_transform_residue
+        values = _semlyen_numeric_values(line)
+        values == [0.0] || throw(ArgumentError("historical JMARTI transform residues must be zero"))
+        state.stage = :marti_transform_pole
+    else
+        values = _semlyen_numeric_values(line)
+        length(values) == 1 && isfinite(only(values)) && only(values) > 0 ||
+            throw(ArgumentError("invalid historical JMARTI transform pole"))
+        if length(state.transform_real_values) == state.phase_count^2
+            from_nodes = getfield.(state.marti_modes, :from_node_index)
+            to_nodes = getfield.(state.marti_modes, :to_node_index)
+            all(>(0), vcat(from_nodes, to_nodes)) && allunique(vcat(from_nodes, to_nodes)) ||
+                throw(ArgumentError("historical JMARTI requires six distinct active terminals"))
+            transform = reshape(copy(state.transform_real_values), state.phase_count, state.phase_count)
+            model = historical_marti_line(
+                from_nodes, to_nodes, getfield.(state.marti_modes, :parameters),
+                transform, deck_fixed_time_horizon_options(result).dt_s,
+            )
+            record_card!(result, :historical_marti_line_group)
+            push!(result.elements, model)
+            push!(result.element_line_numbers, first(state.marti_modes).header_line_no)
+            push!(result.element_names, Symbol("historical_marti_", result.card_counts[:historical_marti_line_group]))
+            return nothing
+        end
+        state.stage = :marti_transform_header
+    end
+    return state
+end
+
 function parse_rational_frequency_line_card!(
     result::DeckParseResult,
     state::RationalLineCardParseState,
@@ -292,44 +369,48 @@ function parse_rational_frequency_line_card!(
 )
     try
         if state.stage == :mode_header
-            next_mode = length(state.modes) + 1
+            next_mode = length(state.modes) + length(state.marti_modes) + 1
             state.current_mode = _rational_line_mode_builder!(
                 result,
                 line,
                 line_no,
                 state.phase_count,
                 next_mode,
+                state.model_kind,
             )
-            state.stage = :characteristic_impedance_header
+            state.stage = :characteristic_header
             record_card!(result, :marti_frequency_dependent_line_header)
             return state
         elseif state.stage in (:transform_real, :transform_imaginary)
             return _parse_rational_line_transform!(result, state, line, line_no)
+        elseif state.stage in (:marti_transform_header, :marti_transform_residue, :marti_transform_pole)
+            return _parse_historical_marti_transform!(result, state, line, line_no)
         end
 
         builder = something(state.current_mode)
         push!(builder.detail_line_numbers, line_no)
-        if state.stage == :characteristic_impedance_header
+        characteristic = state.model_kind == -4 ? "characteristic admittance" : "characteristic impedance"
+        if state.stage == :characteristic_header
             order, infinity_value = _rational_line_order_and_value(
                 line,
-                "characteristic impedance",
+                characteristic,
             )
-            builder.characteristic_impedance_order = order
-            builder.characteristic_impedance_infinity_ohm = infinity_value
-            state.stage = order == 0 ? :propagation_header : :characteristic_impedance_residues
-        elseif state.stage == :characteristic_impedance_residues
+            builder.characteristic_order = order
+            builder.characteristic_direct_term = infinity_value
+            state.stage = order == 0 ? :propagation_header : :characteristic_residues
+        elseif state.stage == :characteristic_residues
             _append_exact_rational_values!(
-                builder.characteristic_impedance_residues,
+                builder.characteristic_residues,
                 line,
-                builder.characteristic_impedance_order,
-                "characteristic-impedance residue",
-            ) && (state.stage = :characteristic_impedance_poles)
-        elseif state.stage == :characteristic_impedance_poles
+                builder.characteristic_order,
+                "$characteristic residue",
+            ) && (state.stage = :characteristic_poles)
+        elseif state.stage == :characteristic_poles
             _append_exact_rational_values!(
-                builder.characteristic_impedance_poles,
+                builder.characteristic_poles,
                 line,
-                builder.characteristic_impedance_order,
-                "characteristic-impedance pole",
+                builder.characteristic_order,
+                "$characteristic pole",
             ) && (state.stage = :propagation_header)
         elseif state.stage == :propagation_header
             order, delay = _rational_line_order_and_value(line, "propagation")

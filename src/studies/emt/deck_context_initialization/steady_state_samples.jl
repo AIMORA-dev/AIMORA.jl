@@ -368,6 +368,9 @@ function _stamp_semlyen_line_steady_state_admittance!(
     lines = vcat(
         DeckParser.deck_semlyen_line_elements(parsed, options.dt_s),
         DeckParser.deck_rational_frequency_line_elements(parsed, options.dt_s),
+        SemlyenFrequencyDependentLine[
+            element.line for element in parsed.elements if element isa HistoricalMartiLine
+        ],
     )
     for line in lines
         frequency_hz = _steady_state_terminal_frequency_hz(

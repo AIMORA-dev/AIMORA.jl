@@ -488,6 +488,12 @@ function _seed_steady_state_network_state!(
            hasproperty(sample, :node_voltage_phasors)
             _seed_complex_modal_line_steady_state!(element, sample, frequency_hz)
             continue
+        elseif element isa HistoricalMartiLine && has_phasors
+            line = element.line
+            from = [_steady_state_node_voltage_phasor(sample, node) for node in line.from_nodes]
+            to = [_steady_state_node_voltage_phasor(sample, node) for node in line.to_nodes]
+            initialize_historical_marti_steady_state!(element, from, to, frequency_hz)
+            continue
         elseif element isa SemlyenFrequencyDependentLine &&
            hasproperty(sample, :node_voltage_phasors)
             _seed_semlyen_line_steady_state!(element, sample, frequency_hz)

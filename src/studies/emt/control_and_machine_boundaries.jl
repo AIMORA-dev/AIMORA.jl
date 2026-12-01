@@ -1491,7 +1491,10 @@ function initialize_step_context(
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
 )
     DeckParser.assert_deck_valid!(parsed)
-    elements = Any[parsed.elements...]
+    elements = Any[
+        element isa HistoricalMartiLine ? deepcopy(element) : element
+        for element in parsed.elements
+    ]
     element_names = copy(parsed.element_names)
     sampled_frequency_lines =
         DeckParser.deck_sampled_frequency_line_elements(parsed, dt_s)
