@@ -1443,6 +1443,38 @@ function parse_synchronous_machine_model_parameter!(
             push!(positional_values, value)
         end
         values = collect(skipmissing(positional_values))
+    elseif state.input_family == :universal_machine_section &&
+           parameter_kind in (:electrical_reactance, :electrical_time_constant) &&
+           length(rstrip(line)) <= 80 &&
+           any(token -> tryparse_deck_float(token) === nothing, tokens)
+        # A full E10.6 field can touch its neighbor without a separator.
+        image = fixed_image(line)
+        field_count = parameter_kind == :electrical_reactance ? 8 : 7
+        positional_values = Union{Missing,Float64}[]
+        for index in 1:field_count
+            first_col, last_col = 10 * index - 9, 10 * index
+            if isempty(fixed_field(image, first_col, last_col))
+                push!(positional_values, missing)
+                continue
+            end
+            value = fixed_float_or_default!(
+                result, image, line_no, first_col, last_col, String(parameter_kind), 0.0;
+                implied_decimal_places = 6,
+            )
+            value === nothing && return true
+            push!(positional_values, value)
+        end
+        values = collect(skipmissing(positional_values))
+        if field_count == 7 && !isempty(fixed_field(image, 71, 80))
+            selector = fixed_int_or_default!(result, image, line_no, 71, 80, "NETRUM", 0)
+            selector === nothing && return true
+            if !iszero(selector)
+                add_issue!(result.validation, invalid_value(
+                    "line $line_no", "packed detailed machine cards require NETRUM=0",
+                ))
+                return true
+            end
+        end
     else
         values = synchronous_machine_numeric_values!(
             result,
