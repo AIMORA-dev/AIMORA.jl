@@ -69,11 +69,18 @@ function run_line_constants_study(parsed::DeckParseResult)
     conductors = OverheadLineConductor[
         _overhead_line_conductor(row) for row in physical_rows
     ]
-    if any(card -> !iszero(card.frequency_decade_count), frequency_cards) &&
-       (length(frequency_cards) != 1 || !isempty(parsed.elements))
+    # Extracted fitting setup cards retain their three declared sample frequencies.
+    # Their scan controls belong to the separate fitting setup owner.
+    embedded = any(parsed.control_cards) do card
+        card.kind === :fixed_card_line_constants_section_end &&
+            any(token -> lowercase(token) == "imbedded", card.tokens)
+    end
+    has_scan = !embedded && any(card -> !iszero(card.frequency_decade_count), frequency_cards)
+    if has_scan && (length(frequency_cards) != 1 || !isempty(parsed.elements))
         throw(ArgumentError("line constants scan requires a standalone study with one frequency card"))
     end
-    frequencies_by_card = _line_constants_card_frequencies.(frequency_cards)
+    frequencies_by_card = has_scan ? _line_constants_card_frequencies.(frequency_cards) :
+        [[card.frequency_hz] for card in frequency_cards]
     results = OverheadLineConstants[
         overhead_line_constants(
             conductors,
