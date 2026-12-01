@@ -20,6 +20,7 @@ end
 mutable struct RationalLineCardParseState
     phase_count::Int
     model_kind::Int
+    historical_marti_real_projection::Bool
     modes::Vector{DeckRationalLineModeRow}
     marti_modes::Vector{DeckSemlyenModeRow}
     current_mode::Union{Nothing,RationalLineModeCardBuilder}
@@ -110,7 +111,8 @@ end
 function start_rational_frequency_line_parse!(
     result::DeckParseResult,
     line::AbstractString,
-    line_no::Int,
+    line_no::Int;
+    historical_marti_real_projection::Bool=false,
 )
     try
         image = rpad(String(line), 80)
@@ -127,6 +129,7 @@ function start_rational_frequency_line_parse!(
         return RationalLineCardParseState(
             phase_count,
             kind,
+            historical_marti_real_projection,
             DeckRationalLineModeRow[],
             DeckSemlyenModeRow[],
             builder,
@@ -171,6 +174,38 @@ function _append_exact_rational_values!(
     return length(destination) == expected_count
 end
 
+_historical_marti_has_marked_pair(table) =
+    any(>=(1.0e14), table.poles) || any(residue -> abs(residue) >= 1.0e13, table.residues)
+
+function _historical_marti_projected_pair(state, builder, characteristic, propagation)
+    state.historical_marti_real_projection || throw(ArgumentError(
+        "historical JMARTI complex pole encodings are unsupported without explicit real-projection replay",
+    ))
+    _historical_marti_has_marked_pair(characteristic) && throw(ArgumentError(
+        "historical JMARTI real-projection replay requires real characteristic-admittance poles",
+    ))
+    builder.pole_reduction_threshold == 0.0 || throw(ArgumentError(
+        "historical JMARTI real-projection replay requires PDT0=0 in the marked propagation mode",
+    ))
+    # The source compares stored residues and poles to widened default REAL
+    # literals. The encoded pair occupies two leading slots in the admitted form.
+    residues, poles = propagation.residues, propagation.poles
+    marker = Float64(1.0f13)
+    length(poles) >= 2 && all(>=(Float64(1.0f14)), view(poles, 1:2)) &&
+        all(residue -> abs(residue) >= marker, view(residues, 1:2)) &&
+        !_historical_marti_has_marked_pair((
+            poles=view(poles, 3:length(poles)), residues=view(residues, 3:length(residues)),
+        )) || throw(ArgumentError(
+            "historical JMARTI real-projection replay requires one leading marked A1 pair",
+        ))
+    scale = Float64(1.0f15)
+    return SemlyenRationalTerm(
+        complex(poles[1], poles[2]) / scale,
+        complex(residues[1], residues[2]) / scale;
+        conjugate_pair=true,
+    )
+end
+
 function _finish_rational_line_mode!(
     result::DeckParseResult,
     state::RationalLineCardParseState,
@@ -187,12 +222,18 @@ function _finish_rational_line_mode!(
         builder.propagation_poles,
     )
     timestep_s = deck_fixed_time_horizon_options(result).dt_s
+    projected_pair = nothing
     if state.model_kind == -4
         builder.travel_time_s > timestep_s ||
             throw(ArgumentError("historical JMARTI travel time must exceed the timestep"))
-        for table in (characteristic_cards, propagation_cards)
-            all(<(1.0e14), table.poles) && all(residue -> abs(residue) < 1.0e13, table.residues) ||
-                throw(ArgumentError("historical JMARTI complex pole encodings are unsupported"))
+        if _historical_marti_has_marked_pair(characteristic_cards) ||
+           _historical_marti_has_marked_pair(propagation_cards)
+            projected_pair = _historical_marti_projected_pair(
+                state, builder, characteristic_cards, propagation_cards,
+            )
+            propagation_cards = PoleResidueTransfer(
+                0.0, propagation_cards.residues[3:end], propagation_cards.poles[3:end],
+            )
         end
     end
     characteristic_reduction = pole_residue_transfer_for_timestep(
@@ -210,7 +251,8 @@ function _finish_rational_line_mode!(
     if state.model_kind == -4
         parameters = historical_marti_mode_parameters(
             characteristic_reduction.response, propagation_reduction.response,
-            builder.travel_time_s, _deck_nominal_steady_state_frequency_hz(result),
+            builder.travel_time_s, _deck_nominal_steady_state_frequency_hz(result);
+            projected_pair, timestep_s,
         )
         push!(state.marti_modes, DeckSemlyenModeRow(
             builder.header_line_no, copy(builder.detail_line_numbers),
@@ -345,6 +387,9 @@ function _parse_historical_marti_transform!(result, state, line, line_no)
             to_nodes = getfield.(state.marti_modes, :to_node_index)
             all(>(0), vcat(from_nodes, to_nodes)) && allunique(vcat(from_nodes, to_nodes)) ||
                 throw(ArgumentError("historical JMARTI requires six distinct active terminals"))
+            count(term -> term.conjugate_pair,
+                  Iterators.flatten(row.parameters.propagation_terms for row in state.marti_modes)) <= 1 ||
+                throw(ArgumentError("historical JMARTI real-projection replay supports one marked pair per line"))
             transform = reshape(copy(state.transform_real_values), state.phase_count, state.phase_count)
             model = historical_marti_line(
                 from_nodes, to_nodes, getfield.(state.marti_modes, :parameters),

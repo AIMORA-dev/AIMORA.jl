@@ -363,6 +363,10 @@ function _stamp_semlyen_line_steady_state_admittance!(
     frequency_partition::DeckParser.DeckSteadyStateFrequencyPartition=
         DeckParser.deck_steady_state_frequency_partition(parsed),
 )
+    any(element -> element isa HistoricalMartiLine && _marti_uses_real_projection(element),
+        parsed.elements) && throw(ArgumentError(
+        "historical JMARTI real-projection replay supports cold time-domain execution only",
+    ))
     options = DeckParser.deck_fixed_time_horizon_options(parsed)
     default_frequency_hz = _deck_steady_state_frequency_hz(parsed)
     lines = vcat(

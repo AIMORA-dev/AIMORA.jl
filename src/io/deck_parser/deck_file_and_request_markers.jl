@@ -5,11 +5,17 @@
 Opt in to reproducible sampling of supported fixed-card STATISTICS closures.
 Use the parsed case with `run_deck_emt_ensemble` and an explicit seed. A negative
 fixed-card XMAXMX selects the historical SANDNM table supplied to the ensemble.
+
+`historical_marti_real_projection=true` selects cold fixed JMARTI −4 replay
+for a marked leading A1 pair with reduction disabled in that mode, real Yc,
+and a constant real transform. The replay uses the historical real-slot
+recurrence and the standard fixed-card EMT startup.
 """
 function parse_deck_file(
     path::AbstractString;
     sample_fixed_statistics::Bool=false,
     include_root::Union{Nothing,AbstractString}=nothing,
+    historical_marti_real_projection::Bool=false,
 )
     return parse_deck_lines(
         readlines(path);
@@ -17,6 +23,7 @@ function parse_deck_file(
         source_path = abspath(path),
         sample_fixed_statistics,
         include_root,
+        historical_marti_real_projection,
     )
 end
 
@@ -26,11 +33,14 @@ function parse_deck_lines(
     source_path::Union{Nothing,AbstractString}=nothing,
     sample_fixed_statistics::Bool=false,
     include_root::Union{Nothing,AbstractString}=nothing,
+    historical_marti_real_projection::Bool=false,
 )
     expanded, origins = _expand_deck_includes(lines, source, source_path, include_root)
     origins = _order_deck_class_cards!(expanded, origins, source)
     _apply_deck_card_activity!(expanded, origins, source)
-    result = _parse_deck_records(expanded; source, source_path, sample_fixed_statistics)
+    result = _parse_deck_records(
+        expanded; source, source_path, sample_fixed_statistics, historical_marti_real_projection,
+    )
     return _bind_deck_include_diagnostics!(result, origins)
 end
 
@@ -155,6 +165,7 @@ function _parse_deck_records(
     source::AbstractString,
     source_path::Union{Nothing,AbstractString}=nothing,
     sample_fixed_statistics::Bool=false,
+    historical_marti_real_projection::Bool=false,
 )
     backing_path = source_path === nothing ? nothing : abspath(source_path)
     result = DeckParseResult(String(source), backing_path,
@@ -1255,9 +1266,7 @@ function _parse_deck_records(
         end
         if active_section == :blank_branch && rational_frequency_line_header_card(line)
             pending_rational_frequency_line = start_rational_frequency_line_parse!(
-                result,
-                line,
-                line_no,
+                result, line, line_no; historical_marti_real_projection,
             )
             continue
         end

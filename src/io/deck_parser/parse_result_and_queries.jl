@@ -41,6 +41,7 @@ using ..Lines:
     SampledFrequencyDependentLine,
     SampledFrequencyDependentLineGroup,
     SemlyenModeParameters,
+    SemlyenRationalTerm,
     HistoricalMartiLine,
     historical_marti_line,
     historical_marti_mode_parameters,

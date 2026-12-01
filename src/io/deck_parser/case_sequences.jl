@@ -63,6 +63,7 @@ function _parse_sequence_case(
     start_line_no::Int,
     end_line_no::Int,
     sample_fixed_statistics::Bool,
+    historical_marti_real_projection::Bool,
     origins,
 )
     padded = vcat(fill("", start_line_no - 1), lines[start_line_no:end_line_no])
@@ -70,6 +71,7 @@ function _parse_sequence_case(
         padded;
         source="$(source)#case$(case_index):$(start_line_no)-$(end_line_no)",
         sample_fixed_statistics,
+        historical_marti_real_projection,
     )
     _bind_deck_include_diagnostics!(parsed, origins)
     return DeckExecutableCase(case_index, start_line_no, end_line_no, parsed)
@@ -87,6 +89,7 @@ function parse_deck_case_sequence(
     sample_fixed_statistics::Bool=false,
     source_path::Union{Nothing,AbstractString}=nothing,
     include_root::Union{Nothing,AbstractString}=nothing,
+    historical_marti_real_projection::Bool=false,
 )
     physical_lines, origins = _expand_deck_includes(lines, source, source_path, include_root)
     origins = _order_deck_class_cards!(physical_lines, origins, source)
@@ -113,6 +116,7 @@ function parse_deck_case_sequence(
                     case_start,
                     end_line_no,
                     sample_fixed_statistics,
+                    historical_marti_real_projection,
                     origins,
                 ),
             )
@@ -237,8 +241,10 @@ function parse_deck_file_sequence(
     path::AbstractString;
     sample_fixed_statistics::Bool=false,
     include_root::Union{Nothing,AbstractString}=nothing,
+    historical_marti_real_projection::Bool=false,
 )
     return parse_deck_case_sequence(
-        readlines(path); source=String(path), source_path=path, sample_fixed_statistics, include_root,
+        readlines(path); source=String(path), source_path=path, sample_fixed_statistics,
+        include_root, historical_marti_real_projection,
     )
 end

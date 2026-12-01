@@ -3,6 +3,7 @@ function run_deck_emt(
     dt_s::Float64 = 20e-6,
     t_end_s::Float64 = 0.0,
     source::AbstractString = "deck",
+    historical_marti_real_projection::Bool = false,
     initial_voltage_source::Symbol = :none,
     saturated_transformer_branch_runtime_enabled::Bool = false,
     coupled_lumped_sequence_history_enabled::Bool = false,
@@ -15,7 +16,9 @@ function run_deck_emt(
     synchronous_machine_output_runtime_enabled::Bool = false,
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
 )
-    parsed = DeckParser.parse_deck_lines(lines; source = source)
+    parsed = DeckParser.parse_deck_lines(
+        lines; source, historical_marti_real_projection,
+    )
     return run_deck_emt(
         parsed;
         dt_s = dt_s,
@@ -845,9 +848,10 @@ end
 function prepare_emt_study(
     lines;
     source::AbstractString = "deck",
+    historical_marti_real_projection::Bool = false,
     kwargs...,
 )
-    parsed = DeckParser.parse_deck_lines(lines; source = source)
+    parsed = DeckParser.parse_deck_lines(lines; source, historical_marti_real_projection)
     return prepare_emt_study(parsed; kwargs...)
 end
 
@@ -868,6 +872,11 @@ function prepare_emt_study(
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
     external_current_injection_provider = nothing,
 )
+    if initial_voltage_sample !== nothing &&
+       any(element -> element isa HistoricalMartiLine && _marti_uses_real_projection(element),
+           parsed.elements)
+        throw(ArgumentError("historical JMARTI real-projection replay requires fixed cold startup"))
+    end
     parsed = deepcopy(parsed)
     time_horizon in (:arguments, :deck) ||
         throw(ArgumentError("unsupported EMT time horizon $time_horizon"))
