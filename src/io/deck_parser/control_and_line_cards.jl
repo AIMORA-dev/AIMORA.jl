@@ -1495,44 +1495,36 @@ function parse_synchronous_machine_mass!(
     result::DeckParseResult,
     state::SynchronousMachineDataParseState,
     line::AbstractString,
-    tokens,
     line_no::Int,
 )::Bool
     image = fixed_image(line)
     node_name = nothing
+    mass_index = fixed_int_or_default!(result, image, line_no, 1, 2, "rotor mass index", 0)
+    mass_index === nothing && return true
+    values = Float64[]
+    isempty(fixed_field(image, 1, 2)) || push!(values, mass_index)
     if state.input_family == :universal_machine_section
         node_name = universal_machine_fixed_node_symbol(image, 71, 76)
-        primary_index = fixed_int_or_default!(result, image, line_no, 1, 2, "rotor mass index", 0)
         alternate_index = fixed_int_or_default!(result, image, line_no, 3, 8, "alternate rotor mass index", 0)
-        (primary_index === nothing || alternate_index === nothing) && return true
-        mass_index = iszero(primary_index) ? alternate_index : primary_index
-        values = Float64[]
-        isempty(fixed_field(image, 1, 2)) || push!(values, primary_index)
+        alternate_index === nothing && return true
+        iszero(mass_index) && (mass_index = alternate_index)
         isempty(fixed_field(image, 3, 8)) || push!(values, alternate_index)
-        mass_values = Float64[]
-        fields = (
-            "torque fraction", "inertia", "speed deviation damping",
-            "mutual damping", "shaft stiffness", "absolute speed damping",
+    end
+    mass_values = Float64[]
+    fields = (
+        "torque fraction", "inertia", "speed deviation damping",
+        "mutual damping", "shaft stiffness", "absolute speed damping",
+    )
+    for (index, field) in enumerate(fields)
+        first_col = 10 * index + 1
+        last_col = first_col + 9
+        value = fixed_float_or_default!(
+            result, image, line_no, first_col, last_col, field, 0.0;
+            implied_decimal_places = 6,
         )
-        for (index, field) in enumerate(fields)
-            first_col = 10 * index + 1
-            last_col = first_col + 9
-            value = fixed_float_or_default!(
-                result, image, line_no, first_col, last_col, field, 0.0;
-                implied_decimal_places = 6,
-            )
-            value === nothing && return true
-            push!(mass_values, value)
-            isempty(fixed_field(image, first_col, last_col)) || push!(values, value)
-        end
-    else
-        values = synchronous_machine_numeric_values!(result, tokens, line_no, "synchronous_machine_mass")
-        values === nothing && return true
-        mass_index = round(Int, first(values))
-        mass_values = Float64[
-            something(fixed_float_value(image, 10 * index + 1, 10 * index + 10), 0.0)
-            for index in 1:6
-        ]
+        value === nothing && return true
+        push!(mass_values, value)
+        isempty(fixed_field(image, first_col, last_col)) || push!(values, value)
     end
     if mass_index <= 0
         add_issue!(
@@ -1875,7 +1867,7 @@ function parse_synchronous_machine_data_card!(
         )
         return false
     elseif state.phase == :mass
-        parse_synchronous_machine_mass!(result, state, line, tokens, line_no)
+        parse_synchronous_machine_mass!(result, state, line, line_no)
         return false
     elseif state.phase == :output
         parse_synchronous_machine_output_request!(result, state, line, tokens, line_no)
