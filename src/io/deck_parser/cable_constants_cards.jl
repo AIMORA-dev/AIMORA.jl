@@ -773,10 +773,16 @@ function _finish_cable_case!(result::DeckParseResult, state::CableConstantsParse
     )
     if state.cable_kind_code == 1
         cards = state.frequency_cards
-        if length(cards) != 1 || any(card -> card.decade_count != 0 ||
-            card.points_per_decade != 1 || card.card_output_flag != 0 || card.transform_flag != 0, cards)
+        if length(cards) != 1
             add_issue!(result.validation, unknown_field(
-                "line $line_no", "CABLE CONSTANTS type 1 requires a single frequency and no punched model output",
+                "line $line_no", "CABLE CONSTANTS type 1 requires one frequency card",
+            ))
+        elseif any(card -> card.card_output_flag != 0 || card.transform_flag != 0 ||
+            !(card.decade_count == 0 && card.points_per_decade == 1 ||
+              state.earth_model_code == 0 && card.decade_count == 1 &&
+              card.points_per_decade > 0 && isfinite(10.0 * card.start_frequency_hz)), cards)
+            add_issue!(result.validation, unknown_field(
+                "line $line_no", "CABLE CONSTANTS type 1 requires a single frequency or one homogeneous scan decade, with no punch or transform",
             ))
         elseif !isempty(result.line_constants_conductor_cards) || !isempty(result.cable_constants_cases)
             add_issue!(result.validation, unknown_field(
@@ -794,7 +800,8 @@ function _finish_cable_case!(result::DeckParseResult, state::CableConstantsParse
             push!(result.line_constants_frequency_cards, DeckLineConstantsFrequencyCard(
                 frequency.line_no, frequency.earth_resistivity_ohm_m, frequency.start_frequency_hz,
                 correction, flags, flags, 0, frequency.distance_m / LINE_MILE_LENGTH_M,
-                0, ntuple(_ -> 0, 5), 0, 1, 0, 0, 0, 0.0,
+                0, ntuple(_ -> 0, 5), frequency.decade_count, frequency.points_per_decade,
+                0, 0, 0, 0.0,
                 state.overhead_earth_layers,
             ))
             record_card!(result, :overhead_cable_constants_case)

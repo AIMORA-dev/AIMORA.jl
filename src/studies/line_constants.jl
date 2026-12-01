@@ -11,6 +11,7 @@ using ..DeckParser:
 using ..Lines:
     OverheadLineConductor,
     OverheadLineConstants,
+    cable_frequency_scan_loop_schedule,
     overhead_line_constants
 
 export LineConstantsStudyResult,
@@ -50,24 +51,33 @@ function run_line_constants_study(parsed::DeckParseResult)
     conductors = OverheadLineConductor[
         _overhead_line_conductor(row) for row in physical_rows
     ]
+    overhead_cable = get(parsed.card_counts, :overhead_cable_constants_case, 0) > 0
+    frequencies_by_card = [
+        overhead_cable && card.frequency_decade_count > 0 ?
+            cable_frequency_scan_loop_schedule(
+                card.frequency_hz, card.frequency_decade_count, card.points_per_decade,
+            ).frequencies_hz : [card.frequency_hz]
+        for card in frequency_cards
+    ]
     results = OverheadLineConstants[
         overhead_line_constants(
             conductors,
             card.earth_resistivity_ohm_m,
-            card.frequency_hz;
+            frequency;
             conductance_mho_per_mile = card.conductance_mho_per_mile,
             earth_return_correction_tolerance = card.carson_correction_factor,
             segmented_shield_wires = card.alternate_punch_flags[4] > 0,
             historical_earth_layers = card.historical_earth_layers,
             fixed_solid_skin_resistance = true,
         )
-        for card in frequency_cards
+        for (card, frequencies) in zip(frequency_cards, frequencies_by_card)
+        for frequency in frequencies
     ]
     checks =
         all(result -> result.physical_checks_passed, results) &&
         all(
-            index -> results[index].frequency_hz == frequency_cards[index].frequency_hz,
-            eachindex(results),
+            ((result, frequency),) -> result.frequency_hz == frequency,
+            zip(results, Iterators.flatten(frequencies_by_card)),
         )
     return LineConstantsStudyResult(
         parsed.source,
