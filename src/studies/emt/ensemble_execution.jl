@@ -3,6 +3,7 @@ using Statistics
 
 export EMTSwitchTimingRule,
        EMTSwitchEventSchedule,
+       EMTSwitchPairClockDistribution,
        EMTDistributionFit,
        EMTEnsembleRunResult,
        EMTEnsembleChannelStatistics,
@@ -86,6 +87,91 @@ end
 
 EMTSwitchEventSchedule(index, names, events, times, checked, angle_deg=0.0) =
     EMTSwitchEventSchedule(index, names, events, times, checked, angle_deg, Symbol[])
+
+struct EMTSwitchPairClockDistribution
+    switch_names::NTuple{2,Symbol}
+    terminal_pairs::NTuple{2,Tuple{Symbol,Symbol}}
+    supplied_close_times_s::Vector{NTuple{2,Float64}}
+    mean_difference_s::Float64
+    standard_deviation_s::Float64
+    excluded_sample_count::Int
+    standardized_time::Vector{Float64}
+    empirical_cumulative_probability::Vector{Float64}
+    theoretical_cumulative_probability::Vector{Float64}
+end
+
+_clock_pair_statistics_requested(parsed) =
+    haskey(parsed.card_counts, :fixed_clock_pair_statistics)
+
+function _reject_clock_pair_emt(parsed)
+    _clock_pair_statistics_requested(parsed) && throw(ArgumentError(
+        "clock-only STATISTICS requires explicit schedules in the auxiliary study",
+    ))
+end
+
+function _switch_pair_clock_distribution(parsed, schedules)
+    schedules === nothing && throw(ArgumentError(
+        "clock-only STATISTICS requires explicit supplied switch schedules",
+    ))
+    count = DeckParser.deck_output_schedule_options(parsed).energization_count
+    length(schedules) == count || throw(ArgumentError(
+        "supplied switch schedule count must equal the declared energization count",
+    ))
+    rows = DeckParser.deck_over5_switch_rows(parsed)
+    if length(rows) != 2 || !all(row -> row.switch_type == 0 &&
+        row.closed_marker * row.marker_text == "STATISTICS" &&
+        row.layout_kind in (:fixed_field, :statistical_dependent_close), rows)
+        throw(ArgumentError("clock-only STATISTICS requires two type-0 statistical closes"))
+    end
+    first_switch, second_switch = rows
+    names = (first_switch.name, second_switch.name)
+    endpoints = ((first_switch.from_node, first_switch.to_node),
+                 (second_switch.from_node, second_switch.to_node))
+    center = first_switch.close_time_s - second_switch.close_time_s
+    sigma = hypot(first_switch.raw_open_time_s, second_switch.raw_open_time_s)
+    card = only(filter(card -> card.kind === :fixed_clock_pair_statistics, parsed.control_cards))
+    increment, cutoff = parse.(Float64, card.tokens)
+    half_width = cutoff / increment
+    bin_size_s = sigma * increment
+    cutoff_s = sigma * cutoff
+    if !(1 <= half_width < typemax(Int) ÷ 2 && isinteger(half_width) &&
+         isfinite(bin_size_s) && bin_size_s > 0 && isfinite(cutoff_s))
+        throw(ArgumentError("clock-only STATISTICS requires a finite symmetric bin grid and positive spread"))
+    end
+    half_bins = Int(half_width)
+    bin_count = 2 * half_bins
+    supplied = NTuple{2,Float64}[]
+    bins = Int[]
+    for (run, schedule) in enumerate(schedules)
+        if schedule.energization_index != run || length(schedule.switch_names) != 2 ||
+           schedule.events != [:close, :close] || length(schedule.event_times_s) != 2 ||
+           !all(name -> name in schedule.switch_names, names) ||
+           !all(t -> isfinite(t) && t >= 0, schedule.event_times_s) ||
+           !isempty(schedule.zero_time_fallback_switches)
+            throw(ArgumentError("supplied switch schedule $run must contain the two named finite close commands"))
+        end
+        times = map(name -> schedule.event_times_s[findfirst(==(name), schedule.switch_names)], names)
+        push!(supplied, times)
+        difference = (times[1] - times[2]) - center
+        abs(difference) <= cutoff_s || continue
+        bin = trunc(Int, difference / bin_size_s) + half_bins + Int(difference >= 0)
+        1 <= bin <= bin_count || throw(ArgumentError(
+            "supplied switch schedule $run reaches a clock-pair cutoff bin outside the report table",
+        ))
+        push!(bins, bin)
+    end
+    counts = zeros(Int, bin_count)
+    for bin in bins
+        counts[bin] += 1
+    end
+    # OVER12 computes rows 2 through NCOMPT. Row 1 is storage, but its
+    # observations still enter the cumulative value for row 2.
+    grid = [(bin - half_bins) * increment for bin in 2:bin_count]
+    return EMTSwitchPairClockDistribution(
+        names, endpoints, supplied, center, sigma, count - length(bins),
+        grid, cumsum(counts)[2:end] ./ count, _normal_cdf.(grid),
+    )
+end
 
 struct EMTDistributionFit
     distribution::Symbol
@@ -586,6 +672,7 @@ function emt_switch_schedules(
         EMTSwitchTimingRule[],
 )
     DeckParser.assert_deck_valid!(parsed)
+    _reject_clock_pair_emt(parsed)
     seed >= 0 ||
         throw(ArgumentError("EMT ensemble seed must be nonnegative"))
     deck_count = DeckParser.deck_output_schedule_options(parsed).energization_count
@@ -1105,6 +1192,7 @@ function run_deck_emt_ensemble(
     execution_kwargs::NamedTuple = (time_horizon = :deck,),
 )
     DeckParser.assert_deck_valid!(parsed)
+    _reject_clock_pair_emt(parsed)
     seed >= 0 ||
         throw(ArgumentError("EMT ensemble seed must be nonnegative"))
     options = _fixed_statistics_sampling_options(parsed)

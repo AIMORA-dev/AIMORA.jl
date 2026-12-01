@@ -514,6 +514,7 @@ function _run_deck_emt(
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
 ) where {C}
     _require_supported_semlyen_setup(parsed)
+    _reject_clock_pair_emt(parsed)
     time_horizon in (:arguments, :deck) ||
         throw(ArgumentError("unsupported EMT time horizon $time_horizon"))
     saturated_transformer_branch_runtime_enabled |=
@@ -915,6 +916,7 @@ function prepare_emt_study(
     if declared_statistical_opening && time_horizon != :deck
         throw(ArgumentError("declared STATISTICS opening requires the fixed deck horizon"))
     end
+    _reject_clock_pair_emt(parsed)
     output_schedule in (:all_steps, :print, :plot, :print_and_plot) ||
         throw(ArgumentError("unsupported EMT output schedule $output_schedule"))
     recorded_step_indices !== nothing && output_schedule != :all_steps &&

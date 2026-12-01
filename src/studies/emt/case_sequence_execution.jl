@@ -137,10 +137,12 @@ struct DeckAuxiliaryStudyRun
     deferred_requests::Vector{Symbol}
     tacs_ac_steady_state::Union{Nothing,DeckTACSACSteadyStateReport}
     arrester_fit::Union{Nothing,DeckGaplessArresterFitStudy}
+    switch_pair_clock_distribution::Union{Nothing,EMTSwitchPairClockDistribution}
 end
 
-DeckAuxiliaryStudyRun(args::Vararg{Any,8}) = DeckAuxiliaryStudyRun(args..., nothing, nothing)
-DeckAuxiliaryStudyRun(args::Vararg{Any,9}) = DeckAuxiliaryStudyRun(args..., nothing)
+DeckAuxiliaryStudyRun(args::Vararg{Any,8}) = DeckAuxiliaryStudyRun(args..., nothing, nothing, nothing)
+DeckAuxiliaryStudyRun(args::Vararg{Any,9}) = DeckAuxiliaryStudyRun(args..., nothing, nothing)
+DeckAuxiliaryStudyRun(args::Vararg{Any,10}) = DeckAuxiliaryStudyRun(args..., nothing)
 
 """A requested, oriented steady electrical output in peak SI units."""
 struct DeckSteadyElectricalPhasorRow
@@ -609,6 +611,7 @@ end
 function run_deck_auxiliary_studies(
     parsed::DeckParser.DeckParseResult;
     arrester_fit_request::Union{Nothing,DeckParser.DeckGaplessArresterFitRequest}=nothing,
+    switch_clock_schedules::Union{Nothing,AbstractVector{EMTSwitchEventSchedule}}=nothing,
     impulse_response_fit_control::Union{
         Nothing,
         DeckImpulseResponseFitControl,
@@ -616,6 +619,16 @@ function run_deck_auxiliary_studies(
 )
     assert_deck_valid!(parsed)
     _require_supported_semlyen_setup(parsed)
+    if _clock_pair_statistics_requested(parsed)
+        distribution = _switch_pair_clock_distribution(parsed, switch_clock_schedules)
+        return DeckAuxiliaryStudyRun(
+            DeckFrequencyScanSchedule[], DeckNetworkFrequencyScanStudy[],
+            DeckLineFrequencyScanStudy[], DeckLineImpulseResponseStudy[], nothing,
+            [:switch_pair_clock_statistics], Symbol[], Symbol[], nothing, nothing, distribution,
+        )
+    elseif switch_clock_schedules !== nothing
+        throw(ArgumentError("supplied switch clock schedules require a clock-only STATISTICS case"))
+    end
     rows = DeckParser.deck_study_option_request_rows(parsed)
     simulation_control_rows =
         DeckParser.deck_simulation_control_request_rows(parsed)
@@ -746,6 +759,8 @@ function _case_execution_kind(
     )
     if auxiliary.arrester_fit !== nothing
         return :gapless_arrester_fit
+    elseif auxiliary.switch_pair_clock_distribution !== nothing
+        return :switch_pair_clock_statistics
     elseif auxiliary.line_constants !== nothing
         return :line_constants
     elseif !isempty(parsed.elements)
@@ -814,6 +829,10 @@ for complete, explicit-ID SYSTEMATIC archives. TABULATE returns a typed
 `DeckCaseRun.statistics_archive` without executing an EMT case.
 Supported zero-duration scalar R-L cases in the fixed deck horizon also
 return the requested peak SI phasors in `DeckCaseRun.steady_electrical`.
+
+Clock-only STATISTICS takes explicit `switch_clock_schedules` by case index
+and returns the distribution in the auxiliary result. The deck's declared
+unit identifies the supplied-time mode. The caller supplies the commands.
 """
 function run_deck_case_sequence_emt(
     sequence::DeckParser.DeckCaseSequence;
@@ -824,6 +843,8 @@ function run_deck_case_sequence_emt(
     ensemble_seed::Integer=0,
     statistics_archive_directory::Union{Nothing,AbstractString}=nothing,
     bpa_sandnm_table::Union{Nothing,NTuple{100,Float32}}=nothing,
+    switch_clock_schedules::AbstractDict{<:Integer,<:AbstractVector{EMTSwitchEventSchedule}}=
+        Dict{Int,Vector{EMTSwitchEventSchedule}}(),
     impulse_response_fit_control::Union{
         Nothing,
         DeckImpulseResponseFitControl,
@@ -849,6 +870,8 @@ function run_deck_case_sequence_emt(
         throw(ArgumentError(
             "case-sequence initialization map contains an unknown case index",
         ))
+    all(case_index -> Int(case_index) in known_case_indices, keys(switch_clock_schedules)) ||
+        throw(ArgumentError("supplied switch clock schedules contain an unknown case index"))
     for (data_case, uses_random) in zip(sequence.cases, random_cases)
         parsed = data_case.parsed
         assert_deck_valid!(parsed)
@@ -856,6 +879,7 @@ function run_deck_case_sequence_emt(
             parsed;
             arrester_fit_request = data_case.arrester_fit_request,
             impulse_response_fit_control,
+            switch_clock_schedules=get(switch_clock_schedules, data_case.case_index, nothing),
         )
         execution_kind = _case_execution_kind(parsed, auxiliary)
         initialization = get(initializations, data_case.case_index, nothing)
@@ -875,6 +899,10 @@ function run_deck_case_sequence_emt(
             statistics_archive = _read_statistics_archive(path, tabulation_id)
             execution_kind = :statistics_tabulation
             push!(auxiliary.handled_requests, :statistics_tabulation)
+        elseif execution_kind === :switch_pair_clock_statistics
+            initialization === nothing || throw(ArgumentError(
+                "case initialization was supplied for clock-only STATISTICS",
+            ))
         elseif !iszero(energizations)
             execution_kind in (:emt, :emt_with_auxiliary) || throw(ArgumentError(
                 "case $(data_case.case_index) declares energizations without an EMT model",

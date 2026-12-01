@@ -756,7 +756,8 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
     systematic_spacing_s = 0.0
     systematic_reference = nothing
     systematic_target = false
-    statistical_close = haskey(result.card_counts, :fixed_statistics_sampling) &&
+    clock_only = haskey(result.card_counts, :fixed_clock_pair_statistics)
+    statistical_close = (clock_only || haskey(result.card_counts, :fixed_statistics_sampling)) &&
         uppercase(closed_text * marker_text) == "STATISTICS"
     statistical_open = false
     statistical_target = false
@@ -795,9 +796,11 @@ function parse_bpa_fixed_switch_card!(result::DeckParseResult, line::AbstractStr
                    result.control_cards,
                )
             statistical_target = true
-        elseif valid_times && !independent && iszero(open_option) && sandnm_no_phase &&
-               any(card -> card.kind == :fixed_statistics_sampling && card.tokens[1] == "1",
-                   result.control_cards)
+        elseif valid_times && !independent && iszero(open_option) &&
+               (clock_only || sandnm_no_phase && any(
+                    card -> card.kind == :fixed_statistics_sampling && card.tokens[1] == "1",
+                    result.control_cards,
+                ))
             parent_from = Symbol(uppercase(fixed_field(image, 65, 70)))
             parent_to = Symbol(uppercase(fixed_field(image, 71, 76)))
             parents = filter(row -> row.from_node == parent_from && row.to_node == parent_to,

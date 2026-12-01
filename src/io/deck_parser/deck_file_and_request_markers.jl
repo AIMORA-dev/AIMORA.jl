@@ -386,6 +386,23 @@ function _parse_deck_records(
             )
             continue
         end
+        if active_section === nothing &&
+           uppercase(fixed_field(fixed_image(line), 1, 32)) == "USER SUPPLIED SWITCH TIMES"
+            unit = fixed_int_or_default!(result, fixed_image(line), line_no, 33, 40,
+                "supplied switch-time unit", 24)
+            if unit !== nothing
+                if unit < 0
+                    add_issue!(result.validation, invalid_value(
+                        "line $line_no", "supplied switch-time unit must be nonnegative",
+                    ))
+                else
+                    record_control_card!(
+                        result, :fixed_supplied_switch_times, [string(iszero(unit) ? 24 : unit)], line_no,
+                    )
+                end
+            end
+            continue
+        end
         if !isempty(result.control_system_switch_rows)
             delayed_arc_row = last(result.control_system_switch_rows)
             if delayed_arc_row.switching_delay_or_model !== missing &&
@@ -1136,7 +1153,9 @@ function _parse_deck_records(
            fixed_miscellaneous_control_count == 2 &&
            isempty(result.elements) &&
            fixed_card_miscellaneous_control_candidate(tokens)
-            if deck_output_schedule_options(result).energization_count < 0
+            if tryparse(Int, fixed_field(fixed_image(line), 1, 8)) == 4444
+                record_fixed_clock_pair_statistics!(result, line, line_no)
+            elseif deck_output_schedule_options(result).energization_count < 0
                 record_fixed_statistics_bins!(result, line, line_no)
                 itest = fixed_int_or_default!(result, fixed_image(line), line_no, 9, 16, "SYSTEMATIC ITEST", 0)
                 if itest in (0, 1)
@@ -1772,7 +1791,15 @@ function _parse_deck_records(
         end
     end
     validate_coupled_line_rows!(result)
-    if sample_fixed_statistics && !haskey(result.card_counts, :fixed_statistics_sampling) &&
+    clock_only = get(result.card_counts, :fixed_clock_pair_statistics, 0)
+    supplied_times = get(result.card_counts, :fixed_supplied_switch_times, 0)
+    if clock_only != supplied_times || clock_only > 1
+        add_issue!(result.validation, invalid_value(
+            "fixed STATISTICS", "clock-only statistics requires one USER SUPPLIED SWITCH TIMES card and one ISW=4444 card",
+        ))
+    end
+    if sample_fixed_statistics && iszero(clock_only) &&
+       !haskey(result.card_counts, :fixed_statistics_sampling) &&
        any(row -> uppercase(row.closed_marker * row.marker_text) == "STATISTICS",
            result.over5_switch_rows)
         add_issue!(result.validation, missing_data(
@@ -2103,6 +2130,29 @@ function parse_fixed_statistics_output_request!(result, images::Vector{String}, 
         return
     end
     record_control_card!(result, :fixed_voltage_statistics_request, [string(base); nodes], line_no)
+end
+
+function record_fixed_clock_pair_statistics!(result, line, line_no)
+    image = fixed_image(line)
+    itest = fixed_int_or_default!(result, image, line_no, 9, 16, "STATISTICS ITEST", 0)
+    idist = fixed_int_or_default!(result, image, line_no, 17, 24, "STATISTICS IDIST", 0)
+    increment = fixed_float_or_default!(result, image, line_no, 25, 32, "STATISTICS AINCR", 0.0)
+    maximum = fixed_float_or_default!(result, image, line_no, 33, 40, "STATISTICS XMAXMX", 0.0)
+    sigmax = fixed_float_or_default!(result, image, line_no, 65, 72, "STATISTICS SIGMAX", 0.0)
+    all(!isnothing, (itest, idist, increment, maximum, sigmax)) || return
+    if !(deck_output_schedule_options(result).energization_count > 0 &&
+         itest == 1 && idist == 0 &&
+         all(x -> isfinite(x) && x >= 0, (increment, maximum, sigmax)))
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "clock-only STATISTICS requires positive energizations, ITEST=1, IDIST=0 and nonnegative finite controls",
+        ))
+        return
+    end
+    step = iszero(increment) ? 0.05 : increment
+    cutoff = iszero(sigmax) ? 4.0 : sigmax
+    return record_control_card!(
+        result, :fixed_clock_pair_statistics, string.([step, cutoff]), line_no,
+    )
 end
 
 function record_fixed_statistics_sampling!(result, line, line_no)
