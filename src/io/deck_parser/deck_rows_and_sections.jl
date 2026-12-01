@@ -1237,7 +1237,15 @@ function _single_phase_distributed_line_modal_state_from_row(
     mode_index = findfirst(result.control_cards) do card
         card.line_no == row.line_no && card.kind === :fixed_distributed_line_parameters
     end
-    mode = mode_index === nothing ? "IMPEDANCE SPEED" : result.control_cards[mode_index].label
+    mode_card = mode_index === nothing ? nothing : result.control_cards[mode_index]
+    mode = mode_card === nothing ? "IMPEDANCE SPEED" : mode_card.label
+    if mode == "IMPEDANCE SPEED" && mode_card !== nothing && !isempty(mode_card.tokens)
+        decoded_speed = _tryparse_fixed_float(only(mode_card.tokens), 2)
+        decoded_speed === nothing && throw(ArgumentError(
+            "single-phase distributed line speed must be an E6.2 value",
+        ))
+        second_parameter = decoded_speed
+    end
     if mode == "RLC"
         x_frequency, c_frequency = fixed_branch_unit_frequencies(result, row.line_no)
         inductance = fixed_card_branch_timestep_inductance(first_parameter, x_frequency)

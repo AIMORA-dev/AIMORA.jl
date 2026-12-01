@@ -1218,9 +1218,19 @@ function parse_fixed_card_coupled_line_row!(
             add_issue!(result.validation, invalid_value(
                 "line $line_no", "distributed line parameter selector must be 0, 1 or 2",
             ))
-        elseif mode != 1
-            # Store the selector with the fixed input metadata. Older checkpoints
-            # keep their original impedance/speed interpretation when absent.
+        elseif mode == 1
+            speed_field = fixed_field(image, 39, 44)
+            if !isempty(speed_field) && !occursin('.', speed_field)
+                # Scalar ILINE=1 owns this E6.2 field. Grouped lines retain their
+                # existing parameter intake when the per-row metadata is filtered.
+                push!(result.control_cards, DeckControlCard(
+                    :fixed_distributed_line_parameters, "IMPEDANCE SPEED",
+                    line_no, [speed_field],
+                ))
+            end
+        else
+            # Older checkpoints retain their original interpretation when this
+            # fixed input metadata is absent.
             label = mode == 0 ? "RLC" : "IMPEDANCE DELAY"
             push!(result.control_cards, DeckControlCard(
                 :fixed_distributed_line_parameters, label, line_no, String[],
