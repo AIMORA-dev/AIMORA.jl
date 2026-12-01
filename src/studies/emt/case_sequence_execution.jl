@@ -1,3 +1,5 @@
+using ..Nonlinear: ZincOxideFitResult, _zinc_oxide_single_log_least_squares_fit
+
 const DECK_CASE_SEQUENCE_SUMMARY_SCHEMA = "aimora.deck_case_sequence_summary.v1"
 
 """
@@ -93,6 +95,37 @@ struct DeckTACSACSteadyStateReport
     rows::Vector{DeckTACSACSteadyStateRow}
 end
 
+"""A SATURATION 77 fit and its explicit Type 92 input card fragment."""
+struct DeckGaplessArresterFitStudy
+    request::DeckParser.DeckGaplessArresterFitRequest
+    fit::ZincOxideFitResult
+    knee_voltage_pu::Float64
+    branch_cards::Vector{String}
+end
+
+function _run_gapless_arrester_fit(request::DeckParser.DeckGaplessArresterFitRequest)
+    fit = _zinc_oxide_single_log_least_squares_fit(
+        request.sample_current_a, request.sample_voltage_v, request.reference_voltage_v,
+    )
+    fit.fit_checks_passed && isfinite(fit.maximum_relative_current_error) || throw(ArgumentError(
+        "SATURATION 77 did not produce a finite positive single-law fit",
+    ))
+    segment = only(fit.segments)
+    coefficient = segment.current_coefficient_a
+    exponent = segment.voltage_exponent
+    knee = (request.minimum_current_a / coefficient)^(1.0 / exponent)
+    isfinite(knee) && knee > 0.0 && exponent > 0.0 || throw(ArgumentError(
+        "SATURATION 77 fit has no finite positive knee or exponent",
+    ))
+    cards = [
+        "92" * rpad(request.from_node, 6) * rpad(request.to_node, 6) * " "^25 * "5555.",
+        @sprintf("%25.15E%25.15E", request.reference_voltage_v, -100.0),
+        @sprintf("%25.15E%25.15E%25.15E", coefficient, exponent, knee),
+        " "^21 * "9999",
+    ]
+    return DeckGaplessArresterFitStudy(request, fit, knee, cards)
+end
+
 struct DeckAuxiliaryStudyRun
     schedules::Vector{DeckFrequencyScanSchedule}
     network_frequency_scans::Vector{DeckNetworkFrequencyScanStudy}
@@ -103,9 +136,11 @@ struct DeckAuxiliaryStudyRun
     compatibility_exclusions::Vector{Symbol}
     deferred_requests::Vector{Symbol}
     tacs_ac_steady_state::Union{Nothing,DeckTACSACSteadyStateReport}
+    arrester_fit::Union{Nothing,DeckGaplessArresterFitStudy}
 end
 
-DeckAuxiliaryStudyRun(args::Vararg{Any,8}) = DeckAuxiliaryStudyRun(args..., nothing)
+DeckAuxiliaryStudyRun(args::Vararg{Any,8}) = DeckAuxiliaryStudyRun(args..., nothing, nothing)
+DeckAuxiliaryStudyRun(args::Vararg{Any,9}) = DeckAuxiliaryStudyRun(args..., nothing)
 
 struct DeckCaseRun
     case_index::Int
@@ -556,6 +591,7 @@ end
 
 function run_deck_auxiliary_studies(
     parsed::DeckParser.DeckParseResult;
+    arrester_fit_request::Union{Nothing,DeckParser.DeckGaplessArresterFitRequest}=nothing,
     impulse_response_fit_control::Union{
         Nothing,
         DeckImpulseResponseFitControl,
@@ -659,6 +695,9 @@ function run_deck_auxiliary_studies(
         )
     tacs_ac_steady_state =
         _deck_tacs_ac_steady_state_report(parsed, handled_requests, deferred_requests)
+    arrester_fit = arrester_fit_request === nothing ? nothing :
+        _run_gapless_arrester_fit(arrester_fit_request)
+    arrester_fit === nothing || push!(handled_requests, :gapless_arrester_fit)
     return DeckAuxiliaryStudyRun(
         schedules,
         network_frequency_scans,
@@ -669,6 +708,7 @@ function run_deck_auxiliary_studies(
         unique(compatibility_exclusions),
         unique(deferred_requests),
         tacs_ac_steady_state,
+        arrester_fit,
     )
 end
 
@@ -679,7 +719,9 @@ function _case_execution_kind(
     has_auxiliary_request = !isempty(
         DeckParser.deck_study_option_request_rows(parsed),
     )
-    if auxiliary.line_constants !== nothing
+    if auxiliary.arrester_fit !== nothing
+        return :gapless_arrester_fit
+    elseif auxiliary.line_constants !== nothing
         return :line_constants
     elseif !isempty(parsed.elements)
         return has_auxiliary_request ? :emt_with_auxiliary : :emt
@@ -696,7 +738,9 @@ end
 """
 Execute each case in deck order. A fixed-card ensemble uses its own deck horizon
 and returns its realizations in `DeckCaseRun.ensemble`. Ordinary cases return a
-single `DeckCaseRun.trace`. Ensemble seeding and optional SANDNM table input follow
+single `DeckCaseRun.trace`. A supported SATURATION 77 case returns generated cards
+in `DeckCaseRun.auxiliary.arrester_fit.branch_cards` for explicit use in a
+separate EMT case. Ensemble seeding and optional SANDNM table input follow
 `run_deck_emt_ensemble`.
 """
 function run_deck_case_sequence_emt(
@@ -737,6 +781,7 @@ function run_deck_case_sequence_emt(
         assert_deck_valid!(parsed)
         auxiliary = run_deck_auxiliary_studies(
             parsed;
+            arrester_fit_request = data_case.arrester_fit_request,
             impulse_response_fit_control,
         )
         execution_kind = _case_execution_kind(parsed, auxiliary)

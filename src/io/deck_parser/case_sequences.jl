@@ -1,3 +1,15 @@
+struct DeckGaplessArresterFitRequest
+    line_no::Int
+    from_node::String
+    to_node::String
+    reference_voltage_v::Float64
+    voltage_multiplier::Float64
+    current_multiplier::Float64
+    minimum_current_a::Float64
+    sample_voltage_v::Vector{Float64}
+    sample_current_a::Vector{Float64}
+end
+
 """
 One independently parsed, executable data case from a physical deck stream.
 
@@ -9,7 +21,11 @@ struct DeckExecutableCase
     start_line_no::Int
     end_line_no::Int
     parsed::DeckParseResult
+    arrester_fit_request::Union{Nothing,DeckGaplessArresterFitRequest}
 end
+
+DeckExecutableCase(case_index, start_line_no, end_line_no, parsed) =
+    DeckExecutableCase(case_index, start_line_no, end_line_no, parsed, nothing)
 
 """
 Ordered data cases and lifecycle mutations accepted from one deck stream.
@@ -56,6 +72,76 @@ function _case_sequence_payload_line(tokens)
     return true
 end
 
+# OVER42 generates a separate Type 92 deck fragment. Keep its input cards
+# outside the transient parser and retain the sequence's physical offsets.
+function _gapless_arrester_fit_request(lines, first_line, last_line, source, origins)
+    rows = first_line:last_line
+    first_payload = findfirst(line -> _case_sequence_payload_line(deck_tokens(lines[line])), rows)
+    first_payload === nothing && return nothing
+    marker = rows[first_payload]
+    uppercase(strip(lines[marker])) == "SATURATION" || return nothing
+    payload = [line for line in marker:last_line if _case_sequence_payload_line(deck_tokens(lines[line]))]
+    fail(line, reason) = throw(ArgumentError(
+        "$(origins === nothing ? "$source:$line" : origins[line]): $reason",
+    ))
+    length(payload) >= 7 || fail(marker, "incomplete SATURATION 77 arrester fit")
+    _, frequency, terminals, settings, ratings = payload[1:5]
+    freq = fixed_float_value(lines[frequency], 1, 8)
+    freq == 77 && isempty(fixed_field(lines[frequency], 9, 80)) ||
+        fail(frequency, "only the fixed-card SATURATION FREQ=77 arrester fit is supported")
+    from_node = String(fixed_field(lines[terminals], 9, 14))
+    to_node = String(fixed_field(lines[terminals], 15, 20))
+    fixed_field(lines[terminals], 1, 6) == "BRANCH" &&
+        occursin(r"^[A-Za-z0-9_]{1,6}$", from_node) &&
+        (isempty(to_node) || occursin(r"^[A-Za-z0-9_]{1,6}$", to_node)) &&
+        from_node != to_node &&
+        isempty(fixed_field(lines[terminals], 21, 80)) ||
+        fail(terminals, "arrester fit requires exactly one fixed BRANCH pair")
+    function fields(line, count)
+        all(isascii, lines[line]) || fail(line, "arrester fit card must be ASCII")
+        values = [fixed_float_value(lines[line], 12 * field - 11, 12 * field)
+                  for field in 1:count]
+        all(value -> value !== nothing && isfinite(value), values) &&
+            isempty(fixed_field(lines[line], 12 * count + 1, 80)) ||
+            fail(line, "invalid fixed-column arrester fit operands")
+        return Float64[value for value in values]
+    end
+    segments, phases, error_limit, print_level, reference_voltage, flashover = fields(settings, 6)
+    (segments, phases, error_limit, flashover) == (1, 1, 0, 0) &&
+        isinteger(print_level) && reference_voltage > 0.0 ||
+        fail(settings, "arrester fit requires a single gapless law and positive reference voltage")
+    old_rating, new_rating, v_multiplier, i_multiplier, blocks, minimum_current = fields(ratings, 6)
+    all(>(0.0), (old_rating, new_rating, v_multiplier, i_multiplier, minimum_current)) &&
+        blocks == 1 || fail(ratings, "invalid single-block arrester ratings")
+    voltage_scale = new_rating / old_rating * v_multiplier
+    isfinite(voltage_scale) && voltage_scale > 0.0 && isfinite(minimum_current * i_multiplier) ||
+        fail(ratings, "scaled arrester ratings are outside the finite positive range")
+    currents = Float64[]
+    voltages = Float64[]
+    terminated = false
+    for line in (ratings + 1):last_line
+        card = lines[line]
+        if isempty(strip(card))
+            terminated = true
+            continue
+        end
+        _case_sequence_payload_line(deck_tokens(card)) || continue
+        terminated && fail(line, "unexpected data after the arrester fit point list")
+        current, voltage = fields(line, 2)
+        current > (isempty(currents) ? 0.0 : currents[end]) &&
+            voltage > (isempty(voltages) ? 0.0 : voltages[end]) ||
+            fail(line, "arrester fit requires positive, increasing current and voltage")
+        push!(currents, current)
+        push!(voltages, voltage)
+    end
+    terminated && 2 <= length(currents) <= 200 ||
+        fail(marker, "arrester fit requires 2 to 200 points followed by a blank card")
+    return DeckGaplessArresterFitRequest(
+        marker, from_node, to_node, reference_voltage, voltage_scale, i_multiplier,
+        minimum_current * i_multiplier, voltages .* voltage_scale, currents .* i_multiplier,
+    )
+end
+
 function _parse_sequence_case(
     lines::Vector{String},
     source::String,
@@ -66,7 +152,10 @@ function _parse_sequence_case(
     historical_marti_real_projection::Bool,
     origins,
 )
-    padded = vcat(fill("", start_line_no - 1), lines[start_line_no:end_line_no])
+    arrester_fit_request =
+        _gapless_arrester_fit_request(lines, start_line_no, end_line_no, source, origins)
+    padded = arrester_fit_request === nothing ?
+        vcat(fill("", start_line_no - 1), lines[start_line_no:end_line_no]) : String[]
     parsed = _parse_deck_records(
         padded;
         source="$(source)#case$(case_index):$(start_line_no)-$(end_line_no)",
@@ -74,7 +163,7 @@ function _parse_sequence_case(
         historical_marti_real_projection,
     )
     _bind_deck_include_diagnostics!(parsed, origins)
-    return DeckExecutableCase(case_index, start_line_no, end_line_no, parsed)
+    return DeckExecutableCase(case_index, start_line_no, end_line_no, parsed, arrester_fit_request)
 end
 
 """

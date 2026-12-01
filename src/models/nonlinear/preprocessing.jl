@@ -526,13 +526,21 @@ function _zno_fit_for_breakpoints(
     for segment_index in 1:(length(breakpoints) - 1)
         first_index = breakpoints[segment_index]
         last_index = breakpoints[segment_index + 1]
-        exponent =
-            (log_current[last_index] - log_current[first_index]) /
-            (log_voltage[last_index] - log_voltage[first_index])
-        exponent > 0.0 ||
-            throw(ArgumentError("ZnO voltage exponent must be positive"))
-        coefficient =
-            exp(log_current[first_index] - exponent * log_voltage[first_index])
+        exponent, log_coefficient = if fit_mode === :single_log_least_squares
+            mean_voltage = sum(log_voltage) / length(log_voltage)
+            mean_current = sum(log_current) / length(log_current)
+            centered_voltage = log_voltage .- mean_voltage
+            centered_current = log_current .- mean_current
+            slope = sum(centered_voltage .* centered_current) / sum(abs2, centered_voltage)
+            slope, mean_current - slope * mean_voltage
+        else
+            slope = (log_current[last_index] - log_current[first_index]) /
+                    (log_voltage[last_index] - log_voltage[first_index])
+            slope, log_current[first_index] - slope * log_voltage[first_index]
+        end
+        exponent > 0.0 && isfinite(exponent) ||
+            throw(ArgumentError("ZnO voltage exponent must be finite and positive"))
+        coefficient = exp(log_coefficient)
         local_errors = Float64[]
         for index in first_index:last_index
             prediction = coefficient * normalized_voltage[index]^exponent
@@ -674,6 +682,18 @@ function zinc_oxide_piecewise_fit(
         result.continuous,
         result.fit_checks_passed &&
             result.maximum_relative_current_error <= tolerance,
+    )
+end
+
+# OVER42 fits all points in the log plane, unlike the endpoint-constrained
+# piecewise fitter. The single fitted law uses the same typed result and checks.
+function _zinc_oxide_single_log_least_squares_fit(current_a, voltage_v, reference_voltage_v)
+    length(current_a) == length(voltage_v) && length(current_a) >= 2 ||
+        throw(ArgumentError("ZnO least squares requires matching current and voltage samples"))
+    currents = _checked_strictly_increasing_positive(current_a, "ZnO currents")
+    voltages = _checked_strictly_increasing_positive(voltage_v, "ZnO voltages")
+    return _zno_fit_for_breakpoints(
+        currents, voltages, reference_voltage_v, [1, length(currents)], :single_log_least_squares,
     )
 end
 
