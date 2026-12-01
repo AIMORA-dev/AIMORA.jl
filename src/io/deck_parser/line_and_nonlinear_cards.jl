@@ -384,9 +384,9 @@ function parse_saturated_transformer_winding_line!(
     from_node_text = fixed_field(image, 3, 8)
     isempty(from_node_text) && return false
     to_node_text = fixed_field(image, 9, 14)
-    resistance = fixed_float_value(image, 27, 32)
-    inductance = fixed_float_value(image, 33, 38)
-    turns = fixed_float_value(image, 39, 44)
+    resistance = _tryparse_fixed_float(fixed_field(image, 27, 32), 2)
+    inductance = _tryparse_fixed_float(fixed_field(image, 33, 38), 2)
+    turns = _tryparse_fixed_float(fixed_field(image, 39, 44), 2)
     inherited = resistance === nothing && inductance === nothing && turns === nothing
     stored_resistance = inherited ? missing : something(resistance, 0.0)
     stored_inductance = inherited ? missing : something(inductance, 0.0)
