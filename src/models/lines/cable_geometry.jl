@@ -1581,7 +1581,37 @@ const LINE_ANNULAR_K_QUADRATURE = (
     (44.876958005811439, 0.023541133633104741),
 )
 
+function _small_annular_bessel_series(square_over_four::ComplexF64)
+    # The harmonic-number series and its derivative give K₀ and K₁.
+    # At |x| ≤ 3.75 the first omitted term of the derivative sum is below 2e-35.
+    term = i0 = i1_over_half_x = one(square_over_four)
+    harmonic = 0.0
+    k0_sum = k1_sum = zero(square_over_four)
+    for n in 1:24
+        term *= square_over_four / (n * n)
+        harmonic += inv(Float64(n))
+        i0 += term
+        i1_over_half_x += term / (n + 1)
+        addend = harmonic * term
+        k0_sum += addend
+        k1_sum += n * addend
+    end
+    return i0, i1_over_half_x, k0_sum, i0 - 2 * k1_sum
+end
+
+function _small_annular_bessel_i0_i1_k0_k1(x::ComplexF64)
+    i0, i1_over_half_x, k0_sum, k1_core = _small_annular_bessel_series(x * x / 4)
+    i1 = (x / 2) * i1_over_half_x
+    logarithm = log(x / 2) + 0.5772156649015329
+    k0 = k0_sum - logarithm * i0
+    k1 = k1_core / x + logarithm * i1
+    return i0, i1, k0, k1
+end
+
 function _moderate_annular_bessel_i0_i1_k0_k1(x::ComplexF64)
+    if abs(x) <= LINE_SKIN_EFFECT_I_APPROX_LIMIT
+        return _small_annular_bessel_i0_i1_k0_k1(x)
+    end
     # eˣKₙ(x) uses v = √(2Re(x)) sinh(t/2) in the decaying integral.
     # On the admitted diffusion ray, the e⁻⁴⁵ tail is less than 1.1e-20.
     real_argument = real(x)
@@ -1770,7 +1800,24 @@ function cable_skin_effect_internal_impedance(
 
     x1 = ComplexF64(inner) * sjw
     use_scaled = abs(x2) >= 10.0 && abs(x1) > LINE_SKIN_EFFECT_I_APPROX_LIMIT
-    if !use_scaled && abs(x1) > LINE_SKIN_EFFECT_I_APPROX_LIMIT
+    if abs(x2) <= LINE_SKIN_EFFECT_I_APPROX_LIMIT
+        # Cancel the common complex logarithm and the diffusion phase before
+        # dividing. Otherwise the tiny reactance comes from two large terms.
+        outer_square = ComplexF64(0.0, abs2(x2))
+        ratio = inner / outer
+        inner_square = ComplexF64(0.0, abs2(x1))
+        _, inner_i1_core, _, inner_k1_core =
+            _small_annular_bessel_series(inner_square / 4)
+        outer_i0, outer_i1_core, outer_k0_sum, outer_k1_core =
+            _small_annular_bessel_series(outer_square / 4)
+        log_ratio = ratio < 0.5 ? log(ratio) : log1p(-wall / outer)
+        inner_term = (inner_square / 2) * inner_i1_core
+        numerator = outer_i0 * inner_k1_core +
+            (outer_k0_sum + log_ratio * outer_i0) * inner_term
+        denominator = outer_i1_core * (inner_k1_core + log_ratio * inner_term) -
+            ratio^2 * inner_i1_core * outer_k1_core
+        return (2 * u2p * permeability_ratio / outer / outer) * (numerator / denominator)
+    elseif abs(x2) < 10.0
         _, inner_i1, _, inner_k1 = _moderate_annular_bessel_i0_i1_k0_k1(x1)
         outer_i0, outer_i1, outer_k0, outer_k1 = _moderate_annular_bessel_i0_i1_k0_k1(x2)
     else
