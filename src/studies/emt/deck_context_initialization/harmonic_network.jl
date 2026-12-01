@@ -533,10 +533,32 @@ function _stamp_deck_induction_machine_steady_state_admittance!(
     return matrix
 end
 
+function _deck_coupled_dq_operating_frequency_hz(
+    parsed::DeckParser.DeckParseResult,
+    machine_index::Int,
+)
+    frequency_hz = _deck_steady_state_frequency_hz(parsed)
+    card = _deck_universal_machine_definition(parsed, machine_index, 1)
+    section = _deck_universal_machine_section(parsed)
+    if card.machine_type == 3 && section.initialization_mode == :automatic &&
+       section.parameter_basis == :physical_si &&
+       DeckParser.deck_fixed_time_horizon_options(parsed).x_frequency_hz > 0.0
+        # The reactance allocation frequency does not set the rotor's synchronous speed.
+        terminals = DeckParser.deck_universal_machine_terminal_rows(parsed)
+        power_nodes = [
+            row.terminal_node_value for row in terminals
+            if row.machine_index == machine_index && row.terminal_index <= 3
+        ]
+        partition = DeckParser.deck_steady_state_frequency_partition(parsed)
+        return _steady_state_terminal_frequency_hz(partition, power_nodes, frequency_hz)
+    end
+    return frequency_hz
+end
+
 function _deck_induction_machine_steady_state_equivalent(
     parsed::DeckParser.DeckParseResult,
     machine_index::Int;
-    frequency_hz::Real=_deck_steady_state_frequency_hz(parsed),
+    frequency_hz::Real=_deck_coupled_dq_operating_frequency_hz(parsed, machine_index),
 )
     card2 = _deck_universal_machine_definition(parsed, machine_index, 2)
     card4 = _deck_universal_machine_definition(parsed, machine_index, 4)

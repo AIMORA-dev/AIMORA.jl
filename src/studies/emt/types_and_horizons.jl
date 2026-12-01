@@ -1985,7 +1985,7 @@ function deck_coupled_dq_machine_parameters(
     card3.value2 === missing &&
         throw(ArgumentError("induction-machine q-axis inductance is missing"))
     section = _deck_universal_machine_section(parsed)
-    angular_frequency_rad_s = 2.0 * pi * _deck_steady_state_frequency_hz(parsed)
+    angular_frequency_rad_s = 2.0 * pi * _deck_coupled_dq_operating_frequency_hz(parsed, machine_index)
     inductance_scale =
         section.parameter_basis == :power_frequency_normalized ?
         inv(angular_frequency_rad_s) : 1.0
@@ -2042,7 +2042,7 @@ function deck_coupled_dq_machine_state(
     parsed::DeckParser.DeckParseResult,
     initial_history_currents::AbstractVector{<:Real};
     machine_index::Int=1,
-    power_frequency_hz::Real=_deck_steady_state_frequency_hz(parsed),
+    power_frequency_hz::Real=_deck_coupled_dq_operating_frequency_hz(parsed, machine_index),
     initial_current_values::Union{Nothing,AbstractVector{<:Real}}=nothing,
 )
     card1 = _deck_universal_machine_definition(parsed, machine_index, 1)
