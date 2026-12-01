@@ -1398,6 +1398,7 @@ function parse_bpa_fixed_branch_copy_reference!(
     ;
     output_code::Union{Nothing,Int}=nothing,
     branch_layout_kind::Symbol=:fixed_copy_reference,
+    unit_frequencies::Union{Nothing,Tuple{Float64,Float64}}=nothing,
 )::Bool
     name = bpa_fixed_owner_name(result, "branch")
     from_index = node_id!(result, from_node)
@@ -1407,6 +1408,32 @@ function parse_bpa_fixed_branch_copy_reference!(
         from_index,
         to_index,
     )
+    reference_name = result.element_names[reference_index]
+    reference_line = result.element_line_numbers[reference_index]
+    row_index = findlast(row -> row.name == reference_name && row.line_no == reference_line,
+                         result.over2_branch_rows)
+    row = row_index === nothing ? nothing : result.over2_branch_rows[row_index]
+    if unit_frequencies !== nothing
+        if branch_type != 0 || !(element isa SeriesRLCBranch) || row === nothing ||
+           row.branch_type != 0 || row.source_kind != :scalar || row.layout_kind == :free_field ||
+           min(row.raw_resistance, row.raw_inductance, row.raw_capacitance) <= 0.0
+            add_issue!(result.validation, unknown_field(
+                "line $line_no",
+                "\$UNITS is unsupported for this fixed-field branch COPY target",
+            ))
+            return true
+        end
+        inductance = fixed_card_branch_timestep_inductance(row.raw_inductance, first(unit_frequencies))
+        capacitance = fixed_card_branch_timestep_capacitance(row.raw_capacitance, last(unit_frequencies))
+        if !(isfinite(inductance) && inductance > 0.0 && isfinite(capacitance) && capacitance > 0.0)
+            add_issue!(result.validation, invalid_value(
+                "line $line_no",
+                "OVER2 scalar branch COPY requires finite positive SI inductance and capacitance",
+            ))
+            return true
+        end
+        element = SeriesRLCBranch(from_index, to_index, row.raw_resistance, inductance, capacitance)
+    end
     if element === nothing
         record_fixed_blocker!(result, :bpa_fixed_branch_blocked,
                               :bpa_fixed_branch_blocked_copy_reference)
@@ -1432,15 +1459,9 @@ function parse_bpa_fixed_branch_copy_reference!(
             record_bpa_branch_output_requests_by_code!(result, line_no, name, output_code)
         end
         if length(result.validation.issues) == initial_issues
-            reference_name = result.element_names[reference_index]
-            reference_line_no = result.element_line_numbers[reference_index]
-            reference_row_index = findlast(result.over2_branch_rows) do row
-                row.name == reference_name && row.line_no == reference_line_no
-            end
-            reference_row_index === nothing && throw(ArgumentError(
+            row === nothing && throw(ArgumentError(
                 "accepted OVER2 COPY reference is missing its typed branch row",
             ))
-            reference_row = result.over2_branch_rows[reference_row_index]
             push_over2_branch_row!(
                 result,
                 length(result.elements),
@@ -1451,9 +1472,9 @@ function parse_bpa_fixed_branch_copy_reference!(
                 reference_kind,
                 result.element_names[reference_index],
                 result.element_line_numbers[reference_index],
-                reference_row.raw_resistance,
-                reference_row.raw_inductance,
-                reference_row.raw_capacitance,
+                row.raw_resistance,
+                row.raw_inductance,
+                row.raw_capacitance,
                 resolved_output_code,
             )
         end
@@ -3210,7 +3231,8 @@ function parse_bpa_fixed_branch_card!(
             from_node,
             to_node,
             aux_1,
-            initial_issues,
+            initial_issues;
+            unit_frequencies,
         )
     end
     if uppercase(aux_1) == "BRANCH"

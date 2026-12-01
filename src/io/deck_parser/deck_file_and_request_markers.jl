@@ -1114,6 +1114,9 @@ function _parse_deck_records(
             scalar = length(result.over2_branch_rows) == previous_rows + 1 &&
                 last(result.over2_branch_rows).source_kind == :scalar &&
                 last(result.over2_branch_rows).layout_kind != :free_field
+            grounded_rlc_copy = length(result.over2_branch_rows) == previous_rows + 1 &&
+                last(result.over2_branch_rows).layout_kind == :fixed_grounded_scalar_branch_reference &&
+                last(result.elements) isa SeriesRLCBranch
             coupled = length(result.coupled_line_rows) == previous_coupled_rows + 1 &&
                 last(result.coupled_line_rows).line_kind == :mutual_source_equivalent
             phase_pi = length(result.coupled_phase_pi_section_rows) == previous_phase_pi_rows + 1
@@ -1124,7 +1127,7 @@ function _parse_deck_records(
             if distributed && something(fixed_int_value(fixed_image(line), 51, 52), 0) != 0
                 push!(distributed_non_rlc_unit_lines, line_no)
             end
-            if !accepted || !(scalar || coupled || phase_pi || continuation || distributed)
+            if !accepted || !(scalar || grounded_rlc_copy || coupled || phase_pi || continuation || distributed)
                 add_issue!(result.validation, unknown_field(
                     "line $line_no",
                     "\$UNITS is unsupported for this fixed-field branch layout",

@@ -893,7 +893,8 @@ function parse_fixed_grounded_scalar_branch_reference_row!(
     from_node::AbstractString,
     to_node::AbstractString,
     reference_node::AbstractString,
-    initial_issues::Int,
+    initial_issues::Int;
+    unit_frequencies::Union{Nothing,Tuple{Float64,Float64}}=nothing,
 )::Bool
     reference_index =
         fixed_branch_reference_by_existing_node_pair(result, reference_node, "0")
@@ -918,6 +919,13 @@ function parse_fixed_grounded_scalar_branch_reference_row!(
         result.elements[reference_index] isa CapacitorBranch ?
         :fixed_single_terminal_capacitance_reference :
         :fixed_grounded_scalar_branch_reference
+    if unit_frequencies === nothing && result.elements[reference_index] isa SeriesRLCBranch
+        allocation_basis = fixed_branch_unit_frequencies(result, line_no)
+        reference_basis = fixed_branch_unit_frequencies(result, result.element_line_numbers[reference_index])
+        if allocation_basis != reference_basis
+            unit_frequencies = allocation_basis
+        end
+    end
     return parse_bpa_fixed_branch_copy_reference!(
         result,
         image,
@@ -929,6 +937,7 @@ function parse_fixed_grounded_scalar_branch_reference_row!(
         reference_kind,
         initial_issues;
         branch_layout_kind = reference_kind,
+        unit_frequencies,
     )
 end
 
