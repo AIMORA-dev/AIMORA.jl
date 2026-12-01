@@ -142,6 +142,19 @@ end
 DeckAuxiliaryStudyRun(args::Vararg{Any,8}) = DeckAuxiliaryStudyRun(args..., nothing, nothing)
 DeckAuxiliaryStudyRun(args::Vararg{Any,9}) = DeckAuxiliaryStudyRun(args..., nothing)
 
+"""A requested, oriented steady electrical output in peak SI units."""
+struct DeckSteadyElectricalPhasorRow
+    name::Symbol
+    quantity::Symbol
+    unit::Symbol
+    phasor::ComplexF64
+end
+
+struct DeckSteadyElectricalReport
+    frequency_hz::Float64
+    rows::Vector{DeckSteadyElectricalPhasorRow}
+end
+
 struct DeckCaseRun
     case_index::Int
     start_line_no::Int
@@ -154,10 +167,12 @@ struct DeckCaseRun
     initialization_source_case_index::Union{Nothing,Int}
     ensemble::Union{Nothing,EMTEnsembleResult}
     statistics_archive::Union{Nothing,EMTStatisticsArchiveReport}
+    steady_electrical::Union{Nothing,DeckSteadyElectricalReport}
 end
 
 DeckCaseRun(args::Vararg{Any,9}) = DeckCaseRun(args..., nothing, nothing)
 DeckCaseRun(args::Vararg{Any,10}) = DeckCaseRun(args..., nothing)
+DeckCaseRun(args::Vararg{Any,11}) = DeckCaseRun(args..., nothing)
 
 struct DeckCaseSequenceRun
     source::String
@@ -737,6 +752,49 @@ function _case_execution_kind(
     ))
 end
 
+function _deck_scalar_rl_steady_report_branch(parsed, time_horizon)
+    time_horizon === :deck && iszero(DeckParser.deck_fixed_time_horizon_options(parsed).tmax_s) ||
+        return nothing
+    _deck_uses_scalar_reactive_ac_startup(parsed) &&
+        length(parsed.over5a_source_rows) == 1 &&
+        length(parsed.over2_branch_rows) == 1 &&
+        length(parsed.node_map) == 1 &&
+        isempty(parsed.node_initial_condition_rows) &&
+        isempty(DeckParser.deck_fixed_source_constraint_rows(parsed)) || return nothing
+    source = only(parsed.over5a_source_rows)
+    row = only(parsed.over2_branch_rows)
+    source.layout_kind === :fixed_field && source.iform == 14 && source.tstart < 0.0 &&
+        row.layout_kind === :fixed_compact_implied_decimal && row.branch_type == 0 &&
+        row.output_code in (1, 2, 3) || return nothing
+    branch = parsed.elements[findfirst(==(row.name), parsed.element_names)]
+    branch isa SeriesRLBranch && branch.r > 0.0 && branch.l > 0.0 &&
+        (branch.a, branch.b) in ((source.node_value, 0), (0, source.node_value)) ||
+        return nothing
+    return branch
+end
+
+function _deck_scalar_rl_steady_report(parsed, branch, sample)
+    phasors = sample.node_voltage_phasors
+    frequency = sample.steady_state_frequency_hz
+    from = branch.a == 0 ? 0.0 : phasors[branch.a]
+    to = branch.b == 0 ? 0.0 : phasors[branch.b]
+    branch_voltage = from - to
+    branch_current = branch_voltage / complex(branch.r, 2pi * frequency * branch.l)
+    rows = DeckSteadyElectricalPhasorRow[
+        DeckSteadyElectricalPhasorRow(channel.name, :node_voltage, :V, phasors[parsed.node_map[channel.node]])
+        for channel in parsed.over16_output_channels
+    ]
+    append!(rows, [
+        DeckSteadyElectricalPhasorRow(output.name, :branch_voltage, :V, branch_voltage)
+        for output in parsed.over16_branch_voltage_outputs
+    ])
+    append!(rows, [
+        DeckSteadyElectricalPhasorRow(output.name, :branch_current, :A, branch_current)
+        for output in parsed.over16_branch_current_outputs
+    ])
+    return DeckSteadyElectricalReport(frequency, rows)
+end
+
 """
 Execute each case in deck order. A fixed-card ensemble uses its own deck horizon
 and returns its realizations in `DeckCaseRun.ensemble`. Ordinary cases return a
@@ -746,6 +804,8 @@ separate EMT case. Ensemble seeding and optional SANDNM table input follow
 `run_deck_emt_ensemble`. SOS and TABULATE use `statistics_archive_directory`
 for complete, explicit-ID SYSTEMATIC archives. TABULATE returns a typed
 `DeckCaseRun.statistics_archive` without executing an EMT case.
+Supported zero-duration scalar R-L cases in the fixed deck horizon also
+return the requested peak SI phasors in `DeckCaseRun.steady_electrical`.
 """
 function run_deck_case_sequence_emt(
     sequence::DeckParser.DeckCaseSequence;
@@ -797,6 +857,7 @@ function run_deck_case_sequence_emt(
         trace = nothing
         ensemble = nothing
         statistics_archive = nothing
+        steady_electrical = nothing
         energizations = DeckParser.deck_output_schedule_options(parsed).energization_count
         salvage_id = _statistics_salvage_id(parsed)
         tabulation_id = data_case.statistics_tabulation_id
@@ -840,14 +901,24 @@ function run_deck_case_sequence_emt(
         elseif execution_kind in (:emt, :emt_with_auxiliary)
             case_random_word = uses_random ? random_word : nothing
             if initialization === nothing
-                trace = _run_deck_emt(
-                    parsed;
-                    dt_s,
-                    t_end_s,
-                    time_horizon,
-                    output_schedule,
-                    case_random_word,
-                )
+                branch = _deck_scalar_rl_steady_report_branch(parsed, time_horizon)
+                if branch === nothing
+                    trace = _run_deck_emt(
+                        parsed;
+                        dt_s,
+                        t_end_s,
+                        time_horizon,
+                        output_schedule,
+                        case_random_word,
+                    )
+                else
+                    workspace = EMTStudyWorkspace(prepare_emt_study(parsed;
+                        dt_s, t_end_s, time_horizon, output_schedule))
+                    trace = evaluate_emt_study!(workspace)
+                    steady_electrical = _deck_scalar_rl_steady_report(
+                        parsed, branch, workspace.runtime.steady_state_initial_sample,
+                    )
+                end
             else
                 initialization_source_case_index =
                     initialization.mapped_from_case_index
@@ -914,6 +985,7 @@ function run_deck_case_sequence_emt(
                 initialization_source_case_index,
                 ensemble,
                 statistics_archive,
+                steady_electrical,
             ),
         )
     end
@@ -1222,6 +1294,19 @@ function write_deck_case_sequence_summary(
                             ", unit = ", _toml_text(unit),
                             ", real = ", real(row.phasor), ", imaginary = ", imag(row.phasor),
                             ", magnitude = ", row.magnitude, ", phase_deg = ", row.phase_deg, "},")
+                end
+                println(io, "]")
+            end
+            electrical_report = data_case.steady_electrical
+            if electrical_report !== nothing
+                println(io, "steady_electrical_frequency_hz = ", electrical_report.frequency_hz)
+                println(io, "steady_electrical_rows = [")
+                for row in electrical_report.rows
+                    println(io, "  {name = ", _toml_text(String(row.name)),
+                            ", quantity = ", _toml_text(String(row.quantity)),
+                            ", unit = ", _toml_text(String(row.unit)),
+                            ", real = ", real(row.phasor), ", imaginary = ", imag(row.phasor),
+                            ", magnitude = ", abs(row.phasor), ", phase_deg = ", rad2deg(angle(row.phasor)), "},")
                 end
                 println(io, "]")
             end
