@@ -776,6 +776,8 @@ function single_terminal_capacitance_row(image::AbstractString,
     )
     compact[1] === nothing && compact[2] === nothing && compact[3] !== nothing ||
         return false
+    # OVER42 punches gapless Type 92 with blank R and L and a 5555 marker.
+    fixed_field(image, 1, 2) == "92" && compact[3] == 5555.0 && return false
     return true
 end
 
@@ -1480,8 +1482,14 @@ function parse_zinc_oxide_initialization_row!(
     nonlinear_row_index::Int,
 )::Bool
     initial_issues = length(result.validation.issues)
-    values = zinc_oxide_three_value_row!(result, line, line_no, "initialization")
-    values === nothing && return true
+    values = zinc_oxide_table_values(line)
+    if values === nothing || !(2 <= length(values) <= 3)
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "expected zinc-oxide reference voltage, flashover voltage, and optional initial voltage",
+        ))
+        return true
+    end
+    initial_voltage = length(values) == 3 ? values[3] : 0.0
     push!(
         result.zinc_oxide_initialization_rows,
         DeckZincOxideInitializationRow(
@@ -1489,7 +1497,7 @@ function parse_zinc_oxide_initialization_row!(
             line_no,
             values[1],
             values[2],
-            values[3],
+            initial_voltage,
             String(line),
         ),
     )
