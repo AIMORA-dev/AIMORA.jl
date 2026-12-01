@@ -220,6 +220,7 @@ function _overhead_line_physical_impedance(
     frequency_hz::Float64,
     earth_resistivity_ohm_m::Float64,
     earth_return_correction_applied::Bool,
+    segmented_shield_wires::Bool,
 )
     count = length(conductors)
     omega = 2.0 * pi * frequency_hz
@@ -244,6 +245,9 @@ function _overhead_line_physical_impedance(
                 earth_resistivity_ohm_m,
                 frequency_hz,
             ) : 0.0im)
+        elseif segmented_shield_wires && (first.phase_number == 0 || second.phase_number == 0)
+            # Segmented shield wires retain self impedance and contribute no series mutual term.
+            0.0im
         else
             direct_distance = hypot(
                 dx,
@@ -405,6 +409,7 @@ function overhead_line_constants(
     frequency_hz::Real;
     conductance_mho_per_mile::Real = 3.22e-9,
     earth_return_correction_tolerance::Real = 1.0e-6,
+    segmented_shield_wires::Bool = false,
 )
     isempty(conductors) &&
         throw(ArgumentError("overhead line requires physical conductors"))
@@ -434,6 +439,7 @@ function overhead_line_constants(
         frequency,
         earth_resistivity,
         correction_applied,
+        segmented_shield_wires,
     )
     phase_capacitance, phase_impedance = _overhead_line_phase_matrices(
         conductor_rows,
