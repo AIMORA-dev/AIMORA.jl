@@ -1610,6 +1610,36 @@ function _thin_annular_surface_ratio(
     return numerator / denominator
 end
 
+function _low_frequency_annular_impedance(
+    inner::Float64,
+    outer::Float64,
+    omega::Float64,
+    permeability_over_two_pi::Float64,
+)
+    radius_ratio = inner / outer
+    squared_ratio = radius_ratio * radius_ratio
+    wall = outer - inner
+    area_fraction = (wall / outer) * (1.0 + radius_ratio)
+    resistance = (2 * permeability_over_two_pi / outer) / wall / (1.0 + radius_ratio)
+    # Uniform current gives L = μ/(4π) * s * ∫₀¹ t²/(1-s+s*t) dt,
+    # where s is the fraction of the cross-section occupied by the conductor.
+    if squared_ratio >= 0.5
+        term = integral = 1.0 / 3.0
+        for n in 1:80
+            term *= area_fraction * n / (n + 3)
+            integral += term
+            term <= eps(integral) && break
+        end
+        inductance = (permeability_over_two_pi / 2) * area_fraction * integral
+    else
+        fourth_power = squared_ratio * squared_ratio
+        log_term = iszero(squared_ratio) ? 0.0 : -0.5 * fourth_power * log(squared_ratio)
+        numerator = 0.25 - squared_ratio + 0.75 * fourth_power + log_term
+        inductance = permeability_over_two_pi * numerator / (area_fraction * area_fraction)
+    end
+    return ComplexF64(resistance, omega * inductance)
+end
+
 function cable_skin_effect_internal_impedance(
     inner_diffusion_factor::Real,
     outer_diffusion_factor::Real,
@@ -1639,6 +1669,9 @@ function cable_skin_effect_internal_impedance(
         # Factor jω/(x₂ δ) as a real value to retain a small inductive component.
         ratio = _thin_annular_surface_ratio(wall / inner, (wall * wall) * cjw)
         return (u2p * permeability_ratio / (outer * wall)) * ratio
+    end
+    if inner > 0.0 && abs(x2) <= 0.01
+        return _low_frequency_annular_impedance(inner, outer, omega, u2p * permeability_ratio)
     end
     small_inner_threshold = 0.5 * tolerance / 1000.0 * 1.0e-3 / 100.0
     if inner < small_inner_threshold
