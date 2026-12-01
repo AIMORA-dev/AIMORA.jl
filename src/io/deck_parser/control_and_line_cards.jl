@@ -1425,14 +1425,34 @@ function parse_synchronous_machine_model_parameter!(
     line_no::Int,
     parameter_kind::Symbol,
 )::Bool
-    values = synchronous_machine_numeric_values!(
-        result,
-        tokens,
-        line_no,
-        "synchronous_machine_$(String(parameter_kind))",
-    )
-    values === nothing && return true
-    positional_values = synchronous_machine_model_positional_values(line, parameter_kind)
+    if parameter_kind == :model_option
+        # The direct SMDAT option card starts with ten unused columns.
+        image = fixed_image(line)
+        positional_values = Union{Missing,Float64}[]
+        for (index, field) in enumerate(("AD1", "AD2", "AQ1", "AQ2", "QAA", "QAB", "QAC"))
+            first_col, last_col = 10 * index + 1, 10 * index + 10
+            if isempty(fixed_field(image, first_col, last_col))
+                push!(positional_values, missing)
+                continue
+            end
+            value = fixed_float_or_default!(
+                result, image, line_no, first_col, last_col, field, 0.0;
+                implied_decimal_places = 6,
+            )
+            value === nothing && return true
+            push!(positional_values, value)
+        end
+        values = collect(skipmissing(positional_values))
+    else
+        values = synchronous_machine_numeric_values!(
+            result,
+            tokens,
+            line_no,
+            "synchronous_machine_$(String(parameter_kind))",
+        )
+        values === nothing && return true
+        positional_values = synchronous_machine_model_positional_values(line, parameter_kind)
+    end
     push!(
         result.synchronous_machine_model_parameter_rows,
         DeckSynchronousMachineModelParameterRow(
