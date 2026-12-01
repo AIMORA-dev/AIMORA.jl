@@ -8,8 +8,12 @@ using ..DeckParser:
     DeckParseResult,
     assert_deck_valid!,
     deck_line_constants_frequency_cards,
-    deck_line_constants_physical_conductors
+    deck_line_constants_physical_conductors,
+    line_constants_metric_units
 using ..Lines:
+    LINE_FOOT_LENGTH_M,
+    LINE_INCH_LENGTH_M,
+    LINE_MILE_LENGTH_M,
     OverheadLineConductor,
     OverheadLineConstants,
     cable_frequency_scan_loop_schedule,
@@ -24,7 +28,11 @@ struct LineConstantsStudyResult
     physical_conductors::Vector{DeckLineConstantsPhysicalConductor}
     frequency_results::Vector{OverheadLineConstants}
     physical_checks_passed::Bool
+    metric_report::Bool
 end
+
+LineConstantsStudyResult(source, conductors, results, passed) =
+    LineConstantsStudyResult(source, conductors, results, passed, false)
 
 function _overhead_line_conductor(row::DeckLineConstantsPhysicalConductor)
     return OverheadLineConductor(
@@ -106,6 +114,7 @@ function run_line_constants_study(parsed::DeckParseResult)
         physical_rows,
         results,
         checks,
+        line_constants_metric_units(parsed),
     )
 end
 
@@ -153,10 +162,13 @@ end
 function _write_conductor_table(io::IO, result::LineConstantsStudyResult)
     println(io)
     println(io, "PHYSICAL CONDUCTORS")
-    println(
-        io,
-        "ROW PHASE BUNDLE R(OHM/MILE) DIAMETER(IN) X(FT) HEIGHT(FT) NAME",
-    )
+    metric = result.metric_report
+    per_length = metric ? 1000 / LINE_MILE_LENGTH_M : 1.0
+    diameter_scale = metric ? 100 * LINE_INCH_LENGTH_M : 1.0
+    position_scale = metric ? LINE_FOOT_LENGTH_M : 1.0
+    heading = metric ? "R(OHM/KM) DIAMETER(CM) X(M) HEIGHT(M)" :
+                       "R(OHM/MILE) DIAMETER(IN) X(FT) HEIGHT(FT)"
+    println(io, "ROW PHASE BUNDLE ", heading, " NAME")
     for (index, row) in enumerate(result.physical_conductors)
         @printf(
             io,
@@ -164,17 +176,19 @@ function _write_conductor_table(io::IO, result::LineConstantsStudyResult)
             index,
             row.phase_number,
             row.bundle_ordinal,
-            row.resistance_ohm_per_mile,
-            row.diameter_inches,
-            row.horizontal_ft,
-            row.average_height_ft,
+            row.resistance_ohm_per_mile * per_length,
+            row.diameter_inches * diameter_scale,
+            row.horizontal_ft * position_scale,
+            row.average_height_ft * position_scale,
         )
         isempty(row.conductor_name) ? println(io) : println(io, ' ', row.conductor_name)
     end
     return nothing
 end
 
-function _write_frequency_result(io::IO, result::OverheadLineConstants)
+function _write_frequency_result(io::IO, result::OverheadLineConstants, metric::Bool)
+    length_unit = metric ? "KM" : "MILE"
+    per_length = metric ? 1000 / LINE_MILE_LENGTH_M : 1.0
     println(io)
     println(io, "FREQUENCY RESULT")
     @printf(io, "FREQUENCY_HZ %.12g\n", result.frequency_hz)
@@ -189,58 +203,59 @@ function _write_frequency_result(io::IO, result::OverheadLineConstants)
         "EARTH_RETURN_CORRECTION_APPLIED ",
         result.earth_return_correction_applied,
     )
-    @printf(io, "CONDUCTANCE_MHO_PER_MILE %.12g\n", result.conductance_mho_per_mile)
+    @printf(io, "CONDUCTANCE_MHO_PER_%s %.12g\n", length_unit,
+            result.conductance_mho_per_mile * per_length)
     println(io, "PHASE_COUNT ", result.phase_count)
     println(io, "GROUNDED_CONDUCTOR_COUNT ", result.grounded_conductor_count)
 
     _write_real_matrix(
         io,
         "CAPACITANCE MATRIX FOR PHYSICAL CONDUCTORS",
-        result.physical_capacitance_matrix_f_per_mile,
-        "F/MILE",
+        result.physical_capacitance_matrix_f_per_mile * per_length,
+        "F/$length_unit",
     )
     _write_real_matrix(
         io,
         "CAPACITANCE MATRIX FOR EQUIVALENT PHASE CONDUCTORS",
-        result.equivalent_phase_capacitance_matrix_f_per_mile,
-        "F/MILE",
+        result.equivalent_phase_capacitance_matrix_f_per_mile * per_length,
+        "F/$length_unit",
     )
     _write_complex_matrix(
         io,
         "CAPACITANCE MATRIX FOR SEQUENCE COMPONENTS",
-        result.sequence_capacitance_matrix_f_per_mile,
-        "F/MILE",
+        result.sequence_capacitance_matrix_f_per_mile * per_length,
+        "F/$length_unit",
     )
     _write_complex_matrix(
         io,
         "IMPEDANCE MATRIX FOR PHYSICAL CONDUCTORS",
-        result.physical_impedance_matrix_ohm_per_mile,
-        "OHM/MILE",
+        result.physical_impedance_matrix_ohm_per_mile * per_length,
+        "OHM/$length_unit",
     )
     _write_complex_matrix(
         io,
         "IMPEDANCE MATRIX FOR EQUIVALENT PHASE CONDUCTORS",
-        result.equivalent_phase_impedance_matrix_ohm_per_mile,
-        "OHM/MILE",
+        result.equivalent_phase_impedance_matrix_ohm_per_mile * per_length,
+        "OHM/$length_unit",
     )
     _write_complex_matrix(
         io,
         "IMPEDANCE MATRIX FOR SEQUENCE COMPONENTS",
-        result.sequence_impedance_matrix_ohm_per_mile,
-        "OHM/MILE",
+        result.sequence_impedance_matrix_ohm_per_mile * per_length,
+        "OHM/$length_unit",
     )
     _write_complex_matrix(
         io,
         "INVERTED IMPEDANCE MATRIX FOR PHYSICAL CONDUCTORS",
-        result.physical_inverse_impedance_matrix_mho_mile,
-        "MHO-MILE",
+        result.physical_inverse_impedance_matrix_mho_mile / per_length,
+        "MHO-$length_unit",
     )
 
     println(io)
     println(
         io,
-        "SEQUENCE |ZC|(OHM) ANGLE(DEG) ATTEN(DB/MILE) VELOCITY(MILE/S) " *
-        "WAVELENGTH(MILE) R(OHM/MILE) X(OHM/MILE) B(MHO/MILE)",
+        "SEQUENCE |ZC|(OHM) ANGLE(DEG) ATTEN(DB/$length_unit) VELOCITY($length_unit/S) " *
+        "WAVELENGTH($length_unit) R(OHM/$length_unit) X(OHM/$length_unit) B(MHO/$length_unit)",
     )
     for row in result.sequence_constants
         @printf(
@@ -249,12 +264,12 @@ function _write_frequency_result(io::IO, result::OverheadLineConstants)
             String(row.sequence),
             row.surge_impedance_magnitude_ohm,
             row.surge_impedance_angle_deg,
-            row.attenuation_db_per_mile,
-            row.velocity_miles_per_s,
-            row.wavelength_miles,
-            row.resistance_ohm_per_mile,
-            row.reactance_ohm_per_mile,
-            row.susceptance_mho_per_mile,
+            row.attenuation_db_per_mile * per_length,
+            row.velocity_miles_per_s / per_length,
+            row.wavelength_miles / per_length,
+            row.resistance_ohm_per_mile * per_length,
+            row.reactance_ohm_per_mile * per_length,
+            row.susceptance_mho_per_mile * per_length,
         )
     end
     println(io, "PHYSICAL_CHECKS_PASSED ", result.physical_checks_passed)
@@ -273,7 +288,7 @@ function write_line_constants_report(
         println(io, "SOURCE ", result.source)
         _write_conductor_table(io, result)
         for frequency_result in result.frequency_results
-            _write_frequency_result(io, frequency_result)
+            _write_frequency_result(io, frequency_result, result.metric_report)
         end
     end
     return abspath(path)

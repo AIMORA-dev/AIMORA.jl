@@ -145,6 +145,18 @@ function parse_line_constants_frequency_card!(
         "line_constants_conductance",
         0.0,
     )
+    if !iszero(earth_resistivity) && line_constants_metric_units(result)
+        if !isempty(result.line_constants_frequency_cards) ||
+           !iszero(distance) || !iszero(punch_request) ||
+           any(!iszero, alternate_flags) || !iszero(frequency_decade_count) ||
+           !iszero(line_model_punch_request) || !iszero(modal_output_flag) ||
+           !iszero(transform_output_flag)
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "METRIC LINE CONSTANTS supports single-frequency matrix studies without distance, punch or modal controls",
+            ))
+        end
+        conductance *= LINE_MILE_LENGTH_M / 1000
+    end
     if conductance == 0.0
         conductance = 3.22e-9
     end

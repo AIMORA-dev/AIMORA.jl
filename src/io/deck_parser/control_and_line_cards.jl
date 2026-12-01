@@ -3118,6 +3118,14 @@ function line_constants_option_card_kind(tokens)
     return nothing
 end
 
+function line_constants_metric_units(result::DeckParseResult)
+    for card in Iterators.reverse(result.control_cards)
+        card.kind === :line_constants_metric_units && return true
+        card.kind === :line_constants_english_units && return false
+    end
+    return false
+end
+
 function parse_line_constants_conductor_card!(
     result::DeckParseResult,
     line::AbstractString,
@@ -3126,6 +3134,13 @@ function parse_line_constants_conductor_card!(
 )::Bool
     option_kind = line_constants_option_card_kind(tokens)
     if option_kind !== nothing
+        if option_kind in (:line_constants_metric_units, :line_constants_english_units) &&
+           !isempty(result.line_constants_conductor_cards)
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "LINE CONSTANTS units must precede all conductor rows",
+            ))
+            return true
+        end
         record_control_card!(result, option_kind, tokens, line_no)
         return true
     end
@@ -3276,14 +3291,6 @@ function parse_line_constants_conductor_card!(
         8,
         :skin_effect_type,
     )
-    resistance = line_constants_inherited_float(
-        result,
-        resistance,
-        image,
-        9,
-        16,
-        :resistance_ohm_per_mile,
-    )
     reactance_type = line_constants_inherited_int(
         result,
         reactance_type,
@@ -3291,6 +3298,31 @@ function parse_line_constants_conductor_card!(
         17,
         18,
         :reactance_type,
+    )
+    if line_constants_metric_units(result)
+        if reactance_type != 1 || !(bundle_count in (0, 1)) || !iszero(bundle_spacing)
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "METRIC LINE CONSTANTS requires unbundled IX1 conductors",
+            ))
+            return true
+        end
+        km_per_mile = LINE_MILE_LENGTH_M / 1000
+        resistance *= km_per_mile
+        # OVER44 references IX1 reactance at one metre on METRIC cards.
+        spacing_shift = 0.024 * 2pi * log(LINE_FOOT_LENGTH_M)
+        reactance_or_gmr = (reactance_or_gmr + spacing_shift) * km_per_mile
+        diameter /= 100 * LINE_INCH_LENGTH_M
+        horizontal /= LINE_FOOT_LENGTH_M
+        tower_height /= LINE_FOOT_LENGTH_M
+        midspan_height /= LINE_FOOT_LENGTH_M
+    end
+    resistance = line_constants_inherited_float(
+        result,
+        resistance,
+        image,
+        9,
+        16,
+        :resistance_ohm_per_mile,
     )
     reactance_or_gmr = line_constants_inherited_float(
         result,
