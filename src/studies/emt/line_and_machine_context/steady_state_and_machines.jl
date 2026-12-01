@@ -439,6 +439,8 @@ function _seed_steady_state_network_state!(
     sample;
     stage_imposed_branch_voltage::Bool = false,
 )
+    any(element -> element isa SampledCurrentWaveLineGroup, context.system.elements) &&
+        throw(ArgumentError("fixed sampled-line current-wave groups require a cold initial state"))
     values = sample.node_voltage_values
     length(values) >= context.system.node_count ||
         throw(ArgumentError("steady-state network seed must cover context nodes"))

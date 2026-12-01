@@ -44,6 +44,7 @@ using ..Lines:
     sampled_current_wave_line,
     SampledFrequencyDependentLine,
     SampledFrequencyDependentLineGroup,
+    SampledCurrentWaveLineGroup,
     SemlyenModeParameters,
     SemlyenRationalTerm,
     HistoricalMartiLine,

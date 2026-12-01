@@ -1204,6 +1204,12 @@ function parse_fixed_card_coupled_line_row!(
     end
     sampled_frequency_data_requested = descriptor.kind == :distributed_transmission_line &&
         something(fixed_int_value(image, 53, 54), 0) < 0
+    if sampled_frequency_data_requested && descriptor.phase_index == 3 &&
+       fixed_int_value(image, 53, 54) == -1 && fixed_int_value(image, 55, 56) == 3
+        push!(result.control_cards, DeckControlCard(
+            :sampled_line_three_phase_current_waves, "", line_no, String[],
+        ))
+    end
     if sampled_frequency_data_requested && descriptor.phase_index == 1 &&
        isempty(reference_from) && isempty(reference_to) && fixed_int_value(image, 51, 52) == 1
         push!(result.control_cards, DeckControlCard(

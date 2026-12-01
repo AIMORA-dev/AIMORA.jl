@@ -447,10 +447,13 @@ end
 function _portable_emt_element_state_fields(
     line::SampledFrequencyDependentLineGroup,
     index::Integer,
-    name::Symbol,
+    name::Symbol;
+    current_waves::Bool=false,
 )
     prefix = _portable_emt_element_prefix(index)
-    fields = _portable_emt_element_identity_field(index, name, "sampled_frequency_dependent_line_group")
+    kind = current_waves ? "sampled_current_wave_line_group" : "sampled_frequency_dependent_line_group"
+    wave_unit = current_waves ? "A" : "V"
+    fields = _portable_emt_element_identity_field(index, name, kind)
     append!(fields, PortableSnapshotStateField[
         _portable_emt_state_field("$prefix.modal_line_count", "emt.sampled_line_group", :checkpoint, "1", length(line.modal_lines)),
         _portable_emt_array_field("$prefix.phase_to_modal", "emt.sampled_line_group", :checkpoint, "1", ["row", "column"], line.phase_to_modal),
@@ -470,7 +473,12 @@ function _portable_emt_element_state_fields(
     ])
     for mode in eachindex(line.modal_lines)
         mode_prefix = "$prefix.modal.i" * lpad(string(mode), 8, '0')
-        append!(fields, _portable_sampled_line_state_fields(line.modal_lines[mode], mode_prefix))
+        append!(fields, _portable_sampled_line_state_fields(line.modal_lines[mode], mode_prefix; wave_unit))
+        if current_waves
+            push!(fields, _portable_emt_state_field(
+                "$mode_prefix.current_wave_schema", "emt.sampled_line", :checkpoint, "1", 1,
+            ))
+        end
     end
     return fields
 end
@@ -478,8 +486,10 @@ end
 function _restore_portable_emt_element_state!(
     line::SampledFrequencyDependentLineGroup,
     fields::Dict{String,PortableSnapshotStateField},
-    index::Integer,
+    index::Integer;
+    current_waves::Bool=false,
 )
+    wave_unit = current_waves ? "A" : "V"
     prefix = _portable_emt_element_prefix(index)
     _portable_emt_integer(fields, "$prefix.modal_line_count", :checkpoint) == length(line.modal_lines) || _portable_emt_fail(
         :model_mismatch,
@@ -487,7 +497,7 @@ function _restore_portable_emt_element_state!(
     )
     for mode in eachindex(line.modal_lines)
         mode_prefix = "$prefix.modal.i" * lpad(string(mode), 8, '0')
-        _restore_portable_sampled_line_state!(line.modal_lines[mode], fields, mode_prefix)
+        _restore_portable_sampled_line_state!(line.modal_lines[mode], fields, mode_prefix; wave_unit)
     end
     for (field_name, family, unit, axis) in (
         (:history_current_from, :history, "A", "phase"),
@@ -504,6 +514,21 @@ function _restore_portable_emt_element_state!(
         _restore_portable_emt_array!(getfield(line, field_name), fields, "$prefix.$(String(field_name))", family, unit, [axis])
     end
     line.update_count = _portable_emt_nonnegative_integer(fields, "$prefix.update_count", :scheduler)
+    return line
+end
+
+
+function _portable_emt_element_state_fields(
+    line::SampledCurrentWaveLineGroup, index::Integer, name::Symbol,
+)
+    return _portable_emt_element_state_fields(line.state, index, name; current_waves=true)
+end
+
+function _restore_portable_emt_element_state!(
+    line::SampledCurrentWaveLineGroup, fields::Dict{String,PortableSnapshotStateField},
+    index::Integer,
+)
+    _restore_portable_emt_element_state!(line.state, fields, index; current_waves=true)
     return line
 end
 

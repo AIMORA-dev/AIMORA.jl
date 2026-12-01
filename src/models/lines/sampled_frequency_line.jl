@@ -491,10 +491,15 @@ function sampled_current_wave_line(
     a::Integer, b::Integer, fit, startup::SampledLinePiStartup,
 )
     state = sampled_frequency_dependent_line(a, b, fit.coefficients; loss_factor=0.0)
+    _reserve_sampled_line_tail_input!(state)
+    return SampledCurrentWaveLine(state, startup, fit.continuous_tails)
+end
+
+function _reserve_sampled_line_tail_input!(state::SampledFrequencyDependentLine)
     # The tail uses the last finite panel and the preceding wave.
     push!(state.from_wave_history, 0.0)
     push!(state.to_wave_history, 0.0)
-    return SampledCurrentWaveLine(state, startup, fit.continuous_tails)
+    return state
 end
 
 function _sampled_line_history_value(history::AbstractVector{Float64}, newest::Int, lag::Int)
@@ -1007,6 +1012,17 @@ mutable struct SampledFrequencyDependentLineGroup <: EMTElement
     update_count::Int
 end
 
+# The fixed sampled-line group stores modal traveling currents in amperes.
+# The separate owner preserves the typed group's legacy wave/state contract.
+struct SampledCurrentWaveLineGroup <: EMTElement
+    state::SampledFrequencyDependentLineGroup
+
+    function SampledCurrentWaveLineGroup(state::SampledFrequencyDependentLineGroup)
+        foreach(_reserve_sampled_line_tail_input!, state.modal_lines)
+        return new(state)
+    end
+end
+
 function sampled_frequency_dependent_line_group(
     from_nodes::AbstractVector{<:Integer},
     to_nodes::AbstractVector{<:Integer},
@@ -1149,7 +1165,8 @@ end
 function update!(
     line::SampledFrequencyDependentLineGroup,
     voltages::AbstractVector{Float64},
-    timestep_s::Float64,
+    timestep_s::Float64;
+    current_waves::Bool=false,
 )
     for phase in eachindex(line.from_nodes)
         from_node = line.from_nodes[phase]
@@ -1164,7 +1181,8 @@ function update!(
         update!(
             modal_line,
             (line.modal_voltage_from[mode], line.modal_voltage_to[mode]),
-            timestep_s,
+            timestep_s;
+            current_waves,
         )
         line.modal_current_from[mode] = modal_line.terminal_current_from
         line.modal_current_to[mode] = modal_line.terminal_current_to
@@ -1216,4 +1234,41 @@ function trace_output_values!(
         channel += 4
     end
     return channel
+end
+
+line_terminal_voltages(line::SampledCurrentWaveLineGroup) =
+    line_terminal_voltages(line.state)
+line_terminal_currents(line::SampledCurrentWaveLineGroup) =
+    line_terminal_currents(line.state)
+line_history_currents(line::SampledCurrentWaveLineGroup) =
+    line_history_currents(line.state)
+
+function stamp!(
+    y::AbstractMatrix{Float64}, rhs::AbstractVector{Float64},
+    line::SampledCurrentWaveLineGroup, time_s::Float64, timestep_s::Float64,
+)
+    return stamp!(y, rhs, line.state, time_s, timestep_s)
+end
+
+function update!(
+    line::SampledCurrentWaveLineGroup,
+    voltages::AbstractVector{Float64}, timestep_s::Float64,
+)
+    return update!(line.state, voltages, timestep_s; current_waves=true)
+end
+
+trace_output_channel_count(line::SampledCurrentWaveLineGroup) =
+    trace_output_channel_count(line.state)
+
+function trace_output_channel_names!(
+    names::Vector{Symbol}, element_name::Symbol, line::SampledCurrentWaveLineGroup,
+)
+    return trace_output_channel_names!(names, element_name, line.state)
+end
+
+function trace_output_values!(
+    output::AbstractMatrix{Float64}, first_channel::Int, sample::Int,
+    line::SampledCurrentWaveLineGroup, voltage::AbstractVector{Float64},
+)
+    return trace_output_values!(output, first_channel, sample, line.state, voltage)
 end

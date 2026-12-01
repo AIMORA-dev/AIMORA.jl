@@ -1358,15 +1358,23 @@ function deck_sampled_frequency_line_elements(
                     _sampled_frequency_line_loss_factor(group_branch)
                     for group_branch in group_branches
                 ]
-                push!(
-                    elements,
-                    sampled_frequency_dependent_line_group(
-                        [group_row.from_node_index for group_row in group_rows],
-                        [group_row.to_node_index for group_row in group_rows],
-                        coefficients[row_index:(row_index + 2)];
-                        loss_factors = loss_factors,
-                    ),
+                group = sampled_frequency_dependent_line_group(
+                    [group_row.from_node_index for group_row in group_rows],
+                    [group_row.to_node_index for group_row in group_rows],
+                    coefficients[row_index:(row_index + 2)];
+                    loss_factors = loss_factors,
                 )
+                third_branch = last(group_branches)
+                if any(card -> card.kind === :sampled_line_three_phase_current_waves &&
+                       card.line_no == third_branch.line_no, result.control_cards)
+                    all(source -> source.tstart > 0.0, result.over5a_source_rows) ||
+                        throw(ArgumentError(
+                            "fixed sampled-line current-wave groups require a cold inlet with delayed sources",
+                        ))
+                    push!(elements, SampledCurrentWaveLineGroup(group))
+                else
+                    push!(elements, group)
+                end
                 row_index += 3
                 continue
             end
