@@ -1072,7 +1072,7 @@ function _run_primary_nonlinear_deck(
     dt_s::Float64,
     t_end_s::Float64,
     recorded_step_indices = nothing,
-    fixed_card_timed_resistance::Bool = false,
+    fixed_card_startup::Bool = false,
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
     case_random_word::Union{Nothing,Base.RefValue{Int64}} = nothing,
 )
@@ -1103,6 +1103,10 @@ function _run_primary_nonlinear_deck(
     )
     nonlinear_current_config === nothing &&
         throw(ArgumentError("primary nonlinear runtime requires parsed nonlinear owners"))
+    if fixed_card_startup
+        nonlinear_current_config =
+            _fixed_piecewise_inductor_harmonic_config(parsed, nonlinear_current_config)
+    end
     if any(
         ==(PSEUDO_NONLINEAR_INDUCTOR_TYPE),
         nonlinear_current_config.nonlinear_types,
@@ -1162,7 +1166,7 @@ function _run_primary_nonlinear_deck(
         context.system.node_count,
         dt_s,
     )
-    timed_initial_sample = fixed_card_timed_resistance ?
+    timed_initial_sample = fixed_card_startup ?
         _fixed_timed_resistance_initial_sample(parsed, nonlinear_current_config) : nothing
     if timed_initial_sample !== nothing
         nonlinear_current_config = merge(nonlinear_current_config, (stage_timed_resistance = true,))

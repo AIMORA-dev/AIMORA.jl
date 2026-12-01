@@ -252,6 +252,55 @@ function deck_piecewise_nonlinear_inductor_current_config(
     )
 end
 
+function _fixed_piecewise_inductor_harmonic_config(parsed, config)
+    config.nonlinear_types == [PIECEWISE_NONLINEAR_INDUCTOR_TYPE] || return config
+    length(parsed.over5a_source_rows) == length(parsed.over2_branch_rows) == 1 || return config
+    isempty(parsed.node_initial_condition_rows) || return config
+    source = only(parsed.over5a_source_rows)
+    load = only(parsed.piecewise_nonlinear_inductor_rows)
+    feed = only(parsed.over2_branch_rows)
+    load.source_kind === :direct && load.steady_state_current_a > 0.0 &&
+        load.steady_state_flux_wb > 0.0 &&
+        source.iform == 14 && source.node_value > 0 && source.sfreq > 0.0 &&
+        DeckParser._active_steady_state_frequency_source(source) &&
+        feed.conductance > 0.0 && load.to_node_index == 0 &&
+        ((feed.from_node_value, feed.to_node_value) == (source.node_value, load.from_node_index) ||
+         (feed.to_node_value, feed.from_node_value) == (source.node_value, load.from_node_index)) ||
+        return config
+
+    inductance = load.steady_state_flux_wb / load.steady_state_current_a
+    sample = deck_steady_state_voltage_phasors(parsed; bpa_fixed_source_startup = true)
+    branch_voltage = _steady_state_node_voltage_phasor(sample, load.from_node_index)
+    flux_phasor = branch_voltage / complex(0.0, 2π * source.sfreq)
+    current_phasor = flux_phasor / inductance
+    peak_current = abs(current_phasor)
+    first_point = only(config.nonlinear_admittance_nodes)
+    last_point = only(config.nonlinear_table_end_indices)
+    currents = @view config.cchar[first_point:last_point]
+    fluxes = @view config.vchar[first_point:last_point]
+    lower = searchsortedlast(currents, -peak_current)
+    upper = searchsortedfirst(currents, peak_current)
+    if !(1 <= lower <= upper <= length(currents)) ||
+       !all(i -> isapprox(fluxes[i], inductance * currents[i]; atol = 0.0, rtol = 8eps()),
+            lower:upper)
+        throw(ArgumentError(
+            "line $(load.line_no): Type 93 signed harmonic excursion must remain in the declared linear flux-current law",
+        ))
+    end
+
+    current = real(current_phasor)
+    flux = real(flux_phasor)
+    segment = min(searchsortedlast(currents, current), length(currents) - 1)
+    # The first dense nonlinear solve constructs the lagged predictor from
+    # these accepted phasor samples and the actual nodal response.
+    return merge(config, (
+        initial_current_segment_values = [current],
+        initial_stored_voltage_values = [flux],
+        initial_characteristic_current_values = [flux],
+        initial_table_index_values = [first_point + segment - 1],
+    ))
+end
+
 function _piecewise_inductor_dc_initial_state(config, sample)
     histories = get(sample, :piecewise_inductor_initial_histories, nothing)
     delta2 = config.delta2

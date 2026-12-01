@@ -737,7 +737,7 @@ function _run_deck_emt(
             dt_s = runtime_dt_s,
             t_end_s = runtime_t_end_s,
             recorded_step_indices = runtime_recorded_step_indices,
-            fixed_card_timed_resistance = time_horizon == :deck,
+            fixed_card_startup = time_horizon == :deck,
             source_signal_provider = source_signal_provider,
             case_random_word,
         )
