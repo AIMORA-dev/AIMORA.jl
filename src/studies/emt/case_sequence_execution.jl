@@ -548,6 +548,12 @@ function _deck_tacs_ac_steady_state_report(parsed, handled_requests, deferred_re
     return DeckTACSACSteadyStateReport(cosine.frequency_hz, rows)
 end
 
+function _require_supported_semlyen_setup(parsed::DeckParser.DeckParseResult)
+    any(row -> row.request_kind === :semlyen_setup, parsed.study_option_request_rows) &&
+        throw(ArgumentError("SEMLYEN SETUP coefficient generation is unsupported"))
+    return nothing
+end
+
 function run_deck_auxiliary_studies(
     parsed::DeckParser.DeckParseResult;
     impulse_response_fit_control::Union{
@@ -556,6 +562,7 @@ function run_deck_auxiliary_studies(
     }=nothing,
 )
     assert_deck_valid!(parsed)
+    _require_supported_semlyen_setup(parsed)
     rows = DeckParser.deck_study_option_request_rows(parsed)
     simulation_control_rows =
         DeckParser.deck_simulation_control_request_rows(parsed)

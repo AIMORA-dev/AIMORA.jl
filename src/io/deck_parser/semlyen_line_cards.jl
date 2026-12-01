@@ -1,3 +1,42 @@
+function parse_semlyen_setup_continuation!(result::DeckParseResult, setup, raw, line_no)
+    image = rpad(raw, 80)
+    if isempty(setup.nodes)
+        # OVER45's BRANCH name card decodes twelve A6 fields from column 9.
+        nodes = [fixed_field(image, first, first + 5) for first in 9:6:75]
+        if fixed_field(image, 1, 6) != "BRANCH" ||
+           !isempty(fixed_field(image, 7, 8)) ||
+           any(isempty, nodes[1:6]) || any(!isempty, nodes[7:end]) ||
+           !isempty(fixed_field(image, 81, length(image)))
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "SEMLYEN SETUP requires one BRANCH card with three terminal pairs",
+            ))
+            return nothing
+        end
+        return merge(setup, (; nodes = nodes[1:6]))
+    end
+
+    # OVER45 format 10100: two five-column integers, six two-column
+    # integers, three six-column integers, then the panel count.
+    fields = (9:13, 14:18, 19:20, 21:22, 23:24, 25:26, 27:28, 29:30,
+              31:36, 37:42, 43:48, 73:75)
+    values = map(fields) do columns
+        text = fixed_field(image, first(columns), last(columns))
+        isempty(text) ? 0 : tryparse(Int, text)
+    end
+    if !isempty(fixed_field(image, 1, 8)) || !isempty(fixed_field(image, 49, 72)) ||
+       !isempty(fixed_field(image, 76, length(image))) || any(isnothing, values) ||
+       values[1] <= 0 || values[2] <= 0
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "SEMLYEN SETUP requires a valid fixed miscellaneous card",
+        ))
+        return nothing
+    end
+    push!(result.study_option_request_rows, DeckStudyOptionRequestRow(
+        setup.line_no, :semlyen_setup, Float64[], Int[values...], setup.nodes, setup.raw,
+    ))
+    return nothing
+end
+
 mutable struct SemlyenModeCardBuilder
     header_line_no::Int
     detail_line_numbers::Vector{Int}

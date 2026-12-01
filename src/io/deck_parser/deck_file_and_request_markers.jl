@@ -321,6 +321,7 @@ function _parse_deck_records(
     pending_cascaded_pi = nothing
     pending_sampled_frequency_line = nothing
     pending_semlyen_line = nothing
+    pending_semlyen_setup = nothing
     pending_rational_frequency_line = nothing
     semlyen_transform_imaginary_parts = true
     branch_unit_frequencies = nothing
@@ -342,6 +343,16 @@ function _parse_deck_records(
     lmfs_header_line = 0
     for (line_no, line) in deck_logical_records!(result, lines)
         tokens = deck_tokens(line)
+        if pending_semlyen_setup !== nothing
+            pending_semlyen_setup = parse_semlyen_setup_continuation!(
+                result, pending_semlyen_setup, lines[line_no], line_no,
+            )
+            continue
+        elseif deck_phrase_match(tokens, ("semlyen", "setup"))
+            record_card!(result, :semlyen_setup)
+            pending_semlyen_setup = (line_no = line_no, raw = String(lines[line_no]), nodes = String[])
+            continue
+        end
         if scalar_model_line != 0
             if uppercase(strip(line)) == "ENDTACS"
                 parse_scalar_control_model!(result, scalar_model_cards, scalar_model_line)
@@ -1525,6 +1536,11 @@ function _parse_deck_records(
                 "expected the second DC-simulator source card",
             ),
         )
+    end
+    if pending_semlyen_setup !== nothing
+        add_issue!(result.validation, missing_data(
+            "line $(pending_semlyen_setup.line_no)", "incomplete SEMLYEN SETUP header",
+        ))
     end
     if pending_tacs_dimension_request !== nothing
         add_issue!(

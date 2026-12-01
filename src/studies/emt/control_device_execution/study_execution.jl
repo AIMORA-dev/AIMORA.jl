@@ -490,6 +490,7 @@ function _run_deck_emt(
     synchronous_machine_output_runtime_enabled::Bool = false,
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
 ) where {C}
+    _require_supported_semlyen_setup(parsed)
     time_horizon in (:arguments, :deck) ||
         throw(ArgumentError("unsupported EMT time horizon $time_horizon"))
     if time_horizon != :deck && any(
@@ -872,6 +873,7 @@ function prepare_emt_study(
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
     external_current_injection_provider = nothing,
 )
+    _require_supported_semlyen_setup(parsed)
     if initial_voltage_sample !== nothing &&
        any(element -> element isa HistoricalMartiLine && _marti_uses_real_projection(element),
            parsed.elements)
