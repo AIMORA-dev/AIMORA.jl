@@ -1628,6 +1628,42 @@ function _deck_runtime_saturated_transformer_intake(
 )
     get(parsed.card_counts, :fixed_card_saturated_transformer_intake, 0) > 0 ||
         return nothing
+    records = filter(card -> card.kind === :fixed_transformer_unit_record, parsed.control_cards)
+    if !isempty(records)
+        replay = fill("", maximum(card.line_no for card in records))
+        for card in records
+            replay[card.line_no] = only(card.tokens)
+        end
+        intake = DeckParser.parse_saturated_transformer_intake_lines(replay; source=parsed.source)
+        assert_valid!(intake.validation)
+        allocation_frequency = DeckParser._fixed_transformer_winding_allocation_frequency(parsed, intake)
+        arrays = saturated_transformer_nonlinear_arrays(intake)
+        physical_node_map = _saturated_transformer_physical_node_map(parsed, arrays)
+        frequency_partition = DeckParser.deck_steady_state_frequency_partition(parsed)
+        operating_frequency = _steady_state_terminal_frequency_hz(
+            frequency_partition,
+            _saturated_transformer_frequency_node_indices(
+                physical_node_map, arrays, length(frequency_partition.node_frequencies_hz),
+            ),
+            _deck_steady_state_frequency_hz(parsed),
+        )
+        reactance_scale = operating_frequency / allocation_frequency
+        # Resolve explicit winding values before COPY inherits them. Runtime
+        # arrays carry ω_operating × (X_allocation / ω_allocation), with one rounding.
+        windings = [
+            DeckParser.DeckSaturatedTransformerWindingRow(
+                row.transformer_name, row.line_no, row.winding_number, row.from_node,
+                row.to_node, row.resistance,
+                ismissing(row.inductance) ? missing : row.inductance * reactance_scale,
+                row.turns, row.inherited_parameters,
+            )
+            for row in intake.windings
+        ]
+        return DeckParser.DeckSaturatedTransformerIntake(
+            intake.source, intake.transformers, intake.breakpoints, windings,
+            intake.copies, intake.card_counts, intake.validation,
+        )
+    end
     source_path = DeckParser.deck_source_path(parsed)
     source_path === nothing && return nothing
     isfile(source_path) || return nothing

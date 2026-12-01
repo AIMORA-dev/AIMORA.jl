@@ -544,6 +544,64 @@ function parse_saturated_transformer_branch_section_intake_file(path::AbstractSt
     )
 end
 
+function _fixed_transformer_units_data_card(line, tokens)
+    if length(tokens) in (1, 2) && all(
+        token -> tryparse_deck_float(token) !== nothing, tokens,
+    )
+        return true
+    end
+    image = fixed_image(line)
+    return fixed_int_value(image, 1, 2) in (1, 2) &&
+        !isempty(fixed_field(image, 3, 8))
+end
+
+function _fixed_transformer_winding_allocation_frequency(result, intake)
+    headers = intake.transformers
+    windings = intake.windings
+    isempty(headers) && throw(ArgumentError("missing fixed-card transformer header"))
+    frequency, capacitance_frequency =
+        fixed_branch_unit_frequencies(result, first(headers).line_no)
+    initial_capacitance_frequency = deck_fixed_time_horizon_options(result).c_frequency_hz
+    frequency > 0.0 && capacitance_frequency == initial_capacitance_frequency ||
+        throw(ArgumentError("transformer \$UNITS requires positive reactance frequency and unchanged capacitance units"))
+    for row in Iterators.flatten((headers, intake.breakpoints, windings))
+        fixed_branch_unit_frequencies(result, row.line_no) == (frequency, capacitance_frequency) ||
+            throw(ArgumentError("line $(row.line_no): mixed \$UNITS within a fixed transformer winding block"))
+    end
+    for header in headers
+        indices = [row.winding_number for row in windings if row.transformer_name == header.name]
+        sort!(indices) == [1, 2] ||
+            throw(ArgumentError("line $(header.line_no): transformer \$UNITS requires a two-winding block"))
+    end
+    return frequency
+end
+
+function _retain_fixed_transformer_unit_records!(result::DeckParseResult, lines)
+    selected = saturated_transformer_branch_section_lines(lines)
+    retained = DeckControlCard[]
+    replay = fill("", length(selected))
+    for (line_no, raw_line) in enumerate(selected)
+        line = strip_deck_line(raw_line)
+        isempty(line) && continue
+        tokens = deck_tokens(line)
+        if fixed_card_saturated_transformer_header_card(tokens) ||
+           _fixed_transformer_units_data_card(line, tokens)
+            replay[line_no] = raw_line
+            push!(retained, DeckControlCard(:fixed_transformer_unit_record, "", line_no, [raw_line]))
+        end
+    end
+    intake = parse_saturated_transformer_intake_lines(replay; source=result.source)
+    append!(result.validation.issues, intake.validation.issues)
+    try
+        _fixed_transformer_winding_allocation_frequency(result, intake)
+        append!(result.control_cards, retained)
+    catch error
+        error isa ArgumentError || rethrow()
+        add_issue!(result.validation, unknown_field("transformer winding allocation", error.msg))
+    end
+    return result
+end
+
 function parse_saturated_transformer_branch_section_shunt_capacitance_rows(
     lines;
     source::AbstractString="deck",

@@ -303,6 +303,7 @@ function _parse_deck_records(
     active_section = nothing
     fixed_miscellaneous_control_count = 0
     fixed_saturated_transformer_intake_active = false
+    transformer_unit_override_seen = false
     pending_tacs_dimension_request = nothing
     pending_printout_frequency_change_request = nothing
     pending_zinc_oxide_table = nothing
@@ -1067,10 +1068,18 @@ function _parse_deck_records(
             continue
         end
         branch_unit_override = fixed_branch_unit_override(result, branch_unit_frequencies)
+        transformer_header = active_section == :blank_branch &&
+            fixed_card_saturated_transformer_header_card(tokens)
+        transformer_units_card = transformer_header ||
+            (fixed_saturated_transformer_intake_active &&
+             _fixed_transformer_units_data_card(line, tokens))
+        transformer_unit_override_seen |=
+            active_section == :blank_branch && transformer_units_card && branch_unit_override !== nothing
         hysteretic_inductor_si_header = active_section == :blank_branch &&
             branch_unit_override !== nothing && fixed_branch_vintage_mode == 1 &&
             fixed_int_value(fixed_image(line), 1, 2) == 96
         if active_section == :blank_branch && branch_unit_override !== nothing &&
+           !transformer_units_card &&
            !hysteretic_inductor_si_header &&
            fixed_card_branch_vintage_mode(tokens) === nothing &&
            !study_option_request_card(tokens)
@@ -1328,8 +1337,7 @@ function _parse_deck_records(
             ))
             lmfs_next_card = 4
         end
-        if active_section == :blank_branch && !fixed_saturated_transformer_intake_active &&
-           fixed_card_saturated_transformer_header_card(tokens)
+        if transformer_header && !fixed_saturated_transformer_intake_active
             fixed_saturated_transformer_intake_active = true
             record_card!(result, :fixed_field)
             record_card!(result, :fixed_card_saturated_transformer_intake)
@@ -1734,6 +1742,9 @@ function _parse_deck_records(
         ))
     end
     validate_fixed_source_load_flow_rows!(result)
+    if transformer_unit_override_seen
+        _retain_fixed_transformer_unit_records!(result, lines)
+    end
     if machine_branch_units !== nothing && machine_branch_units.override !== nothing
         add_issue!(result.validation, missing_data(
             "end of deck", "$(machine_branch_units.machine) needs a source-section terminator to verify its \$UNITS basis",
