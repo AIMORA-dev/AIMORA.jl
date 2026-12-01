@@ -642,6 +642,14 @@ function run_deck_auxiliary_studies(
         nothing
     end
 
+    if line_constants !== nothing
+        if line_constants.modal_result !== nothing
+            push!(handled_requests, :line_constants_modal_output)
+        elseif line_constants.modal_output_unavailable !== nothing
+            push!(deferred_requests, :line_constants_modal_output)
+        end
+    end
+
     line_model_schedules = filter(
         schedule -> schedule.request_kind == :line_model_frequency_scan,
         schedules,

@@ -47,12 +47,13 @@ struct LineConstantsStudyResult
     physical_checks_passed::Bool
     metric_report::Bool
     modal_result::Union{Nothing,LineConstantsModalResult}
+    modal_output_unavailable::Union{Nothing,String}
 end
 
 LineConstantsStudyResult(source, conductors, results, passed) =
-    LineConstantsStudyResult(source, conductors, results, passed, false, nothing)
+    LineConstantsStudyResult(source, conductors, results, passed, false)
 LineConstantsStudyResult(source, conductors, results, passed, metric_report) =
-    LineConstantsStudyResult(source, conductors, results, passed, metric_report, nothing)
+    LineConstantsStudyResult(source, conductors, results, passed, metric_report, nothing, nothing)
 
 function _overhead_line_conductor(row::DeckLineConstantsPhysicalConductor)
     return OverheadLineConductor(
@@ -133,18 +134,21 @@ function run_line_constants_study(parsed::DeckParseResult)
         !iszero(card.modal_output_flag) || !iszero(card.transform_output_flag)
     end
     metric_report = line_constants_metric_units(parsed)
+    modal_output_unavailable = nothing
     if modal_requested
-        length(frequency_cards) == 1 && isempty(parsed.elements) && !metric_report ||
-            throw(ArgumentError("LINE CONSTANTS modal output requires a standalone English single-frequency study"))
-        card = only(frequency_cards)
-        phase_indices = Set(row.phase_number for row in physical_rows if row.phase_number > 0)
-        card.modal_output_flag == 1 && card.transform_output_flag == 0 &&
-            iszero(card.frequency_decade_count) && card.frequency_hz > 0 &&
-            iszero(card.punch_request) && iszero(card.line_model_punch_request) &&
-            all(iszero, card.alternate_punch_flags) && card.historical_earth_layers === nothing &&
-            phase_indices == Set(1:3) || throw(ArgumentError(
-                "LINE CONSTANTS modal output requires IMODAL=1 and three phases without transform, earth-layer, scan or punch overrides",
-            ))
+        if length(frequency_cards) != 1 || !isempty(parsed.elements) || metric_report
+            modal_output_unavailable = "Modal output requires a standalone English single-frequency study."
+        else
+            card = only(frequency_cards)
+            phase_indices = Set(row.phase_number for row in physical_rows if row.phase_number > 0)
+            if !(card.modal_output_flag == 1 && card.transform_output_flag == 0 &&
+                 iszero(card.frequency_decade_count) && card.frequency_hz > 0 &&
+                 iszero(card.punch_request) && iszero(card.line_model_punch_request) &&
+                 all(iszero, card.alternate_punch_flags) && card.historical_earth_layers === nothing &&
+                 phase_indices == Set(1:3))
+                modal_output_unavailable = "Modal output requires IMODAL=1 and three phases without transform, earth-layer, scan or punch overrides."
+            end
+        end
     end
     has_scan = !embedded && any(card -> !iszero(card.frequency_decade_count), frequency_cards)
     if has_scan && (length(frequency_cards) != 1 || !isempty(parsed.elements))
@@ -178,7 +182,9 @@ function run_line_constants_study(parsed::DeckParseResult)
         results,
         checks,
         metric_report,
-        modal_requested ? _line_constants_modal_result(only(results)) : nothing,
+        modal_requested && modal_output_unavailable === nothing ?
+            _line_constants_modal_result(only(results)) : nothing,
+        modal_output_unavailable,
     )
 end
 
@@ -374,6 +380,8 @@ function write_line_constants_report(
             _write_frequency_result(io, frequency_result, result.metric_report)
         end
         result.modal_result === nothing || _write_modal_result(io, result.modal_result)
+        result.modal_output_unavailable === nothing ||
+            println(io, "\nMODAL OUTPUT UNAVAILABLE ", result.modal_output_unavailable)
     end
     return abspath(path)
 end
