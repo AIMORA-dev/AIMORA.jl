@@ -147,9 +147,11 @@ function _overhead_line_geometry_checks(conductors)
     return nothing
 end
 
-function _overhead_line_potential_coefficients(conductors)
+function _overhead_line_potential_coefficients(
+    conductors, permittivity::Float64 = LINE_VACUUM_PERMITTIVITY_F_PER_M,
+)
     count = length(conductors)
-    scale = inv(2.0 * pi * LINE_VACUUM_PERMITTIVITY_F_PER_M)
+    scale = inv(2.0 * pi * permittivity)
     potential = Matrix{Float64}(undef, count, count)
     for column in 1:count, row in 1:column
         first = conductors[row]
@@ -228,6 +230,7 @@ function _overhead_line_physical_impedance(
     earth_resistivity_ohm_m::Float64,
     earth_return_correction_applied::Bool,
     segmented_shield_wires::Bool,
+    historical_earth_layers::Union{Nothing,HistoricalOverheadEarthLayers} = nothing,
 )
     count = length(conductors)
     omega = 2.0 * pi * frequency_hz
@@ -238,36 +241,40 @@ function _overhead_line_physical_impedance(
         first = conductors[row]
         second = conductors[column]
         dx = abs(first.horizontal_position_m - second.horizontal_position_m)
-        image_distance = hypot(dx, first.average_height_m + second.average_height_m)
+        height_sum = first.average_height_m + second.average_height_m
+        image_distance = hypot(dx, height_sum)
+        segmented_mutual = row != column && segmented_shield_wires &&
+            (first.phase_number == 0 || second.phase_number == 0)
+        if segmented_mutual
+            # Segmented shields retain self impedance and contribute no mutual term.
+            impedance[row, column] = impedance[column, row] = 0.0im
+            continue
+        end
+        image_angle = row == column ? 0.0 : asin(clamp(dx / image_distance, 0.0, 1.0))
+        earth = if historical_earth_layers !== nothing
+            _historical_overhead_earth_impedance(
+                historical_earth_layers, earth_resistivity_ohm_m, omega, height_sum, dx,
+            )
+        elseif earth_return_correction_applied
+            cable_homogeneous_earth_return_impedance(
+                image_distance, image_angle, earth_resistivity_ohm_m, frequency_hz,
+            )
+        else
+            0.0im
+        end
         value = if row == column
             effective_radius = _overhead_line_effective_radius(first, frequency_hz)
             internal = first.reactance_specification == 4 ?
                 _overhead_line_internal_impedance(first, frequency_hz) :
                 ComplexF64(first.resistance_ohm_per_mile / LINE_MILE_LENGTH_M)
             internal +
-            ComplexF64(0.0, air_scale * log(2.0 * first.average_height_m / effective_radius)) +
-            (earth_return_correction_applied ? cable_homogeneous_earth_return_impedance(
-                image_distance,
-                0.0,
-                earth_resistivity_ohm_m,
-                frequency_hz,
-            ) : 0.0im)
-        elseif segmented_shield_wires && (first.phase_number == 0 || second.phase_number == 0)
-            # Segmented shield wires retain self impedance and contribute no series mutual term.
-            0.0im
+            ComplexF64(0.0, air_scale * log(height_sum / effective_radius)) + earth
         else
             direct_distance = hypot(
                 dx,
                 first.average_height_m - second.average_height_m,
             )
-            image_angle = asin(clamp(dx / image_distance, 0.0, 1.0))
-            ComplexF64(0.0, air_scale * log(image_distance / direct_distance)) +
-            (earth_return_correction_applied ? cable_homogeneous_earth_return_impedance(
-                image_distance,
-                image_angle,
-                earth_resistivity_ohm_m,
-                frequency_hz,
-            ) : 0.0im)
+            ComplexF64(0.0, air_scale * log(image_distance / direct_distance)) + earth
         end
         impedance[row, column] = value
         impedance[column, row] = value
@@ -417,6 +424,7 @@ function overhead_line_constants(
     conductance_mho_per_mile::Real = 3.22e-9,
     earth_return_correction_tolerance::Real = 1.0e-6,
     segmented_shield_wires::Bool = false,
+    historical_earth_layers::Union{Nothing,HistoricalOverheadEarthLayers} = nothing,
 )
     isempty(conductors) &&
         throw(ArgumentError("overhead line requires physical conductors"))
@@ -439,7 +447,9 @@ function overhead_line_constants(
     isfinite(conductance) && conductance >= 0.0 ||
         throw(ArgumentError("conductance_mho_per_mile must be finite and nonnegative"))
 
-    potential = _overhead_line_potential_coefficients(conductor_rows)
+    permittivity = historical_earth_layers === nothing ? LINE_VACUUM_PERMITTIVITY_F_PER_M :
+        inv(LINE_VACUUM_PERMEABILITY_H_PER_M * HISTORICAL_OVERHEAD_LIGHT_SPEED_M_PER_S^2)
+    potential = _overhead_line_potential_coefficients(conductor_rows, permittivity)
     physical_capacitance = inv(potential) .* LINE_MILE_LENGTH_M
     physical_impedance = _overhead_line_physical_impedance(
         conductor_rows,
@@ -447,6 +457,7 @@ function overhead_line_constants(
         earth_resistivity,
         correction_applied,
         segmented_shield_wires,
+        historical_earth_layers,
     )
     phase_capacitance, phase_impedance = _overhead_line_phase_matrices(
         conductor_rows,

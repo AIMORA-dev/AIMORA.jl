@@ -23,6 +23,7 @@ using ..Lines:
     LINE_FOOT_LENGTH_M,
     LINE_INCH_LENGTH_M,
     LINE_MILE_LENGTH_M,
+    HistoricalOverheadEarthLayers,
     BergeronLine,
     CascadedPiSeriesImpedance,
     CascadedPiShuntImpedance,
@@ -825,7 +826,11 @@ struct DeckLineConstantsFrequencyCard
     modal_output_flag::Int
     transform_output_flag::Int
     conductance_mho_per_mile::Float64
+    historical_earth_layers::Union{Nothing,HistoricalOverheadEarthLayers}
 end
+
+DeckLineConstantsFrequencyCard(fields::Vararg{Any,16}) =
+    DeckLineConstantsFrequencyCard(fields..., nothing)
 
 struct DeckLineConstantsPhysicalConductor
     source_card_index::Int

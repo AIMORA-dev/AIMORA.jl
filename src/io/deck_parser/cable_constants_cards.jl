@@ -34,6 +34,9 @@ mutable struct CableConstantsParseState
     overhead_radius_m::Tuple{Float64,Float64}
     overhead_resistivity_ohm_m::Float64
     overhead_relative_permeability::Float64
+    overhead_earth_interfaces::NTuple{2,Float64}
+    overhead_earth_lower_resistivities::NTuple{2,Float64}
+    overhead_earth_layers::Union{Nothing,HistoricalOverheadEarthLayers}
     overhead_conductors::Vector{DeckLineConstantsConductorCard}
 end
 
@@ -74,6 +77,9 @@ function CableConstantsParseState(request_line_no::Int)
         (NaN, NaN),
         NaN,
         NaN,
+        (NaN, NaN),
+        (NaN, NaN),
+        nothing,
         DeckLineConstantsConductorCard[],
     )
 end
@@ -181,6 +187,9 @@ function _reset_cable_case!(state::CableConstantsParseState)
     state.overhead_radius_m = (NaN, NaN)
     state.overhead_resistivity_ohm_m = NaN
     state.overhead_relative_permeability = NaN
+    state.overhead_earth_interfaces = (NaN, NaN)
+    state.overhead_earth_lower_resistivities = (NaN, NaN)
+    state.overhead_earth_layers = nothing
     empty!(state.overhead_conductors)
     return state
 end
@@ -204,10 +213,11 @@ function _parse_cable_miscellaneous!(
     state.pipe_count = values[8]
     state.grounding_selector = values[9]
     if state.cable_kind_code == 1
-        if values != [1, 1, 1, 0, 1, 1, 1, 0, 0]
+        if values[1:3] != [1, 1, 1] || values[4] ∉ (0, 99) ||
+           values[5:end] != [1, 1, 1, 0, 0]
             add_issue!(result.validation, unknown_field(
                 "line $line_no",
-                "CABLE CONSTANTS type 1 requires one overhead circuit and homogeneous earth with matrix output",
+                "CABLE CONSTANTS type 1 requires one overhead circuit, earth model 0 or 99, and matrix output",
             ))
             state.phase = :unsupported
             return
@@ -713,6 +723,46 @@ function _parse_cable_frequency!(
     )
     record_card!(result, :fixed_field)
     record_card!(result, :cable_constants_frequency_card)
+    if state.cable_kind_code == 1 && state.earth_model_code == 99
+        state.phase = :overhead_earth_interfaces
+    end
+    return
+end
+
+function _parse_overhead_earth_layers!(result, state, line, line_no)
+    reading_interfaces = state.phase === :overhead_earth_interfaces
+    count = reading_interfaces ? 4 : 6
+    image = fixed_image(line)
+    values = ntuple(count) do field
+        fixed_float_or_default!(
+            result, image, line_no, 10 * field - 9, 10 * field,
+            "historical three-layer earth field $field", NaN;
+            implied_decimal_places = 1,
+        )
+    end
+    if !all(v -> v !== nothing && isfinite(v) && v > 0.0, values) ||
+       (reading_interfaces && values[1] >= values[2])
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "expected positive earth-layer values and increasing interface depths",
+        ))
+        state.phase = :unsupported
+        return
+    end
+    if reading_interfaces
+        state.overhead_earth_interfaces = values[1:2]
+        state.overhead_earth_lower_resistivities = values[3:4]
+        state.phase = :overhead_earth_materials
+    else
+        state.overhead_earth_layers = HistoricalOverheadEarthLayers(
+            state.overhead_earth_interfaces,
+            state.overhead_earth_lower_resistivities,
+            values[1:3],
+            values[4:6],
+        )
+        state.phase = :frequency
+    end
+    record_card!(result, :fixed_field)
+    record_card!(result, :cable_constants_overhead_earth_layer)
     return
 end
 
@@ -732,14 +782,20 @@ function _finish_cable_case!(result::DeckParseResult, state::CableConstantsParse
             add_issue!(result.validation, unknown_field(
                 "line $line_no", "CABLE CONSTANTS type 1 requires its own data case",
             ))
+        elseif state.earth_model_code == 99 && state.overhead_earth_layers === nothing
+            add_issue!(result.validation, missing_data(
+                "line $line_no", "expected both historical three-layer earth cards",
+            ))
         elseif length(state.overhead_conductors) == 3
             frequency = only(cards)
             flags = ntuple(_ -> 0, 6)
+            correction = state.earth_model_code == 99 ? 1.0e-3 : 1.0e-6
             append!(result.line_constants_conductor_cards, state.overhead_conductors)
             push!(result.line_constants_frequency_cards, DeckLineConstantsFrequencyCard(
                 frequency.line_no, frequency.earth_resistivity_ohm_m, frequency.start_frequency_hz,
-                1.0e-6, flags, flags, 0, frequency.distance_m / LINE_MILE_LENGTH_M,
+                correction, flags, flags, 0, frequency.distance_m / LINE_MILE_LENGTH_M,
                 0, ntuple(_ -> 0, 5), 0, 1, 0, 0, 0, 0.0,
+                state.overhead_earth_layers,
             ))
             record_card!(result, :overhead_cable_constants_case)
             record_card!(result, :cable_constants_case)
@@ -831,6 +887,8 @@ function parse_cable_constants_card!(
         _parse_cable_miscellaneous!(result, state, line, line_no)
     elseif state.phase in (:overhead_wire_counts, :overhead_radii, :overhead_material, :overhead_positions)
         _parse_overhead_cable_card!(result, state, line, line_no)
+    elseif state.phase in (:overhead_earth_interfaces, :overhead_earth_materials)
+        _parse_overhead_earth_layers!(result, state, line, line_no)
     elseif state.phase == :pipe_characteristic
         _parse_cable_pipe_characteristic!(result, state, line, line_no)
     elseif state.phase == :cable_to_pipe_geometry
