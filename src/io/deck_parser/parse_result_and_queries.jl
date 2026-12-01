@@ -20,6 +20,9 @@ using ..Sources:
     sinusoidal_value
 using ..Switches: IdealSwitch, TimeSwitch
 using ..Lines:
+    LINE_FOOT_LENGTH_M,
+    LINE_INCH_LENGTH_M,
+    LINE_MILE_LENGTH_M,
     BergeronLine,
     CascadedPiSeriesImpedance,
     CascadedPiShuntImpedance,

@@ -31,6 +31,9 @@ mutable struct CableConstantsParseState
     frequency_cards::Vector{DeckCableConstantsFrequencyCard}
     phase_index::Int
     position_index::Int
+    overhead_radius_m::Tuple{Float64,Float64}
+    overhead_resistivity_ohm_m::Float64
+    overhead_conductors::Vector{DeckLineConstantsConductorCard}
 end
 
 function CableConstantsParseState(request_line_no::Int)
@@ -67,6 +70,9 @@ function CableConstantsParseState(request_line_no::Int)
         DeckCableConstantsFrequencyCard[],
         0,
         0,
+        (NaN, NaN),
+        NaN,
+        DeckLineConstantsConductorCard[],
     )
 end
 
@@ -170,6 +176,9 @@ function _reset_cable_case!(state::CableConstantsParseState)
     empty!(state.frequency_cards)
     state.phase_index = 0
     state.position_index = 0
+    state.overhead_radius_m = (NaN, NaN)
+    state.overhead_resistivity_ohm_m = NaN
+    empty!(state.overhead_conductors)
     return state
 end
 
@@ -191,12 +200,25 @@ function _parse_cable_miscellaneous!(
     state.admittance_output_flag = values[7]
     state.pipe_count = values[8]
     state.grounding_selector = values[9]
-    if state.cable_kind_code ∉ (2, 3)
+    if state.cable_kind_code == 1
+        if values != [1, 1, 1, 0, 1, 1, 1, 0, 0]
+            add_issue!(result.validation, unknown_field(
+                "line $line_no",
+                "CABLE CONSTANTS type 1 requires one overhead circuit and homogeneous earth with matrix output",
+            ))
+            state.phase = :unsupported
+            return
+        end
+        state.phase = :overhead_wire_counts
+        record_card!(result, :fixed_field)
+        record_card!(result, :cable_constants_miscellaneous)
+        return
+    elseif state.cable_kind_code ∉ (2, 3)
         add_issue!(
             result.validation,
             unknown_field(
                 "line $line_no",
-                "CABLE CONSTANTS type $(state.cable_kind_code) is not accepted; supported scientific owners are type 2 concentric and type 3 pipe cables",
+                "CABLE CONSTANTS type $(state.cable_kind_code) is not accepted; supported types are overhead line (1), concentric cable (2), and pipe cable (3)",
             ),
         )
         state.phase = :unsupported
@@ -221,6 +243,87 @@ function _parse_cable_miscellaneous!(
     end
     record_card!(result, :fixed_field)
     record_card!(result, :cable_constants_miscellaneous)
+    return
+end
+
+function _parse_overhead_cable_card!(
+    result::DeckParseResult,
+    state::CableConstantsParseState,
+    line::AbstractString,
+    line_no::Int,
+)
+    layout = state.phase
+    if layout == :overhead_wire_counts
+        counts = _cable_required_ints!(result, line, line_no, 4, "overhead_wire_count")
+        counts === nothing && return
+        if counts != [3, 0, 1, 0]
+            add_issue!(result.validation, unknown_field(
+                "line $line_no", "CABLE CONSTANTS type 1 requires three single phase wires without shields",
+            ))
+            state.phase = :unsupported
+            return
+        end
+        state.phase = :overhead_radii
+    else
+        image = fixed_image(line)
+        count = layout == :overhead_radii ? 6 : layout == :overhead_material ? 4 :
+            3 * min(2, 3 - length(state.overhead_conductors))
+        values = [fixed_float_or_default!(
+            result, image, line_no, 10 * field - 9, 10 * field, "overhead conductor data",
+            layout == :overhead_positions ? NaN : 0.0; implied_decimal_places = 1,
+        ) for field in 1:count]
+        any(isnothing, values) && return
+        if layout == :overhead_radii
+            outer, inner = values[1:2]
+            if !(isfinite(outer) && 0.0 < inner < outer && all(iszero, values[3:end]))
+                add_issue!(result.validation, invalid_value(
+                    "line $line_no", "overhead wire requires finite outer radius greater than positive inner radius",
+                ))
+                state.phase = :unsupported
+                return
+            end
+            state.overhead_radius_m = (outer, inner)
+            state.phase = :overhead_material
+        elseif layout == :overhead_material
+            rho, mu, ground_rho, ground_mu = values
+            if !(isfinite(rho) && rho > 0.0 && mu == 1.0 && iszero(ground_rho) && iszero(ground_mu))
+                add_issue!(result.validation, unknown_field(
+                    "line $line_no", "overhead wire requires positive resistivity and unit relative permeability",
+                ))
+                state.phase = :unsupported
+                return
+            end
+            state.overhead_resistivity_ohm_m = rho
+            state.phase = :overhead_positions
+        else
+            outer, inner = state.overhead_radius_m
+            resistance = LINE_MILE_LENGTH_M * state.overhead_resistivity_ohm_m / (pi * (outer^2 - inner^2))
+            for field in 1:3:count
+                tower, midspan, horizontal = values[field:(field + 2)]
+                if !(isfinite(tower) && tower > outer && isfinite(midspan) &&
+                     midspan > outer && isfinite(horizontal))
+                    add_issue!(result.validation, invalid_value(
+                        "line $line_no", "overhead wire requires finite positions above ground",
+                    ))
+                    state.phase = :unsupported
+                    return
+                end
+                push!(state.overhead_conductors, DeckLineConstantsConductorCard(
+                    line_no, length(state.overhead_conductors) + 1,
+                    (1.0 - inner / outer) / 2.0, resistance, 4, 0.0,
+                    2.0 * outer / LINE_INCH_LENGTH_M, horizontal / LINE_FOOT_LENGTH_M,
+                    tower / LINE_FOOT_LENGTH_M, midspan / LINE_FOOT_LENGTH_M,
+                    (tower + 2.0 * midspan) / (3.0 * LINE_FOOT_LENGTH_M),
+                    0.0, 0.0, "", 1,
+                ))
+            end
+            if length(state.overhead_conductors) == 3
+                state.phase = :frequency
+            end
+        end
+    end
+    record_card!(result, :fixed_field)
+    record_card!(result, layout)
     return
 end
 
@@ -562,8 +665,19 @@ function _parse_cable_frequency!(
     line_no::Int,
 )
     image = fixed_image(line)
-    earth = fixed_float_field!(result, image, line_no, 1, 15, "cable_earth_resistivity")
-    frequency = fixed_float_field!(result, image, line_no, 16, 30, "cable_start_frequency")
+    earth, frequency = if state.cable_kind_code == 1
+        (
+            fixed_float_or_default!(result, image, line_no, 1, 15, "cable_earth_resistivity", NaN;
+                implied_decimal_places = 6),
+            fixed_float_or_default!(result, image, line_no, 16, 30, "cable_start_frequency", NaN;
+                implied_decimal_places = 6),
+        )
+    else
+        (
+            fixed_float_field!(result, image, line_no, 1, 15, "cable_earth_resistivity"),
+            fixed_float_field!(result, image, line_no, 16, 30, "cable_start_frequency"),
+        )
+    end
     decades = fixed_int_or_default!(result, image, line_no, 31, 35, "cable_frequency_decades", 0)
     points = fixed_int_or_default!(result, image, line_no, 36, 40, "cable_frequency_points", 1)
     distance = fixed_float_or_default!(result, image, line_no, 41, 48, "cable_distance", 0.0)
@@ -601,6 +715,39 @@ function _finish_cable_case!(result::DeckParseResult, state::CableConstantsParse
         result.validation,
         missing_data("line $line_no", "expected at least one CABLE CONSTANTS frequency card"),
     )
+    if state.cable_kind_code == 1
+        cards = state.frequency_cards
+        if length(cards) != 1 || any(card -> card.decade_count != 0 ||
+            card.points_per_decade != 1 || card.card_output_flag != 0 || card.transform_flag != 0, cards)
+            add_issue!(result.validation, unknown_field(
+                "line $line_no", "CABLE CONSTANTS type 1 requires a single frequency and no punched model output",
+            ))
+        elseif !isempty(result.line_constants_conductor_cards) || !isempty(result.cable_constants_cases)
+            add_issue!(result.validation, unknown_field(
+                "line $line_no", "CABLE CONSTANTS type 1 requires its own data case",
+            ))
+        elseif length(state.overhead_conductors) == 3
+            frequency = only(cards)
+            flags = ntuple(_ -> 0, 6)
+            append!(result.line_constants_conductor_cards, state.overhead_conductors)
+            push!(result.line_constants_frequency_cards, DeckLineConstantsFrequencyCard(
+                frequency.line_no, frequency.earth_resistivity_ohm_m, frequency.start_frequency_hz,
+                1.0e-6, flags, flags, 0, frequency.distance_m / LINE_MILE_LENGTH_M,
+                0, ntuple(_ -> 0, 5), 0, 1, 0, 0, 0, 0.0,
+            ))
+            record_card!(result, :overhead_cable_constants_case)
+            record_card!(result, :cable_constants_case)
+        end
+        state.phase = :between_cases
+        return state
+    end
+    if get(result.card_counts, :overhead_cable_constants_case, 0) > 0
+        add_issue!(result.validation, unknown_field(
+            "line $line_no", "CABLE CONSTANTS type 1 requires its own data case",
+        ))
+        state.phase = :between_cases
+        return state
+    end
     push!(
         result.cable_constants_cases,
         DeckCableConstantsCase(
@@ -676,6 +823,8 @@ function parse_cable_constants_card!(
 
     if state.phase == :miscellaneous
         _parse_cable_miscellaneous!(result, state, line, line_no)
+    elseif state.phase in (:overhead_wire_counts, :overhead_radii, :overhead_material, :overhead_positions)
+        _parse_overhead_cable_card!(result, state, line, line_no)
     elseif state.phase == :pipe_characteristic
         _parse_cable_pipe_characteristic!(result, state, line, line_no)
     elseif state.phase == :cable_to_pipe_geometry
