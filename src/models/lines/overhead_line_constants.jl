@@ -283,7 +283,7 @@ function _overhead_line_physical_impedance(
             effective_radius = _overhead_line_effective_radius(first, frequency_hz)
             internal = if first.reactance_specification == 4
                 _overhead_line_internal_impedance(first, frequency_hz)
-            elseif fixed_solid_skin_resistance && first.reactance_specification in (0, 1) &&
+            elseif fixed_solid_skin_resistance && first.reactance_specification < 4 &&
                    first.skin_depth_parameter == 0.5 && first.resistance_ohm_per_mile > 0.0
                 # Fixed reactance cards specify X through GMR. Only the real
                 # skin-effect term contributes alongside that supplied X.
