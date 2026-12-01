@@ -288,7 +288,7 @@ function _overhead_line_physical_impedance(
                 # Fixed reactance cards specify X through GMR. Only the real
                 # skin-effect term contributes alongside that supplied X.
                 ComplexF64(_overhead_line_solid_skin_resistance(first, frequency_hz))
-            elseif fixed_solid_skin_resistance && first.reactance_specification == 1 &&
+            elseif fixed_solid_skin_resistance && first.reactance_specification < 4 &&
                    0.0 < first.skin_depth_parameter < 0.5
                 ComplexF64(real(_overhead_line_internal_impedance(first, frequency_hz)))
             else
