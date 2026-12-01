@@ -2979,7 +2979,8 @@ function parse_control_system_hybrid_card!(
 end
 
 function line_constants_scaled_float_text(raw::AbstractString, decimal_places::Int)
-    text = strip(String(raw))
+    # OVER44 formatted numeric fields treat embedded blanks as null.
+    text = replace(strip(String(raw)), " " => "")
     isempty(text) && return nothing
     if occursin('.', text) || occursin('E', uppercase(text)) || occursin('D', uppercase(text))
         return tryparse_deck_float(text)
