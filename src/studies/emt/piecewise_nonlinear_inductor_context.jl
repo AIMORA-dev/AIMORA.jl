@@ -269,9 +269,13 @@ function _fixed_piecewise_inductor_harmonic_config(parsed, config)
         return config
 
     inductance = load.steady_state_flux_wb / load.steady_state_current_a
+    isfinite(inductance) && inductance > 0.0 || throw(ArgumentError(
+        "line $(load.line_no): Type 93 harmonic startup requires finite positive inductance",
+    ))
     sample = deck_steady_state_voltage_phasors(parsed; bpa_fixed_source_startup = true)
     branch_voltage = _steady_state_node_voltage_phasor(sample, load.from_node_index)
-    flux_phasor = branch_voltage / complex(0.0, 2π * source.sfreq)
+    # Fixed Type 14 stores SFREQ in radians per second.
+    flux_phasor = branch_voltage / complex(0.0, source.sfreq)
     current_phasor = flux_phasor / inductance
     peak_current = abs(current_phasor)
     first_point = only(config.nonlinear_admittance_nodes)
