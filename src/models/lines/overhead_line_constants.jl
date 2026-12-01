@@ -23,6 +23,7 @@ struct OverheadLineConductor
     horizontal_position_m::Float64
     average_height_m::Float64
     name::String
+    relative_permeability::Float64
 
     function OverheadLineConductor(
         phase_number::Integer,
@@ -34,6 +35,7 @@ struct OverheadLineConductor
         horizontal_position_m::Real,
         average_height_m::Real;
         name::AbstractString = "",
+        relative_permeability::Real = 1.0,
     )
         phase = Int(phase_number)
         phase >= 0 ||
@@ -63,6 +65,9 @@ struct OverheadLineConductor
             reactance_value > 0.0 ||
                 throw(ArgumentError("reactance specification $specification requires a positive GMR value"))
         end
+        permeability = Float64(relative_permeability)
+        isfinite(permeability) && permeability > 0.0 ||
+            throw(ArgumentError("conductor relative permeability must be finite and positive"))
         return new(
             phase,
             skin,
@@ -73,6 +78,7 @@ struct OverheadLineConductor
             horizontal,
             height,
             String(name),
+            permeability,
         )
     end
 end
@@ -177,12 +183,13 @@ function _overhead_line_internal_impedance(
     inner_radius_ratio = 1.0 - 2.0 * conductor.skin_depth_parameter
     conducting_area = pi * radius^2 * (1.0 - inner_radius_ratio^2)
     resistivity = resistance_per_m * conducting_area
+    permeability_ratio = conductor.relative_permeability
     outer_diffusion_factor =
-        radius * sqrt(LINE_VACUUM_PERMEABILITY_H_PER_M / resistivity)
+        radius * sqrt(LINE_VACUUM_PERMEABILITY_H_PER_M * permeability_ratio / resistivity)
     return cable_skin_effect_internal_impedance(
         inner_radius_ratio * outer_diffusion_factor,
         outer_diffusion_factor,
-        1.0,
+        permeability_ratio,
         frequency_hz,
     )
 end

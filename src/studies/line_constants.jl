@@ -35,6 +35,7 @@ function _overhead_line_conductor(row::DeckLineConstantsPhysicalConductor)
         row.horizontal_ft * 0.3048,
         row.average_height_ft * 0.3048;
         name = row.conductor_name,
+        relative_permeability = row.relative_permeability,
     )
 end
 

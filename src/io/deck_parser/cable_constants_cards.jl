@@ -33,6 +33,7 @@ mutable struct CableConstantsParseState
     position_index::Int
     overhead_radius_m::Tuple{Float64,Float64}
     overhead_resistivity_ohm_m::Float64
+    overhead_relative_permeability::Float64
     overhead_conductors::Vector{DeckLineConstantsConductorCard}
 end
 
@@ -71,6 +72,7 @@ function CableConstantsParseState(request_line_no::Int)
         0,
         0,
         (NaN, NaN),
+        NaN,
         NaN,
         DeckLineConstantsConductorCard[],
     )
@@ -178,6 +180,7 @@ function _reset_cable_case!(state::CableConstantsParseState)
     state.position_index = 0
     state.overhead_radius_m = (NaN, NaN)
     state.overhead_resistivity_ohm_m = NaN
+    state.overhead_relative_permeability = NaN
     empty!(state.overhead_conductors)
     return state
 end
@@ -286,14 +289,16 @@ function _parse_overhead_cable_card!(
             state.phase = :overhead_material
         elseif layout == :overhead_material
             rho, mu, ground_rho, ground_mu = values
-            if !(isfinite(rho) && rho > 0.0 && mu == 1.0 && iszero(ground_rho) && iszero(ground_mu))
+            if !(isfinite(rho) && rho > 0.0 && isfinite(mu) && mu > 0.0 &&
+                 iszero(ground_rho) && iszero(ground_mu))
                 add_issue!(result.validation, unknown_field(
-                    "line $line_no", "overhead wire requires positive resistivity and unit relative permeability",
+                    "line $line_no", "overhead wire requires positive resistivity and permeability with blank or zero ground-wire material",
                 ))
                 state.phase = :unsupported
                 return
             end
             state.overhead_resistivity_ohm_m = rho
+            state.overhead_relative_permeability = mu
             state.phase = :overhead_positions
         else
             outer, inner = state.overhead_radius_m
@@ -315,6 +320,7 @@ function _parse_overhead_cable_card!(
                     tower / LINE_FOOT_LENGTH_M, midspan / LINE_FOOT_LENGTH_M,
                     (tower + 2.0 * midspan) / (3.0 * LINE_FOOT_LENGTH_M),
                     0.0, 0.0, "", 1,
+                    state.overhead_relative_permeability,
                 ))
             end
             if length(state.overhead_conductors) == 3

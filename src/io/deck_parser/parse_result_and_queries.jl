@@ -802,7 +802,11 @@ struct DeckLineConstantsConductorCard
     bundle_angle_deg::Float64
     conductor_name::String
     bundle_conductor_count::Int
+    relative_permeability::Float64
 end
+
+DeckLineConstantsConductorCard(fields::Vararg{Any,15}) =
+    DeckLineConstantsConductorCard(fields..., 1.0)
 
 struct DeckLineConstantsFrequencyCard
     line_no::Int
@@ -836,7 +840,11 @@ struct DeckLineConstantsPhysicalConductor
     horizontal_ft::Float64
     average_height_ft::Float64
     conductor_name::String
+    relative_permeability::Float64
 end
+
+DeckLineConstantsPhysicalConductor(fields::Vararg{Any,12}) =
+    DeckLineConstantsPhysicalConductor(fields..., 1.0)
 
 struct DeckCableConstantsFrequencyCard
     line_no::Int
@@ -2292,6 +2300,7 @@ function _line_constants_physical_conductor_rows(
                     horizontal,
                     height,
                     card.conductor_name,
+                    card.relative_permeability,
                 ),
             )
         end
