@@ -153,9 +153,11 @@ struct DeckCaseRun
     initialization_failure::Union{Nothing,EMTInitializationFailure}
     initialization_source_case_index::Union{Nothing,Int}
     ensemble::Union{Nothing,EMTEnsembleResult}
+    statistics_archive::Union{Nothing,EMTStatisticsArchiveReport}
 end
 
-DeckCaseRun(args::Vararg{Any,9}) = DeckCaseRun(args..., nothing)
+DeckCaseRun(args::Vararg{Any,9}) = DeckCaseRun(args..., nothing, nothing)
+DeckCaseRun(args::Vararg{Any,10}) = DeckCaseRun(args..., nothing)
 
 struct DeckCaseSequenceRun
     source::String
@@ -741,7 +743,9 @@ and returns its realizations in `DeckCaseRun.ensemble`. Ordinary cases return a
 single `DeckCaseRun.trace`. A supported SATURATION 77 case returns generated cards
 in `DeckCaseRun.auxiliary.arrester_fit.branch_cards` for explicit use in a
 separate EMT case. Ensemble seeding and optional SANDNM table input follow
-`run_deck_emt_ensemble`.
+`run_deck_emt_ensemble`. SOS and TABULATE use `statistics_archive_directory`
+for complete, explicit-ID SYSTEMATIC archives. TABULATE returns a typed
+`DeckCaseRun.statistics_archive` without executing an EMT case.
 """
 function run_deck_case_sequence_emt(
     sequence::DeckParser.DeckCaseSequence;
@@ -750,6 +754,7 @@ function run_deck_case_sequence_emt(
     time_horizon::Symbol=:arguments,
     output_schedule::Symbol=:all_steps,
     ensemble_seed::Integer=0,
+    statistics_archive_directory::Union{Nothing,AbstractString}=nothing,
     bpa_sandnm_table::Union{Nothing,NTuple{100,Float32}}=nothing,
     impulse_response_fit_control::Union{
         Nothing,
@@ -791,8 +796,17 @@ function run_deck_case_sequence_emt(
         initialization_source_case_index = nothing
         trace = nothing
         ensemble = nothing
+        statistics_archive = nothing
         energizations = DeckParser.deck_output_schedule_options(parsed).energization_count
-        if !iszero(energizations)
+        salvage_id = _statistics_salvage_id(parsed)
+        tabulation_id = data_case.statistics_tabulation_id
+        if tabulation_id !== nothing
+            initialization === nothing || throw(ArgumentError("TABULATE does not execute an EMT initialization"))
+            path = _statistics_archive_path(statistics_archive_directory, tabulation_id)
+            statistics_archive = _read_statistics_archive(path, tabulation_id)
+            execution_kind = :statistics_tabulation
+            push!(auxiliary.handled_requests, :statistics_tabulation)
+        elseif !iszero(energizations)
             execution_kind in (:emt, :emt_with_auxiliary) || throw(ArgumentError(
                 "case $(data_case.case_index) declares energizations without an EMT model",
             ))
@@ -802,6 +816,14 @@ function run_deck_case_sequence_emt(
             if energizations > 0 && _fixed_statistics_sampling_options(parsed) === nothing
                 throw(ArgumentError("positive energization count requires supported fixed STATISTICS sampling"))
             end
+            archive_path = if salvage_id !== nothing
+                _validate_statistics_salvage_scope(parsed, energizations)
+                path = _statistics_archive_path(statistics_archive_directory, salvage_id)
+                ispath(path) && throw(ArgumentError("statistics archive $salvage_id already exists"))
+                path
+            else
+                nothing
+            end
             ensemble = run_deck_emt_ensemble(
                 parsed;
                 seed=ensemble_seed,
@@ -809,6 +831,12 @@ function run_deck_case_sequence_emt(
                 execution_kwargs=(time_horizon=:deck, output_schedule=output_schedule),
             )
             execution_kind = :emt_ensemble
+            if archive_path !== nothing
+                statistics_archive = _write_statistics_archive(archive_path, salvage_id, parsed, ensemble)
+                push!(auxiliary.handled_requests, :statistics_output_salvage)
+            end
+        elseif salvage_id !== nothing
+            throw(ArgumentError("SOS requires a supported negative-NENERG SYSTEMATIC case"))
         elseif execution_kind in (:emt, :emt_with_auxiliary)
             case_random_word = uses_random ? random_word : nothing
             if initialization === nothing
@@ -885,6 +913,7 @@ function run_deck_case_sequence_emt(
                 initialization_failure,
                 initialization_source_case_index,
                 ensemble,
+                statistics_archive,
             ),
         )
     end

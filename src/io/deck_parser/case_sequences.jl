@@ -22,10 +22,11 @@ struct DeckExecutableCase
     end_line_no::Int
     parsed::DeckParseResult
     arrester_fit_request::Union{Nothing,DeckGaplessArresterFitRequest}
+    statistics_tabulation_id::Union{Nothing,Int}
 end
 
-DeckExecutableCase(case_index, start_line_no, end_line_no, parsed) =
-    DeckExecutableCase(case_index, start_line_no, end_line_no, parsed, nothing)
+DeckExecutableCase(case_index, start_line_no, end_line_no, parsed, arrester_fit_request=nothing) =
+    DeckExecutableCase(case_index, start_line_no, end_line_no, parsed, arrester_fit_request, nothing)
 
 """
 Ordered data cases and lifecycle mutations accepted from one deck stream.
@@ -142,6 +143,34 @@ function _gapless_arrester_fit_request(lines, first_line, last_line, source, ori
     )
 end
 
+function _statistics_tabulation_id(lines, first_line, last_line, source, origins)
+    rows = first_line:last_line
+    first_payload = findfirst(line -> _case_sequence_payload_line(deck_tokens(lines[line])), rows)
+    first_payload === nothing && return nothing
+    marker = rows[first_payload]
+    uppercase(strip(lines[marker])) == "TABULATE ENERGIZATION RESULTS" || return nothing
+    fail(line, reason) = throw(ArgumentError(
+        "$(origins === nothing ? "$source:$line" : origins[line]): $reason",
+    ))
+    settings, identifiers = marker + 1, marker + 2
+    identifiers <= last_line || fail(marker, "TABULATE requires settings and a single archive ID")
+    all(column -> isempty(fixed_field(lines[settings], column, column+7)) ||
+                  fixed_float_value(lines[settings], column, column+7) == 0.0, 1:8:25) &&
+        isempty(fixed_field(lines[settings], 33, 80)) ||
+        fail(settings, "TABULATE currently supports default statistics settings")
+    identifier = fixed_int_value(lines[identifiers], 1, 8)
+    identifier !== nothing && 1 <= identifier <= 999 &&
+        fixed_int_value(lines[identifiers], 9, 16) == 9999 &&
+        isempty(fixed_field(lines[identifiers], 17, 80)) ||
+        fail(identifiers, "TABULATE requires one ID in 1:999 followed by 9999")
+    for line in (identifiers+1):last_line
+        _case_sequence_payload_line(deck_tokens(lines[line])) || continue
+        uppercase(strip(lines[line])) == "BLANK CARD ENDING STATISTICS OUTPUT" ||
+            fail(line, "TABULATE only supports the implicit statistics report")
+    end
+    return identifier
+end
+
 function _parse_sequence_case(
     lines::Vector{String},
     source::String,
@@ -154,7 +183,8 @@ function _parse_sequence_case(
 )
     arrester_fit_request =
         _gapless_arrester_fit_request(lines, start_line_no, end_line_no, source, origins)
-    padded = arrester_fit_request === nothing ?
+    statistics_tabulation_id = _statistics_tabulation_id(lines, start_line_no, end_line_no, source, origins)
+    padded = arrester_fit_request === nothing && statistics_tabulation_id === nothing ?
         vcat(fill("", start_line_no - 1), lines[start_line_no:end_line_no]) : String[]
     parsed = _parse_deck_records(
         padded;
@@ -163,7 +193,9 @@ function _parse_sequence_case(
         historical_marti_real_projection,
     )
     _bind_deck_include_diagnostics!(parsed, origins)
-    return DeckExecutableCase(case_index, start_line_no, end_line_no, parsed, arrester_fit_request)
+    return DeckExecutableCase(
+        case_index, start_line_no, end_line_no, parsed, arrester_fit_request, statistics_tabulation_id,
+    )
 end
 
 """

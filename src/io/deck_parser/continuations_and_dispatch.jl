@@ -647,11 +647,18 @@ function parse_study_option_request!(result::DeckParseResult, line::AbstractStri
         :printer_lines_per_inch,
         :mode_voltage_output,
         :plot_oscillation_limit,
-        :statistics_output_salvage,
     )
         values = request_numeric_values!(result, tokens, line_no, String(request_kind), 1)
         values === nothing && return result
         integer_values = request_integer_values(values, 1)
+    elseif request_kind == :statistics_output_salvage
+        values = request_numeric_values!(result, tokens, line_no, "statistics archive ID", 1)
+        values === nothing && return result
+        if length(values) != 1 || !isinteger(only(values)) || !(1 <= only(values) <= 999)
+            add_issue!(result.validation, invalid_value("line $line_no", "SOS requires one explicit ID in 1:999"))
+            return result
+        end
+        integer_values = [Int(only(values))]
     elseif request_kind == :plotter_paper_height
         values = request_numeric_values!(result, tokens, line_no, "plotter_paper_height", 1)
         values === nothing && return result
