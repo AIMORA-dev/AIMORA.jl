@@ -202,6 +202,38 @@ function deck_triggered_timed_resistance_current_config(
     )
 end
 
+function _fixed_timed_resistance_initial_sample(parsed, config)
+    config.nonlinear_types == [TRIGGERED_TIMED_RESISTANCE_TYPE] || return nothing
+    length(parsed.over5a_source_rows) == length(parsed.over2_branch_rows) == 1 || return nothing
+    source = only(parsed.over5a_source_rows)
+    load = only(parsed.triggered_timed_resistance_rows)
+    feed = only(parsed.over2_branch_rows)
+    load.source_kind === :schedule_table && source.iform == 14 && source.node_value > 0 &&
+        source.sfreq > 0.0 && DeckParser._active_steady_state_frequency_source(source) &&
+        feed.conductance > 0.0 && load.to_node_index == 0 &&
+        ((feed.from_node_value, feed.to_node_value) == (source.node_value, load.from_node_index) ||
+         (feed.to_node_value, feed.from_node_value) == (source.node_value, load.from_node_index)) ||
+        return nothing
+    node_count = maximum(values(parsed.node_map); init = 0)
+    node_count == 2 || return nothing
+    partition = DeckParser.deck_steady_state_frequency_partition(parsed)
+    admittance, rhs, groups = _deck_steady_state_nodal_equations(
+        parsed, node_count; frequency_partition = partition, bpa_fixed_source_startup = true,
+    )
+    segment = Int(only(config.initial_current_segment_values))
+    conductance = segment == 0 ? 0.0 : config.gslope[only(config.nonlinear_admittance_nodes)]
+    _stamp_complex_branch_admittance!(
+        admittance, load.from_node_index, load.to_node_index, complex(conductance, 0.0),
+    )
+    fixed_phasors = _stamp_bpa_fixed_startup_sources!(admittance, rhs, parsed, partition)
+    solution = _grouped_steady_state_diagnostics(
+        admittance, rhs, groups; fixed_node_phasors = fixed_phasors,
+    ).solution
+    voltage = real.(something(solution))
+    return (node_voltage_values = voltage, segment = segment, conductance = conductance,
+            voltage = voltage[load.from_node_index])
+end
+
 function _triggered_timed_resistance_report(run, config::NamedTuple)
     types = Int.(get(config, :nonlinear_types, Int[]))
     indices = findall(==(TRIGGERED_TIMED_RESISTANCE_TYPE), types)
@@ -212,12 +244,23 @@ function _triggered_timed_resistance_report(run, config::NamedTuple)
     to_nodes = abs.(Int.(get(config, :nonlinear_to_nodes, Int[])))
     table_starts = Int.(get(config, :nonlinear_admittance_nodes, Int[]))
     nodal_to_reference = Int.(get(config, :deck_to_runtime_node_indices, Int[]))
-    times = Float64[]
-    currents = zeros(Float64, length(indices), length(run.over16_updates))
+    initial_sample = get(run, :fixed_timed_resistance_initial_sample, nothing)
+    initial_count = initial_sample === nothing ? 0 : 1
+    times = initial_count == 0 ? Float64[] : [0.0]
+    currents = zeros(Float64, length(indices), length(run.over16_updates) + initial_count)
     voltages = similar(currents)
     segments = zeros(Int, size(currents))
     conductances = similar(currents)
-    for (step, update) in enumerate(run.over16_updates)
+    applied_segment = 0
+    if initial_sample !== nothing
+        applied_segment = initial_sample.segment
+        voltages[1, 1] = initial_sample.voltage
+        conductances[1, 1] = initial_sample.conductance
+        currents[1, 1] = initial_sample.conductance * initial_sample.voltage
+        segments[1, 1] = applied_segment
+    end
+    for (index, update) in enumerate(run.over16_updates)
+        step = index + initial_count
         push!(times, Float64(update.t_s))
         result = update.over16_update.nonlinear_current_result
         result === nothing && throw(ArgumentError(
@@ -230,7 +273,9 @@ function _triggered_timed_resistance_report(run, config::NamedTuple)
         for (row_position, nonlinear_index) in enumerate(indices)
             voltage = reference_voltage[from_nodes[nonlinear_index]] -
                       reference_voltage[to_nodes[nonlinear_index]]
-            segment = round(Int, result.curr[nonlinear_index])
+            staged_segment = round(Int, result.curr[nonlinear_index])
+            segment = initial_count == 0 ? staged_segment : applied_segment
+            applied_segment = staged_segment
             conductance = segment == 0 ? 0.0 :
                 result.gslope[table_starts[nonlinear_index] + segment - 1]
             voltages[row_position, step] = voltage

@@ -558,7 +558,10 @@ function step_with_over16_boundary!(
         end
         # The harmonic Type 96 pass consumes this tick's accepted voltage
         # and writes the companion for the following nodal solve.
-        if !hysteretic_harmonic_startup
+        # The fixed-card Type 97 segment is staged for the next assembly.
+        # This tick's voltage was solved using the prior committed segment.
+        if !hysteretic_harmonic_startup &&
+           !get(nonlinear_current_config, :stage_timed_resistance, false)
             voltage = _apply_dense_primary_nonlinear_solution!(
                 context,
                 nonlinear_current_config,

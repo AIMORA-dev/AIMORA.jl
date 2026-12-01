@@ -1045,13 +1045,15 @@ function _with_nonlinear_reports(run, nonlinear_config::NamedTuple; recorded_ini
         )
     end
     if any(type -> type in _REPORTED_NONLINEAR_BRANCH_TYPES, types)
-        reports = merge(
-            reports,
-            (
-                nonlinear_branch_report =
-                    _nonlinear_branch_report(run, nonlinear_config; recorded_initial_sample),
-            ),
-        )
+        initial_timed_sample = get(run, :fixed_timed_resistance_initial_sample, nothing)
+        nonlinear_branch_report = if initial_timed_sample === nothing
+            _nonlinear_branch_report(run, nonlinear_config; recorded_initial_sample)
+        else
+            timed = reports.triggered_timed_resistance_report
+            merge(timed, (source = :nonlinear_branch_report, nonlinear_types = types,
+                          flux_wb = fill(NaN, size(timed.current_a))))
+        end
+        reports = merge(reports, (; nonlinear_branch_report))
     end
     if !isempty(get(nonlinear_config, :safety_shunt_resistor_names, Symbol[]))
         reports = merge(
@@ -1070,6 +1072,7 @@ function _run_primary_nonlinear_deck(
     dt_s::Float64,
     t_end_s::Float64,
     recorded_step_indices = nothing,
+    fixed_card_timed_resistance::Bool = false,
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
     case_random_word::Union{Nothing,Base.RefValue{Int64}} = nothing,
 )
@@ -1159,8 +1162,15 @@ function _run_primary_nonlinear_deck(
         context.system.node_count,
         dt_s,
     )
+    timed_initial_sample = fixed_card_timed_resistance ?
+        _fixed_timed_resistance_initial_sample(parsed, nonlinear_current_config) : nothing
+    if timed_initial_sample !== nothing
+        nonlinear_current_config = merge(nonlinear_current_config, (stage_timed_resistance = true,))
+        copyto!(context.system.v, timed_initial_sample.node_voltage_values)
+    end
     if !includes_inductive_state
-        initial_sample = _deck_runtime_initial_voltage_sample(parsed, :zero)
+        initial_sample = timed_initial_sample === nothing ?
+            _deck_runtime_initial_voltage_sample(parsed, :zero) : timed_initial_sample
         _apply_steady_state_initial_sample!(context, initial_sample, nothing)
         context.step_index = 1
         context.t_s = min(context.step_index, context.step_count) * context.dt_s
@@ -1200,6 +1210,7 @@ function _run_primary_nonlinear_deck(
         context = context,
         trace = deck_trace(context),
         nonlinear_state = state.nonlinear_inverse,
+        fixed_timed_resistance_initial_sample = timed_initial_sample,
         updates = updates,
         over16_updates = updates,
         nonlinear_owner_count = length(nonlinear_current_config.nonlinear_types),
