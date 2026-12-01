@@ -792,7 +792,9 @@ function _parse_deck_records(
                 continue
             end
         end
-        if pending_triggered_timed_resistance_table !== nothing
+        # A vintage directive changes later card decoding without ending the Type 97 table.
+        if pending_triggered_timed_resistance_table !== nothing &&
+           !(active_section == :blank_branch && fixed_card_branch_vintage_mode(tokens) !== nothing)
             if triggered_timed_resistance_table_sentinel(line)
                 if pending_triggered_timed_resistance_table.point_count < 1
                     add_issue!(

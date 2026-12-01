@@ -3577,6 +3577,7 @@ function parse_bpa_fixed_branch_card!(
                 to_node,
                 initial_issues;
                 inline_name = inline_name,
+                branch_vintage_mode,
                 reference_kind = copy_reference_kind,
                 reference_index = reference_index,
             )
@@ -3589,6 +3590,7 @@ function parse_bpa_fixed_branch_card!(
             to_node,
             initial_issues;
             inline_name = inline_name,
+            branch_vintage_mode,
         )
     end
     if itype == 99

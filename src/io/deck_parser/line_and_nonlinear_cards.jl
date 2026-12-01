@@ -1654,15 +1654,26 @@ function push_triggered_timed_resistance_row!(
     to_node::AbstractString,
     initial_issues::Int;
     inline_name::Union{Nothing,AbstractString}=nothing,
+    branch_vintage_mode::Int=0,
     reference_kind::Symbol=:none,
     reference_index::Int=0,
 )::Bool
+    # BPA reads two E6.0 fields in default vintage and two E12.0
+    # fields in wide vintage. Keep unmarked wide cards already accepted
+    # by the ordinary parser when the first wide field is valid.
+    compact_header = branch_vintage_mode == 0 &&
+        isempty(fixed_field(image, 39, 50)) &&
+        fixed_float_value(image, 27, 38) === nothing &&
+        fixed_float_value(image, 27, 32) !== nothing &&
+        fixed_float_value(image, 33, 38) !== nothing
+    voltage_end = compact_header ? 32 : 38
+    arm_end = compact_header ? 38 : 50
     trigger_voltage_v = fixed_float_or_default!(
-        result, image, line_no, 27, 38,
+        result, image, line_no, 27, voltage_end,
         "triggered_timed_resistance_trigger_voltage_v", 0.0,
     )
     arm_time_s = fixed_float_or_default!(
-        result, image, line_no, 39, 50,
+        result, image, line_no, voltage_end + 1, arm_end,
         "triggered_timed_resistance_arm_time_s", 0.0,
     )
     output_code = fixed_int_or_default!(
