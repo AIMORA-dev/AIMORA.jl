@@ -79,6 +79,20 @@ struct DeckLineImpulseResponseStudy
     physical_checks_passed::Bool
 end
 
+"""One named peak phasor in the fixed-card TACS AC steady-state report."""
+struct DeckTACSACSteadyStateRow
+    name::Symbol
+    unit::Union{Nothing,Symbol}
+    phasor::ComplexF64
+    magnitude::Float64
+    phase_deg::Float64
+end
+
+struct DeckTACSACSteadyStateReport
+    frequency_hz::Float64
+    rows::Vector{DeckTACSACSteadyStateRow}
+end
+
 struct DeckAuxiliaryStudyRun
     schedules::Vector{DeckFrequencyScanSchedule}
     network_frequency_scans::Vector{DeckNetworkFrequencyScanStudy}
@@ -88,7 +102,10 @@ struct DeckAuxiliaryStudyRun
     handled_requests::Vector{Symbol}
     compatibility_exclusions::Vector{Symbol}
     deferred_requests::Vector{Symbol}
+    tacs_ac_steady_state::Union{Nothing,DeckTACSACSteadyStateReport}
 end
+
+DeckAuxiliaryStudyRun(args::Vararg{Any,8}) = DeckAuxiliaryStudyRun(args..., nothing)
 
 struct DeckCaseRun
     case_index::Int
@@ -469,6 +486,68 @@ function _line_frequency_scan_study(group, mode, schedule)
     )
 end
 
+const TACS_AC_BUILTIN_REPORT_ROWS = (
+    (Symbol(""), nothing), (:TIMEX, :s), (:ISTEP, :dimensionless),
+    (:DELTAT, :s), (:FREQHZ, :Hz), (:OMEGAR, :rad_per_s),
+    (:ZERO, :dimensionless), (:PLUS1, :dimensionless), (:MINUS1, :dimensionless),
+    (:UNITY, :dimensionless), (:INFNTY, :dimensionless), (:PI, :dimensionless),
+)
+
+function _deck_tacs_ac_steady_state_report(parsed, handled_requests, deferred_requests)
+    request = findfirst(card -> card.kind === :fixed_card_steady_state_report_request,
+                        parsed.control_cards)
+    request === nothing && return nothing
+    sources = parsed.control_system_source_rows
+    any(sources) do row
+        row.activation_start_time_s < 0.0 &&
+            (row.source_type == 14 ||
+             (row.source_type in (90, 91) && coalesce(row.amplitude, 0.0) == 0.0))
+    end || return nothing
+    push!(deferred_requests, :tacs_ac_steady_state_report)
+    only(parsed.control_cards[request].tokens) == "1" || return nothing
+    all(isempty, (parsed.control_system_function_rows, parsed.control_system_device_rows,
+                  parsed.control_system_switch_rows, parsed.control_system_expression_rows)) ||
+        return nothing
+    all(row -> row.source_type in (11, 14, 24), sources) || return nothing
+    active_cosines = filter(sources) do row
+        row.source_type == 14 && row.activation_start_time_s < 0.0
+    end
+    length(active_cosines) == 1 || return nothing
+    cosine = _deck_control_system_sinusoidal_signal(only(active_cosines))
+    cosine.stop_time_s > 0.0 || return nothing
+
+    # Units are established by the direct, unity-gain named current consumers.
+    names = getfield.(sources, :name)
+    builtin_names = first.(TACS_AC_BUILTIN_REPORT_ROWS)
+    allunique(names) && !any(name -> name in builtin_names, names) || return nothing
+    all(parsed.control_system_output_request_rows) do request
+        all(name -> name in names || name in builtin_names, request.signal_names)
+    end || return nothing
+    injections = parsed.over5a_source_rows
+    length(injections) == length(names) || return nothing
+    all(injections) do row
+        row.layout_kind == :fixed_field && row.iform == 60 &&
+            row.node_value < 0 && row.crest == 1.0 && iszero(row.sfreq)
+    end || return nothing
+    Set(getfield.(injections, :node)) == Set(names) || return nothing
+
+    # Builtins and the other independent source rows have no component at
+    # the active cosine's AC frequency in the fixed-card steady-state table.
+    rows = DeckTACSACSteadyStateRow[
+        DeckTACSACSteadyStateRow(name, unit, 0.0im, 0.0, 0.0)
+        for (name, unit) in TACS_AC_BUILTIN_REPORT_ROWS
+    ]
+    phasor = sinusoidal_control_signal_phasor(cosine)
+    for name in names
+        value = name == cosine.name ? phasor : 0.0im
+        phase_deg = iszero(value) ? 0.0 : rad2deg(angle(value))
+        push!(rows, DeckTACSACSteadyStateRow(name, :A, value, abs(value), phase_deg))
+    end
+    pop!(deferred_requests)
+    push!(handled_requests, :tacs_ac_steady_state_report)
+    return DeckTACSACSteadyStateReport(cosine.frequency_hz, rows)
+end
+
 function run_deck_auxiliary_studies(
     parsed::DeckParser.DeckParseResult;
     impulse_response_fit_control::Union{
@@ -571,6 +650,8 @@ function run_deck_auxiliary_studies(
             compatibility_exclusions,
             :pre_m37_switch_pseudononlinear_card_converter,
         )
+    tacs_ac_steady_state =
+        _deck_tacs_ac_steady_state_report(parsed, handled_requests, deferred_requests)
     return DeckAuxiliaryStudyRun(
         schedules,
         network_frequency_scans,
@@ -580,6 +661,7 @@ function run_deck_auxiliary_studies(
         unique(handled_requests),
         unique(compatibility_exclusions),
         unique(deferred_requests),
+        tacs_ac_steady_state,
     )
 end
 
@@ -1049,6 +1131,19 @@ function write_deck_case_sequence_summary(
                 ),
                 "]",
             )
+            tacs_report = data_case.auxiliary.tacs_ac_steady_state
+            if tacs_report !== nothing
+                println(io, "tacs_ac_frequency_hz = ", tacs_report.frequency_hz)
+                println(io, "tacs_ac_rows = [")
+                for row in tacs_report.rows
+                    unit = row.unit === nothing ? "" : String(row.unit)
+                    println(io, "  {name = ", _toml_text(String(row.name)),
+                            ", unit = ", _toml_text(unit),
+                            ", real = ", real(row.phasor), ", imaginary = ", imag(row.phasor),
+                            ", magnitude = ", row.magnitude, ", phase_deg = ", row.phase_deg, "},")
+                end
+                println(io, "]")
+            end
             if data_case.trace !== nothing
                 println(
                     io,

@@ -1095,7 +1095,7 @@ function _parse_deck_records(
         end
         if active_section === nothing &&
            fixed_card_miscellaneous_control_candidate(tokens)
-            parse_fixed_card_miscellaneous_control!(result, tokens, line_no)
+            parse_fixed_card_miscellaneous_control!(result, line, tokens, line_no)
             fixed_miscellaneous_control_count += 1
             if fixed_miscellaneous_control_count >= 2
                 active_section = :blank_branch
@@ -1130,7 +1130,7 @@ function _parse_deck_records(
                     something(fixed_float_value(fixed_image(line), 33, 40), 0.0) < 0.0)
                 record_fixed_statistics_sampling!(result, line, line_no)
             else
-                parse_fixed_card_miscellaneous_control!(result, tokens, line_no)
+                parse_fixed_card_miscellaneous_control!(result, line, tokens, line_no)
             end
             fixed_miscellaneous_control_count += 1
             continue

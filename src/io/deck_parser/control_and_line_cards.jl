@@ -38,8 +38,9 @@ function miscellaneous_control_bool(values::AbstractVector, index::Int)
     return miscellaneous_control_int(values, index) != 0
 end
 
-function parse_fixed_card_miscellaneous_control!(result::DeckParseResult, tokens,
-                                                 line_no::Int)
+function parse_fixed_card_miscellaneous_control!(
+    result::DeckParseResult, line::AbstractString, tokens, line_no::Int,
+)
     record_control_card!(result, :fixed_card_miscellaneous_control, tokens, line_no)
     values = [tryparse_deck_float(String(token)) for token in tokens]
     if get(result.card_counts, :fixed_card_miscellaneous_control, 0) == 1
@@ -77,6 +78,14 @@ function parse_fixed_card_miscellaneous_control!(result::DeckParseResult, tokens
             ),
         )
         record_card!(result, :fixed_card_output_network_control)
+        if length(result.output_schedule_control_rows) == 1
+            mode = fixed_int_value(fixed_image(line), 25, 32)
+            if mode !== nothing && !iszero(mode)
+                record_control_card!(
+                    result, :fixed_card_steady_state_report_request, [string(mode)], line_no,
+                )
+            end
+        end
     end
     return result
 end
