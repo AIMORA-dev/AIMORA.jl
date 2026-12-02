@@ -1329,6 +1329,37 @@ function deck_sampled_frequency_line_coefficients(
     ]
 end
 
+function _deck_supports_periodic_sampled_current_wave_group(result::DeckParseResult)
+    length(result.sampled_frequency_line_rows) == length(result.coupled_line_rows) == 3 ||
+        return false
+    branches = result.coupled_line_rows
+    [row.phase_index for row in branches] == [1, 2, 3] || return false
+    any(card -> card.kind === :sampled_line_three_phase_current_waves &&
+        card.line_no == last(branches).line_no, result.control_cards) || return false
+    sources = result.over5a_source_rows
+    loads = result.over2_branch_rows
+    length(sources) == length(loads) == 3 && length(result.elements) == 6 ||
+        return false
+    all(isempty, (
+        result.over5_switch_rows, result.node_initial_condition_rows,
+        result.control_system_source_rows, result.control_system_function_rows,
+        result.control_system_expression_rows, result.control_system_device_rows,
+        result.semlyen_line_groups, result.rational_frequency_line_groups,
+        result.bergeron_line_rows, result.coupled_phase_pi_section_rows,
+    )) || return false
+    from = [row.from_node_index for row in result.sampled_frequency_line_rows]
+    to = [row.to_node_index for row in result.sampled_frequency_line_rows]
+    all(>(0), vcat(from, to)) && allunique(vcat(from, to)) || return false
+    frequency = first(sources).sfreq
+    return isfinite(frequency) && frequency > 0.0 && all(row ->
+        row.iform == 14 && row.tstart < 0.0 && row.tstop == Inf &&
+        row.sfreq == frequency, sources) &&
+        sort([row.node_value for row in sources]) == sort(from) &&
+        all(row -> row.branch_kind === :conductance && row.to_node_value == 0 &&
+            isfinite(row.conductance) && row.conductance > 0, loads) &&
+        sort([row.from_node_value for row in loads]) == sort(to)
+end
+
 function deck_sampled_frequency_line_elements(
     result::DeckParseResult,
     timestep_s::Real,
@@ -1367,9 +1398,10 @@ function deck_sampled_frequency_line_elements(
                 third_branch = last(group_branches)
                 if any(card -> card.kind === :sampled_line_three_phase_current_waves &&
                        card.line_no == third_branch.line_no, result.control_cards)
-                    all(source -> source.tstart > 0.0, result.over5a_source_rows) ||
+                    (all(source -> source.tstart > 0.0, result.over5a_source_rows) ||
+                     _deck_supports_periodic_sampled_current_wave_group(result)) ||
                         throw(ArgumentError(
-                            "fixed sampled-line current-wave groups require a cold inlet with delayed sources",
+                            "fixed sampled-line current-wave groups require delayed sources or a supported periodic inlet",
                         ))
                     push!(elements, SampledCurrentWaveLineGroup(group))
                 else

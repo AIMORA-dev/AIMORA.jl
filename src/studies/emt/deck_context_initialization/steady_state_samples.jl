@@ -406,10 +406,11 @@ function _stamp_sampled_frequency_line_steady_state_admittance!(
     options = DeckParser.deck_fixed_time_horizon_options(parsed)
     default_frequency_hz = _deck_steady_state_frequency_hz(parsed)
     for line in DeckParser.deck_sampled_frequency_line_elements(parsed, options.dt_s)
-        line isa SampledCurrentWaveLineGroup && throw(ArgumentError(
-            "fixed sampled-line current-wave groups do not support harmonic initialization",
-        ))
-        nodes = if line isa SampledFrequencyDependentLineGroup
+        nodes = if line isa SampledCurrentWaveLineGroup
+            DeckParser._deck_supports_periodic_sampled_current_wave_group(parsed) ||
+                throw(ArgumentError("sampled current-wave group does not have a supported periodic inlet"))
+            vcat(line.state.from_nodes, line.state.to_nodes)
+        elseif line isa SampledFrequencyDependentLineGroup
             vcat(line.from_nodes, line.to_nodes)
         elseif line isa SampledCurrentWaveLine
             [line.state.a, line.state.b]

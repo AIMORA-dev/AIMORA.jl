@@ -439,8 +439,6 @@ function _seed_steady_state_network_state!(
     sample;
     stage_imposed_branch_voltage::Bool = false,
 )
-    any(element -> element isa SampledCurrentWaveLineGroup, context.system.elements) &&
-        throw(ArgumentError("fixed sampled-line current-wave groups require a cold initial state"))
     values = sample.node_voltage_values
     length(values) >= context.system.node_count ||
         throw(ArgumentError("steady-state network seed must cover context nodes"))
@@ -499,6 +497,16 @@ function _seed_steady_state_network_state!(
         elseif element isa SemlyenFrequencyDependentLine &&
            hasproperty(sample, :node_voltage_phasors)
             _seed_semlyen_line_steady_state!(element, sample, frequency_hz)
+            continue
+        elseif element isa SampledCurrentWaveLineGroup
+            has_phasors || throw(ArgumentError("sampled current-wave group requires periodic node phasors"))
+            group = element.state
+            element_frequency_hz = _steady_state_branch_frequency_hz(
+                sample, first(group.from_nodes), first(group.to_nodes), frequency_hz,
+            )
+            initialize_sampled_line_steady_state!(
+                element, sample.node_voltage_phasors, element_frequency_hz,
+            )
             continue
         elseif element isa SampledCurrentWaveLine && has_phasors
             line = element.state

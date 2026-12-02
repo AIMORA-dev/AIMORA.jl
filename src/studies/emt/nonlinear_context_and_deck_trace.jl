@@ -1934,6 +1934,7 @@ function _prepare_dynamic_deck_runtime(
         deck_steady_state_voltage_phasors(
             parsed;
             saturated_transformer_intake = resolved_saturated_transformer_intake,
+            bpa_fixed_source_startup = DeckParser._deck_supports_periodic_sampled_current_wave_group(parsed),
             winding_number = saturated_transformer_winding_number,
         ) :
         nothing
@@ -2143,6 +2144,10 @@ function _prepare_dynamic_deck_runtime(
         )
     end
     if steady_state_initial_sample !== nothing
+        if any(element -> element isa SampledCurrentWaveLineGroup, context.system.elements)
+            DeckParser._deck_supports_periodic_sampled_current_wave_group(parsed) ||
+                throw(ArgumentError("sampled current-wave group does not have a supported periodic inlet"))
+        end
         _seed_steady_state_network_state!(
             context,
             steady_state_initial_sample;

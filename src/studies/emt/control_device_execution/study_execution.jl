@@ -293,8 +293,9 @@ function _deck_bpa_initial_sample(
         return merge(sample, (exact_discrete_histories = true,))
     end
     time_horizon == :deck && initial_voltage_source == :none || return nothing
-    if saturated_transformer_intake isa DeckParser.DeckSaturatedTransformerIntake &&
-       saturated_transformer_intake.interconnection !== nothing
+    if DeckParser._deck_supports_periodic_sampled_current_wave_group(parsed) ||
+       (saturated_transformer_intake isa DeckParser.DeckSaturatedTransformerIntake &&
+        saturated_transformer_intake.interconnection !== nothing)
         return _deck_fixed_source_initial_voltage_sample(
             parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
         )
