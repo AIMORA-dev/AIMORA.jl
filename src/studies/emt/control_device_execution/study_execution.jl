@@ -991,6 +991,13 @@ function prepare_emt_study(
     if primary_gapless_zinc_oxide
         initial_voltage_sample = _deck_runtime_initial_voltage_sample(parsed, :zero)
     end
+    fixed_card_timed_resistance =
+        time_horizon === :deck && initial_voltage_source === :none &&
+        initial_voltage_sample === nothing && _deck_has_fixed_timed_resistance_inlet(parsed) &&
+        _deck_uses_primary_mixed_nonlinear_runtime(parsed) &&
+        !saturated_transformer_branch_runtime_enabled && !coupled_lumped_sequence_history_enabled &&
+        source_signal_provider isa IdentitySourceSignalProvider &&
+        external_current_injection_provider === nothing && isempty(series_rlc_alterations)
     dynamic_network_runtime =
         distributed_transposed_line_runtime_enabled &&
         (
@@ -1001,6 +1008,7 @@ function prepare_emt_study(
         saturated_transformer_dynamic_runtime ||
         fixed_voltage_source_runtime ||
         _deck_uses_dynamic_nonlinear_runtime(parsed) ||
+        fixed_card_timed_resistance ||
         _deck_uses_control_system_feedback_runtime(parsed) ||
         (runtime_t_end_s > 0.0 && !isempty(parsed.coupled_phase_pi_section_rows)) ||
         any(
@@ -1035,6 +1043,7 @@ function prepare_emt_study(
             initial_voltage_source == :steady_state || infer_energized_inlet,
         supplied_initial_sample = initial_voltage_sample,
         primary_gapless_zinc_oxide,
+        fixed_card_timed_resistance,
         saturated_transformer_intake = saturated_transformer_intake,
         saturated_transformer_nonlinear_current_enabled =
             saturated_transformer_intake !== nothing,
@@ -1682,7 +1691,10 @@ function evaluate_emt_study!(workspace::EMTStudyWorkspace)
     workspace.ready = false
     boundary_run = _run_prepared_dynamic_deck!(workspace.runtime)
     requested_trace =
-        _deck_requested_electrical_trace(workspace.parsed, boundary_run.trace)
+        _deck_requested_electrical_trace(
+            workspace.parsed, boundary_run.trace;
+            timed_resistance_output_index = _prepared_timed_resistance_output_index(workspace.runtime),
+        )
     if _deck_uses_dynamic_nonlinear_runtime(workspace.parsed) ||
        (workspace.runtime.step_configs isa DynamicDeckStepConfigProvider &&
         workspace.runtime.step_configs.nonlinear_current_config !== nothing &&

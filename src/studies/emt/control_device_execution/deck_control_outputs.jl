@@ -967,7 +967,8 @@ end
 
 function _deck_requested_electrical_trace(
     parsed::DeckParser.DeckParseResult,
-    trace::DeckEMTTrace,
+    trace::DeckEMTTrace;
+    timed_resistance_output_index::Int = 0,
 )
     output_names = Symbol[]
     for (element_name, element) in zip(parsed.element_names, parsed.elements)
@@ -990,6 +991,8 @@ function _deck_requested_electrical_trace(
         )
     end
     append!(output_names, _deck_requested_electrical_output_names(parsed))
+    timed_resistance_output_index == 0 ||
+        push!(output_names, trace.output_channel_names[timed_resistance_output_index])
     unique!(output_names)
     output_indices = Int[]
     for name in output_names
@@ -999,7 +1002,7 @@ function _deck_requested_electrical_trace(
         ))
         push!(output_indices, index)
     end
-    return DeckEMTTrace(
+    requested = DeckEMTTrace(
         trace.source,
         trace.dt_s,
         trace.t_end_s,
@@ -1020,6 +1023,15 @@ function _deck_requested_electrical_trace(
         copy(trace.output_minimum_values[output_indices]),
         copy(trace.output_minimum_times_s[output_indices]),
     )
+    if timed_resistance_output_index > 0
+        channel = findfirst(==(timed_resistance_output_index), output_indices)
+        extrema = _sampled_trace_extrema(@view(requested.output_pu[channel:channel, :]), requested.time_s)
+        requested.output_maximum_values[channel] = only(extrema.maximum_values)
+        requested.output_maximum_times_s[channel] = only(extrema.maximum_times_s)
+        requested.output_minimum_values[channel] = only(extrema.minimum_values)
+        requested.output_minimum_times_s[channel] = only(extrema.minimum_times_s)
+    end
+    return requested
 end
 
 function scheduled_trace(trace::DeckEMTTrace, step_indices::AbstractVector{<:Integer})

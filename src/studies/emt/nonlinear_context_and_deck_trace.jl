@@ -1847,6 +1847,12 @@ end
 emt_step_transaction_status(transaction::EMTStepTransaction) =
     timestep_transaction_status(transaction.transaction)
 
+function _prepared_timed_resistance_output_index(runtime::PreparedDynamicDeckRuntime)
+    runtime.step_configs isa DynamicDeckStepConfigProvider || return 0
+    config = runtime.step_configs.nonlinear_current_config
+    return config === nothing ? 0 : get(config, :timed_resistance_output_index, 0)
+end
+
 function _run_prepared_dynamic_deck!(
     runtime::PreparedDynamicDeckRuntime;
     collect_run_diagnostics::Bool=true,
@@ -1873,7 +1879,7 @@ function _run_prepared_dynamic_deck!(
     nonlinear_config =
         runtime.step_configs isa DynamicDeckStepConfigProvider ?
         runtime.step_configs.nonlinear_current_config : nothing
-    nonlinear_config === nothing && return run
+    (nonlinear_config === nothing || get(nonlinear_config, :stage_timed_resistance, false)) && return run
     return _with_nonlinear_reports(
         run, nonlinear_config;
         recorded_initial_sample = record_initial && get(nonlinear_config, :primary_gapless_zinc_oxide, false),
@@ -1894,6 +1900,7 @@ function _prepare_dynamic_deck_runtime(
     saturated_transformer_nonlinear_current_enabled::Bool = true,
     coupled_lumped_sequence_history_enabled::Bool = false,
     steady_state_initial_sample_enabled::Bool = false,
+    fixed_card_timed_resistance::Bool = false,
     supplied_initial_sample = nothing,
     primary_gapless_zinc_oxide::Bool = false,
     time_switch_event_delay_s::Float64 = 0.0,
@@ -1957,6 +1964,21 @@ function _prepare_dynamic_deck_runtime(
             saturated_transformer_current_config;
             delta2 = dt_s / 2.0,
         )
+    timed_initial_sample = if fixed_card_timed_resistance
+        sample = _fixed_timed_resistance_initial_sample(parsed, deck_nonlinear_current_config)
+        sample === nothing && throw(ArgumentError("prepared Type 97 requires a supported fixed harmonic inlet"))
+        steady_state_initial_sample = merge(
+            _deck_runtime_initial_voltage_sample(parsed, :zero),
+            (node_voltage_values = sample.node_voltage_values,),
+        )
+        deck_nonlinear_current_config = merge(
+            deck_nonlinear_current_config,
+            (stage_timed_resistance = true, dense_primary_nonlinear_compensation = true),
+        )
+        sample
+    else
+        nothing
+    end
     if consistent_initial_state_enabled
         deck_nonlinear_current_config =
             _saturated_transformer_initial_state_config(
@@ -2022,8 +2044,9 @@ function _prepare_dynamic_deck_runtime(
             !isempty(plan.branch_current_branch_indices) ||
             !isempty(plan.branch_power_branch_indices)
         )
+    # Fixed Type 97 uses the same finite source stamp as its direct nonlinear path.
     deck_owned_over5a_source_config =
-        merge_deck_owned_step_configs && plan.source_row_count > 0
+        merge_deck_owned_step_configs && !fixed_card_timed_resistance && plan.source_row_count > 0
     deck_owned_over16_source_card_config =
         deck_owned_over5a_source_config && plan.source_card_row_count > 0
     # Resolved statistical commands use the same delayed context stamps in
@@ -2144,6 +2167,29 @@ function _prepare_dynamic_deck_runtime(
         steady_state_initial_sample === nothing ?
         nothing :
         _steady_state_initial_output_values(context)
+    if timed_initial_sample !== nothing &&
+       only(deck_nonlinear_current_config.nonlinear_output_codes) > 0
+        name = only(_nonlinear_current_output_names(
+            (names = deck_nonlinear_current_config.nonlinear_owner_names,
+             line_numbers = deck_nonlinear_current_config.nonlinear_owner_line_numbers),
+            [1],
+        ))
+        name in context.output_channel_names &&
+            throw(ArgumentError("Type 97 current duplicates output channel $name"))
+        push!(context.output_channel_names, name)
+        context.output_pu = vcat(context.output_pu, zeros(1, size(context.output_pu, 2)))
+        context.output_step_values = vcat(context.output_step_values, zeros(1, 1))
+        push!(context.output_maximum_values, -Inf)
+        push!(context.output_minimum_values, Inf)
+        push!(context.output_maximum_times_s, 0.0)
+        push!(context.output_minimum_times_s, 0.0)
+        push!(steady_state_initial_output_values, timed_initial_sample.conductance * timed_initial_sample.voltage)
+        deck_nonlinear_current_config = merge(
+            deck_nonlinear_current_config,
+            (timed_resistance_output_index = length(context.output_channel_names),
+             timed_resistance_output_node = only(parsed.triggered_timed_resistance_rows).from_node_index),
+        )
+    end
     # The BPA phasor sample supplies the initialized companion histories.
     # Its residual at tick zero is not a transient current source.
     exact_sampled_line_histories = any(
@@ -2186,7 +2232,7 @@ function _prepare_dynamic_deck_runtime(
                 !isempty(plan.branch_voltage_branch_indices),
                 !isempty(plan.branch_current_branch_indices),
                 !isempty(plan.branch_power_branch_indices),
-                plan.source_row_count > 0,
+                deck_owned_over5a_source_config,
                 plan.source_card_row_count > 0 ||
                     plan.source_interpolation_row_count > 0,
                 plan.source_tacs_override_count > 0 ||

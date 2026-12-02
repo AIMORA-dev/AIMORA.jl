@@ -202,23 +202,29 @@ function deck_triggered_timed_resistance_current_config(
     )
 end
 
-function _fixed_timed_resistance_initial_sample(parsed, config)
-    config.nonlinear_types == [TRIGGERED_TIMED_RESISTANCE_TYPE] || return nothing
-    length(parsed.over5a_source_rows) == length(parsed.over2_branch_rows) == 1 || return nothing
+function _deck_has_fixed_timed_resistance_inlet(parsed)
+    length(parsed.over5a_source_rows) == length(parsed.over2_branch_rows) ==
+        length(parsed.triggered_timed_resistance_rows) == 1 || return false
     source = only(parsed.over5a_source_rows)
     load = only(parsed.triggered_timed_resistance_rows)
     feed = only(parsed.over2_branch_rows)
-    load.source_kind === :schedule_table && source.iform == 14 && source.node_value > 0 &&
+    return load.source_kind === :schedule_table && source.iform == 14 && source.node_value > 0 &&
         source.sfreq > 0.0 && DeckParser._active_steady_state_frequency_source(source) &&
         feed.conductance > 0.0 && load.to_node_index == 0 &&
         ((feed.from_node_value, feed.to_node_value) == (source.node_value, load.from_node_index) ||
-         (feed.to_node_value, feed.from_node_value) == (source.node_value, load.from_node_index)) ||
-        return nothing
-    node_count = maximum(values(parsed.node_map); init = 0)
-    node_count == 2 || return nothing
+         (feed.to_node_value, feed.from_node_value) == (source.node_value, load.from_node_index)) &&
+        maximum(values(parsed.node_map); init = 0) == 2
+end
+
+function _fixed_timed_resistance_initial_sample(parsed, config)
+    config.nonlinear_types == [TRIGGERED_TIMED_RESISTANCE_TYPE] || return nothing
+    _deck_has_fixed_timed_resistance_inlet(parsed) || return nothing
+    load = only(parsed.triggered_timed_resistance_rows)
     segment = Int(only(config.initial_current_segment_values))
-    conductance = segment == 0 ? 0.0 : config.gslope[only(config.nonlinear_admittance_nodes)]
-    voltage = _fixed_resistive_load_initial_voltages(parsed, node_count, load, conductance)
+    conductance = _timed_resistance_segment_conductance(
+        config.gslope, only(config.nonlinear_admittance_nodes), segment,
+    )
+    voltage = _fixed_resistive_load_initial_voltages(parsed, 2, load, conductance)
     return (node_voltage_values = voltage, segment = segment, conductance = conductance,
             voltage = voltage[load.from_node_index])
 end
@@ -236,6 +242,18 @@ function _fixed_resistive_load_initial_voltages(parsed, node_count, load, conduc
         admittance, rhs, groups; fixed_node_phasors = fixed_phasors,
     ).solution
     return real.(something(solution))
+end
+
+function _timed_resistance_segment_conductance(slopes, first_segment, segment)
+    return iszero(segment) ? 0.0 : slopes[first_segment + segment - 1]
+end
+
+function _fixed_timed_resistance_consumed_conductance(config, state)
+    segments = isempty(state.curr) ? config.initial_current_segment_values : state.curr
+    slopes = isempty(state.gslope) ? config.gslope : state.gslope
+    return _timed_resistance_segment_conductance(
+        slopes, only(config.nonlinear_admittance_nodes), round(Int, only(segments)),
+    )
 end
 
 function _triggered_timed_resistance_report(run, config::NamedTuple)
@@ -280,8 +298,9 @@ function _triggered_timed_resistance_report(run, config::NamedTuple)
             staged_segment = round(Int, result.curr[nonlinear_index])
             segment = initial_count == 0 ? staged_segment : applied_segment
             applied_segment = staged_segment
-            conductance = segment == 0 ? 0.0 :
-                result.gslope[table_starts[nonlinear_index] + segment - 1]
+            conductance = _timed_resistance_segment_conductance(
+                result.gslope, table_starts[nonlinear_index], segment,
+            )
             voltages[row_position, step] = voltage
             conductances[row_position, step] = conductance
             currents[row_position, step] = conductance * voltage
