@@ -1176,19 +1176,17 @@ function _run_primary_nonlinear_deck(
         nonlinear_current_config = merge(nonlinear_current_config, (stage_timed_resistance = true,))
         copyto!(context.system.v, timed_initial_sample.node_voltage_values)
     end
-    prearmed_sample = if _deck_has_prearmed_switching_resistor(parsed)
-        sample = _fixed_prearmed_switching_resistor_initial_sample(parsed, nonlinear_current_config)
+    switching_initial_sample = fixed_card_startup ?
+        _fixed_switching_resistor_initial_sample(parsed, nonlinear_current_config) : nothing
+    if switching_initial_sample !== nothing
         nonlinear_current_config = merge(nonlinear_current_config, (
-            initial_current_segment_values = [Float64(sample.segment)],
+            initial_current_segment_values = [Float64(switching_initial_sample.segment)],
         ))
-        copyto!(context.system.v, sample.node_voltage_values)
-        sample
-    else
-        nothing
+        copyto!(context.system.v, switching_initial_sample.node_voltage_values)
     end
     if !includes_inductive_state
-        initial_sample = if prearmed_sample !== nothing
-            prearmed_sample
+        initial_sample = if switching_initial_sample !== nothing
+            switching_initial_sample
         elseif timed_initial_sample !== nothing
             timed_initial_sample
         else
@@ -1234,7 +1232,7 @@ function _run_primary_nonlinear_deck(
         trace = deck_trace(context),
         nonlinear_state = state.nonlinear_inverse,
         fixed_timed_resistance_initial_sample = timed_initial_sample,
-        fixed_prearmed_switching_resistor_initial_sample = prearmed_sample,
+        fixed_switching_resistor_initial_sample = switching_initial_sample,
         updates = updates,
         over16_updates = updates,
         nonlinear_owner_count = length(nonlinear_current_config.nonlinear_types),

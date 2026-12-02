@@ -210,11 +210,17 @@ function _deck_has_prearmed_switching_resistor(parsed)
     return any(row -> row.activation_segment_count < 0, parsed.switching_nonlinear_resistor_rows)
 end
 
-function _fixed_prearmed_switching_resistor_initial_sample(parsed, config)
+function _fixed_switching_resistor_initial_sample(parsed, config)
+    isempty(parsed.switching_nonlinear_resistor_rows) && return nothing
+    prearmed = _deck_has_prearmed_switching_resistor(parsed)
+    function unsupported(message)
+        prearmed && throw(ArgumentError(message))
+        return nothing
+    end
     config.nonlinear_types == [SWITCHING_NONLINEAR_RESISTOR_TYPE] &&
         length(parsed.over5a_source_rows) == length(parsed.over2_branch_rows) == 1 &&
         maximum(values(parsed.node_map); init = 0) == 2 ||
-        throw(ArgumentError("prearmed Type 99 requires a single grounded load and resistive feed"))
+        return unsupported("prearmed Type 99 requires a single grounded load and resistive feed")
     source = only(parsed.over5a_source_rows)
     load = only(parsed.switching_nonlinear_resistor_rows)
     feed = only(parsed.over2_branch_rows)
@@ -224,15 +230,21 @@ function _fixed_prearmed_switching_resistor_initial_sample(parsed, config)
         load.source_kind !== :copy_reference &&
         minmax(feed.from_node_value, feed.to_node_value) ==
             minmax(source.node_value, load.from_node_index) ||
-        throw(ArgumentError("prearmed Type 99 requires a prestarted Type 14 voltage source and resistive feed"))
+        return unsupported("prearmed Type 99 requires a prestarted Type 14 voltage source and resistive feed")
     start = only(config.nonlinear_admittance_nodes)
-    conductance = config.gslope[start]
-    conductance > 0.0 || throw(ArgumentError("prearmed Type 99 requires a conductive first segment"))
+    conductance = prearmed ? config.gslope[start] : 0.0
+    prearmed && conductance <= 0.0 &&
+        throw(ArgumentError("prearmed Type 99 requires a conductive first segment"))
     node_voltage_values = _fixed_resistive_load_initial_voltages(parsed, 2, load, conductance)
     voltage = node_voltage_values[load.from_node_index]
-    abs(voltage) <= config.vchar[start] ||
-        throw(ArgumentError("prearmed Type 99 initial voltage exceeds its first segment"))
-    segment = voltage < 0.0 ? -1 : 1
+    if prearmed
+        abs(voltage) <= config.vchar[start] ||
+            throw(ArgumentError("prearmed Type 99 initial voltage exceeds its first segment"))
+        segment = voltage < 0.0 ? -1 : 1
+    else
+        abs(voltage) <= load.turn_on_voltage || return nothing
+        segment = 0
+    end
     return (; node_voltage_values, voltage, segment, conductance)
 end
 
@@ -463,7 +475,7 @@ function _switching_nonlinear_resistor_report(run, config::NamedTuple)
     subsystem_indices = Int.(get(config, :nonlinear_subsystem_indices, Int[]))
     subsystem_heads = Int.(get(config, :subsystem_begin_indices, Int[]))
     nodal_to_reference = Int.(get(config, :deck_to_runtime_node_indices, Int[]))
-    initial = get(run, :fixed_prearmed_switching_resistor_initial_sample, nothing)
+    initial = get(run, :fixed_switching_resistor_initial_sample, nothing)
     offset = initial === nothing ? 0 : 1
     times = Float64[]
     currents = zeros(Float64, length(indices), length(run.over16_updates) + offset)
