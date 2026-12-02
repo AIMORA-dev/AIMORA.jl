@@ -2522,6 +2522,59 @@ function parse_control_system_function_coefficient_card!(
     )
 end
 
+function _is_fixed_tacs_accumulator(image::AbstractString, group_type::Int)
+    return group_type == 98 && fixed_field(image, 11, 11) != "=" &&
+        (isempty(fixed_field(image, 9, 10)) || fixed_int_value(image, 9, 10) == 0)
+end
+
+function _fixed_tacs_accumulator_expression!(
+    result::DeckParseResult,
+    image::AbstractString,
+    line_no::Int,
+)
+    function invalid(message)
+        add_issue!(result.validation, invalid_value("line $line_no", message))
+        return nothing
+    end
+
+    initial_text = fixed_field(image, 11, 20)
+    initial = isempty(initial_text) ? 0.0 :
+        fixed_float_field!(result, image, line_no, 11, 20, "TACS accumulator initial value")
+    initial === nothing && return nothing
+    isfinite(initial) || return invalid("TACS accumulator initial value must be finite")
+    expression = iszero(initial) ? "0.0" : string(initial)
+    has_term = !iszero(initial)
+    for column in 21:12:69
+        operation = fixed_field(image, column, column)
+        function_name = uppercase(fixed_field(image, column + 1, column + 5))
+        operand = fixed_field(image, column + 6, column + 11)
+        isempty(operation) && isempty(function_name) && isempty(operand) && continue
+        if column == 21 && isempty(operation) && !isempty(operand)
+            operation = "+"
+        end
+        operation in ("+", "-", "*", "/") ||
+            return invalid("unsupported TACS accumulator operation in column $column")
+        function_name in ("", "TRUNC") ||
+            return invalid("unsupported TACS accumulator function in columns $(column + 1)-$(column + 5)")
+        if column == 45
+            value = fixed_float_field!(
+                result, image, line_no, column + 6, column + 11, "TACS accumulator constant",
+            )
+            value === nothing && return nothing
+            isfinite(value) && !iszero(value) ||
+                return invalid("TACS accumulator constant in columns 51-56 must be finite and nonzero")
+            operand = string(value)
+        elseif !occursin(r"^[A-Za-z_][A-Za-z_0-9]*$", operand)
+            return invalid("expected a TACS accumulator signal in columns $(column + 6)-$(column + 11)")
+        end
+        term = isempty(function_name) ? operand : "TRUNC($operand)"
+        expression = "($expression $operation ($term))"
+        has_term = true
+    end
+    has_term || return invalid("TACS accumulator requires a nonzero initial value or an operand")
+    return expression
+end
+
 function parse_control_system_expression_card!(
     result::DeckParseResult,
     line::AbstractString,
@@ -2529,8 +2582,17 @@ function parse_control_system_expression_card!(
     group_type::Int,
 )::Bool
     image = fixed_image(line)
-    fixed_field(image, 11, 11) == "=" || return false
-    expression = strip(fixed_field(image, 12, 80))
+    expression = if fixed_field(image, 11, 11) == "="
+        strip(fixed_field(image, 12, 80))
+    elseif _is_fixed_tacs_accumulator(image, group_type)
+        _fixed_tacs_accumulator_expression!(result, image, line_no)
+    else
+        return false
+    end
+    if expression === nothing
+        record_control_system_card_blocker!(result, :control_system_accumulator_card_parse_error)
+        return true
+    end
     if isempty(expression)
         record_control_system_card_blocker!(result, :control_system_expression_empty)
         add_issue!(

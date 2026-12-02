@@ -177,7 +177,7 @@ mutable struct _ControlExpressionCompiler
     index::Int
     instructions::Vector{ControlExpressionInstruction}
     input_names::Vector{Symbol}
-    bpa_factor_arithmetic::Bool
+    arithmetic::Symbol
     bpa_random_sites::Int
 end
 
@@ -271,7 +271,7 @@ function _parse_control_expression_additive!(compiler::_ControlExpressionCompile
     _control_expression_current(compiler).kind in (:add, :subtract) || return
 
     first_term_end = length(compiler.instructions)
-    operation_offsets = compiler.bpa_factor_arithmetic ? Int[] : nothing
+    operation_offsets = compiler.arithmetic == :bpa_factor ? Int[] : nothing
     while _control_expression_current(compiler).kind in (:add, :subtract)
         operation = _control_expression_current(compiler).kind
         compiler.index += 1
@@ -289,12 +289,12 @@ function _parse_control_expression_multiplicative!(compiler::_ControlExpressionC
     _control_expression_current(compiler).kind in (:multiply, :divide) || return
 
     first_factor_end = length(compiler.instructions)
-    operation_offsets = compiler.bpa_factor_arithmetic ? Int[] : nothing
+    operation_offsets = compiler.arithmetic == :bpa_factor ? Int[] : nothing
     while _control_expression_current(compiler).kind in (:multiply, :divide)
         operation = _control_expression_current(compiler).kind
         compiler.index += 1
         _parse_control_expression_unary!(compiler)
-        if compiler.bpa_factor_arithmetic && operation == :divide
+        if compiler.arithmetic != :standard && operation == :divide
             operation = :bpa_divide
         end
         _control_expression_emit!(compiler, operation)
@@ -334,7 +334,7 @@ function _parse_control_expression_primary!(compiler::_ControlExpressionCompiler
     elseif token.kind == :identifier
         compiler.index += 1
         if _control_expression_accept!(compiler, :open)
-            operation = compiler.bpa_factor_arithmetic && token.text == "RAN" ?
+            operation = compiler.arithmetic != :standard && token.text == "RAN" ?
                 :bpa_uniform_random : get(_CONTROL_EXPRESSION_FUNCTIONS, token.text, nothing)
             operation === nothing &&
                 throw(ArgumentError("unknown control-expression function $(token.text)"))
@@ -346,7 +346,7 @@ function _parse_control_expression_primary!(compiler::_ControlExpressionCompiler
             _parse_control_expression_or!(compiler)
             _control_expression_accept!(compiler, :close) ||
                 throw(ArgumentError("control-expression function $(token.text) lacks a closing parenthesis"))
-            if compiler.bpa_factor_arithmetic
+            if compiler.arithmetic != :standard
                 operation = get(_BPA_CONTROL_EXPRESSION_INTRINSICS, operation, operation)
             end
             _control_expression_emit!(compiler, operation;
@@ -400,6 +400,15 @@ function compile_control_expression(
     source_text::AbstractString;
     bpa_factor_arithmetic::Bool = false,
 )
+    arithmetic = bpa_factor_arithmetic ? :bpa_factor : :standard
+    return _compile_control_expression(output_name, source_text, arithmetic)
+end
+
+function _compile_control_expression(
+    output_name::Symbol,
+    source_text::AbstractString,
+    arithmetic::Symbol,
+)
     text = strip(String(source_text))
     isempty(text) && throw(ArgumentError("control expression must not be empty"))
     compiler = _ControlExpressionCompiler(
@@ -407,7 +416,7 @@ function compile_control_expression(
         1,
         ControlExpressionInstruction[],
         Symbol[],
-        bpa_factor_arithmetic,
+        arithmetic,
         0,
     )
     _parse_control_expression_or!(compiler)

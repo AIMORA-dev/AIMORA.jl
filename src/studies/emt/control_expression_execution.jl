@@ -4,9 +4,10 @@ function _deck_control_system_expression_runtimes(
 )
     rows = DeckParser.deck_control_system_expression_rows(parsed)
     runtimes = map(rows) do row
-        program = compile_control_expression(
-            row.name, row.expression; bpa_factor_arithmetic = true,
-        )
+        image = DeckParser.fixed_image(row.raw_text)
+        arithmetic = DeckParser._is_fixed_tacs_accumulator(image, row.group_type) ?
+            :bpa_accumulator : :bpa_factor
+        program = _compile_control_expression(row.name, row.expression, arithmetic)
         return ControlExpressionRuntime(program)
     end
     if any(runtime -> runtime.random_draw_count > 0, runtimes)
