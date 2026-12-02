@@ -753,6 +753,7 @@ function deck_steady_state_voltage_phasors(
             :bpa_fixed_source_startup_voltage_phasors : :deck_steady_state_voltage_phasors,
         outcome = :steady_state_initial_voltage_sample,
         steady_state_frequency_hz = _deck_steady_state_frequency_hz(parsed),
+        saturated_transformer_frequency_hz = transformer_frequency_hz,
         node_steady_state_frequencies_hz = copy(frequency_partition.node_frequencies_hz),
         node_frequency_source_row_indices =
             copy(frequency_partition.node_source_row_indices),
