@@ -569,6 +569,7 @@ function evaluate_control_expression!(
     runtime::ControlExpressionRuntime,
     values::AbstractDict{Symbol,<:Real};
     bpa_random_stream::Union{Nothing,Ref{Int64}} = nothing,
+    require_positive_log::Bool = false,
 )
     draw_count = runtime.random_draw_count
     if draw_count > 0 && bpa_random_stream === nothing
@@ -600,8 +601,14 @@ function evaluate_control_expression!(
                     _next_bpa_control_random!(bpa_random_stream) :
                     indexed_draws[draw_count - Int(instruction.value)]
             else
-                runtime.stack[stack_index] =
-                    _control_expression_unary(operation, runtime.stack[stack_index])
+                operand = runtime.stack[stack_index]
+                if require_positive_log &&
+                   operation in (:natural_logarithm, :common_logarithm) && !(operand > 0.0)
+                    name = operation == :natural_logarithm ? "LOG" : "LOG10"
+                    throw(DomainError(operand,
+                        "BPA TACS $name in $(runtime.program.output_name) requires a positive real operand"))
+                end
+                runtime.stack[stack_index] = _control_expression_unary(operation, operand)
             end
         end
     end

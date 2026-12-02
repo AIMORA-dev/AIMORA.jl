@@ -51,7 +51,8 @@ function _advance_control_system_expressions!(
     for runtime in runtimes
         step == 0 && runtime.random_draw_count > 0 && continue
         state.values[runtime.program.output_name] =
-            evaluate_control_expression!(runtime, state.values; bpa_random_stream = stream)
+            evaluate_control_expression!(runtime, state.values;
+                bpa_random_stream = stream, require_positive_log = true)
     end
     return length(runtimes)
 end
