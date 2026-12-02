@@ -90,16 +90,21 @@ function _deck_control_switch_observations(
     ]
     for row in DeckParser.deck_control_system_source_rows(parsed)
         row.source_type in (91, 93) || continue
-        node_index = get(parsed.node_map, row.name, 0)
+        node = DeckParser._control_system_observed_node(row)
+        node_index = get(parsed.node_map, node, 0)
         node_index > 0 || throw(ArgumentError(
-            "type-$(row.source_type) control source $(row.name) has no switch node",
+            "type-$(row.source_type) control source $(row.name) has no switch node $node",
         ))
-        switch_index = findfirst(candidates) do switch
-            switch.a == node_index || switch.b == node_index
-        end
+        matches_endpoint(switch) = switch.a == node_index || switch.b == node_index
+        switch_index = findfirst(matches_endpoint, candidates)
         switch_index === nothing && throw(ArgumentError(
             "type-$(row.source_type) control source $(row.name) does not identify a switch endpoint",
         ))
+        if row.observed_node !== nothing &&
+           (count(matches_endpoint, candidates) != 1 ||
+            !(candidates[switch_index] isa Union{TimeSwitch,CurrentZeroSwitch}))
+            throw(ArgumentError("MODEL input $(row.name) requires one ordinary switch at node $node"))
+        end
         push!(
             observations,
             ControlSwitchObservation(

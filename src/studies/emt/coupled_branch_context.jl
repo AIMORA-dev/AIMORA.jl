@@ -1865,17 +1865,26 @@ end
 function _deck_time_switch_closed_mask!(
     closed_mask::AbstractVector{Bool},
     plan::DeckOVER16BoundaryPlan,
-    time_s::Float64,
+    context::EMTStepContext,
 )
     length(closed_mask) == plan.switch_count || throw(ArgumentError(
         "time-switch closed-mask length must match the boundary plan",
     ))
+    # The ordinary deck schedules its physical switch after detection. The
+    # grouped nodal stamp and the accepted current must use that same clock.
+    use_runtime_schedule =
+        context.deck_time_switch_names == plan.switch_names &&
+        all(==(:fixed_field), plan.over5_switch_layout_kinds) &&
+        !_deck_uses_resolved_switch_schedule(plan)
+    initially_closed = use_runtime_schedule ? context.deck_time_switch_initially_closed_flags :
+        plan.switch_initially_closed_flags
+    close_times = use_runtime_schedule ? context.deck_time_switch_close_time_s_values :
+        plan.switch_close_time_s_values
+    open_times = use_runtime_schedule ? context.deck_time_switch_open_time_s_values :
+        plan.switch_open_time_s_values
     @inbounds for index in eachindex(closed_mask)
         closed_mask[index] = _deck_time_switch_closed_at(
-            plan.switch_initially_closed_flags[index],
-            plan.switch_close_time_s_values[index],
-            plan.switch_open_time_s_values[index],
-            time_s,
+            initially_closed[index], close_times[index], open_times[index], context.t_s,
         )
     end
     return closed_mask
@@ -2175,7 +2184,7 @@ function _deck_time_switch_sparse_state_config!(
     requested_closed_mask = _deck_time_switch_closed_mask!(
         workspace.requested_closed_mask,
         plan,
-        context.t_s,
+        context,
     )
     fill!(workspace.open_times, Inf)
     fill!(workspace.critical_currents, 0.0)

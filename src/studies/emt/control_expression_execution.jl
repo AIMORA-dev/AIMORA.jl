@@ -43,8 +43,10 @@ function _deck_control_system_expression_runtimes(
     return runtimes
 end
 
-function _initialize_scalar_model_outputs!(runtime, voltage)
+function _initialize_scalar_model_outputs!(context::EMTStepContext, voltage)
+    runtime = context.control_system_runtime
     runtime === nothing && return nothing
+    switch_currents = nothing
     for expression in runtime.control_expressions
         initial = last(expression.program.instructions)
         _scalar_model_startup_operation(initial.operation) || continue
@@ -55,6 +57,14 @@ function _initialize_scalar_model_outputs!(runtime, voltage)
             )
                 name in expression.program.input_names || continue
                 runtime.state.values[name] = Float64(voltage[node])
+            end
+            for observation in runtime.switch_observations
+                observation.name in expression.program.input_names || continue
+                if switch_currents === nothing
+                    switch_currents = _deck_time_switch_report_current_values!(context, voltage, 0.0)
+                end
+                runtime.state.values[observation.name] =
+                    switch_currents[observation.ordinary_switch_index]
             end
             runtime.state.values[initial.name] = evaluate_control_expression!(
                 expression, runtime.state.values; require_positive_log = true,
