@@ -2530,7 +2530,7 @@ end
 const _FIXED_TACS_NUMERIC_FUNCTIONS = (
     "", "SIN", "COS", "TAN", "COTAN", "SINH", "COSH", "TANH", "ASIN", "ACOS", "ATAN",
     "EXP", "LOG", "LOG10", "SQRT", "ABS", "TRUNC", "MINUS", "INVRS", "RAD", "DEG",
-    "SEQ6", "SIGN",
+    "SEQ6", "SIGN", "RAN",
 )
 
 function _fixed_tacs_accumulator_expression!(

@@ -364,7 +364,7 @@ function _parse_control_expression_primary!(compiler::_ControlExpressionCompiler
                 throw(ArgumentError("unknown control-expression function $(token.text)"))
             site = compiler.bpa_random_sites
             if operation == :bpa_uniform_random
-                # CSUP scans function tokens from right to left, including nested arguments.
+                # Record the lexical site before parsing any nested arguments.
                 compiler.bpa_random_sites += 1
             end
             _parse_control_expression_or!(compiler)
@@ -449,6 +449,17 @@ function _compile_control_expression(
     trailing = _control_expression_current(compiler)
     trailing.kind == :end_of_expression ||
         throw(ArgumentError("unexpected trailing control-expression token $(trailing.text)"))
+    if arithmetic == :bpa_accumulator && compiler.bpa_random_sites > 1
+        # The evaluator indexes free-expression draws from right to left.
+        # Mirror the site encoding for fixed cards, which visit terms left to right.
+        last_site = compiler.bpa_random_sites - 1
+        for (index, instruction) in pairs(compiler.instructions)
+            instruction.operation == :bpa_uniform_random || continue
+            compiler.instructions[index] = ControlExpressionInstruction(
+                instruction.operation, last_site - instruction.value, instruction.name,
+            )
+        end
+    end
     depth = _control_expression_max_stack_depth(compiler.instructions)
     return ControlExpressionProgram(
         output_name,
