@@ -170,11 +170,9 @@ function parse_semlyen_line_card!(
         return nothing
     end
     if index == 1 && (group.phase_count != 3 ||
-       !all(isreal, group.voltage_modal_to_phase) || !all(isreal, group.current_modal_to_phase) ||
-       any(mode -> any(term -> term.conjugate_pair, mode.parameters.propagation_terms) ||
-                   any(term -> term.conjugate_pair, mode.parameters.admittance_terms), group.modes))
+       !all(isreal, group.voltage_modal_to_phase) || !all(isreal, group.current_modal_to_phase))
         add_issue!(result.validation, invalid_value(
-            "line $line_no", "Semlyen COPY requires three phases, real poles and real transforms",
+            "line $line_no", "Semlyen COPY requires three phases and real transforms",
         ))
         return nothing
     end
