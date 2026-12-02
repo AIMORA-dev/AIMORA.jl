@@ -529,6 +529,28 @@ function _run_deck_emt(
         throw(ArgumentError("unsupported EMT output schedule $output_schedule"))
     recorded_step_indices !== nothing && output_schedule != :all_steps &&
         throw(ArgumentError("recorded_step_indices and a deck output schedule cannot both be supplied"))
+    universal_machine_definitions = [
+        row for row in DeckParser.deck_universal_machine_definition_rows(parsed)
+        if row.card_index == 1 && row.machine_type in 1:12
+    ]
+    universal_machine_outputs =
+        DeckParser.deck_universal_machine_output_summary_rows(parsed)
+    universal_machine_horizon_requested =
+        time_horizon == :deck &&
+        length(universal_machine_outputs) == 1 &&
+        initial_voltage_source == :none &&
+        !synchronous_machine_output_runtime_enabled &&
+        isempty(series_rlc_alterations) &&
+        source_signal_provider isa IdentitySourceSignalProvider
+    if universal_machine_horizon_requested &&
+       length(universal_machine_definitions) > 1 &&
+       only(universal_machine_outputs).machine_count == length(universal_machine_definitions) &&
+       all(row -> row.machine_type == 4, universal_machine_definitions)
+        DeckParser.assert_deck_valid!(parsed)
+        throw(ArgumentError(
+            "the ordinary deck horizon does not support a coupled Type-4 induction-machine fleet",
+        ))
+    end
     if !isempty(DeckParser.deck_fixed_source_constraint_rows(parsed))
         parsed = apply_deck_fixed_source_load_flow(parsed).deck
     end
@@ -557,19 +579,9 @@ function _run_deck_emt(
          _deck_uses_primary_mixed_nonlinear_runtime(parsed))
         throw(ArgumentError("prearmed Type 99 requires the ordinary fixed-card nonlinear runtime"))
     end
-    universal_machine_definitions = [
-        row for row in DeckParser.deck_universal_machine_definition_rows(parsed)
-        if row.card_index == 1 && row.machine_type in 1:12
-    ]
-    universal_machine_outputs =
-        DeckParser.deck_universal_machine_output_summary_rows(parsed)
-    if time_horizon == :deck && length(universal_machine_definitions) == 1 &&
-       length(universal_machine_outputs) == 1 &&
-       only(universal_machine_outputs).machine_count == 1 &&
-       initial_voltage_source == :none &&
-       !synchronous_machine_output_runtime_enabled &&
-       isempty(series_rlc_alterations) &&
-       source_signal_provider isa IdentitySourceSignalProvider
+    if universal_machine_horizon_requested &&
+       length(universal_machine_definitions) == 1 &&
+       only(universal_machine_outputs).machine_count == 1
         case_random_word === nothing ||
             throw(ArgumentError("TACS RAN requires a timestep-owned control expression runtime"))
         machine_horizon = run_deck_universal_machine_horizon(
