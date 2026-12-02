@@ -65,6 +65,11 @@ mutable struct SemlyenLineCardParseState
     transform_line_numbers::Vector{Int}
 end
 
+struct SemlyenLineCopyParseState
+    source::DeckSemlyenLineGroupRow
+    modes::Vector{DeckSemlyenModeRow}
+end
+
 function semlyen_transform_imaginary_parts_marker(tokens)
     values = lowercase.(deck_token_value.(tokens))
     length(values) >= 3 || return nothing
@@ -113,6 +118,87 @@ function _semlyen_node!(result::DeckParseResult, raw::AbstractString)
     isempty(value) && return (:ground, 0)
     name = Symbol(value)
     return name, node_id!(result, value)
+end
+
+function _semlyen_copy_card(line::AbstractString)
+    _semlyen_field(line, 1, 2) == "-1" || return nothing
+    image = rpad(String(line), 26)
+    isempty(strip(image[27:end])) || return nothing
+    return (
+        from = _semlyen_field(image, 3, 8),
+        to = _semlyen_field(image, 9, 14),
+        reference_from = _semlyen_field(image, 15, 20),
+        reference_to = _semlyen_field(image, 21, 26),
+    )
+end
+
+function semlyen_copy_source(result::DeckParseResult, line::AbstractString, group_start::Int)
+    isempty(result.semlyen_line_groups) && return nothing
+    card = _semlyen_copy_card(line)
+    card === nothing && return nothing
+    if isempty(card.reference_from) || isempty(card.reference_to)
+        return nothing
+    end
+    for index in length(result.semlyen_line_groups):-1:group_start
+        group = result.semlyen_line_groups[index]
+        first_mode = first(group.modes)
+        if first_mode.from_node === Symbol(card.reference_from) &&
+           first_mode.to_node === Symbol(card.reference_to)
+            return group
+        end
+    end
+    return nothing
+end
+
+function parse_semlyen_line_card!(
+    result::DeckParseResult, state::SemlyenLineCopyParseState, line::AbstractString, line_no::Int,
+)
+    group = state.source
+    card = _semlyen_copy_card(line)
+    index = length(state.modes) + 1
+    original = group.modes[index]
+    blank_reference = card !== nothing &&
+        isempty(card.reference_from) && isempty(card.reference_to)
+    matching_reference = card !== nothing &&
+        original.from_node === Symbol(card.reference_from) &&
+        original.to_node === Symbol(card.reference_to)
+    if card === nothing || isempty(card.from) || isempty(card.to) || card.from == card.to ||
+       !(matching_reference || (index > 1 && blank_reference))
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "expected Semlyen COPY terminals for phase $index in reference order",
+        ))
+        return nothing
+    end
+    if index == 1 && (group.phase_count != 3 ||
+       !all(isreal, group.voltage_modal_to_phase) || !all(isreal, group.current_modal_to_phase) ||
+       any(mode -> any(term -> term.conjugate_pair, mode.parameters.propagation_terms) ||
+                   any(term -> term.conjugate_pair, mode.parameters.admittance_terms), group.modes))
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "Semlyen COPY requires three phases, real poles and real transforms",
+        ))
+        return nothing
+    end
+
+    from, from_index = _semlyen_node!(result, card.from)
+    to, to_index = _semlyen_node!(result, card.to)
+    push!(state.modes, DeckSemlyenModeRow(
+        line_no, Int[], from, to, from_index, to_index, index, deepcopy(original.parameters),
+    ))
+    record_card!(result, :fixed_field)
+    record_card!(result, :semlyen_line_copy_reference)
+    length(state.modes) == group.phase_count || return state
+
+    push!(result.semlyen_line_groups, DeckSemlyenLineGroupRow(
+        Symbol("semlyen_line_", length(result.semlyen_line_groups) + 1),
+        group.phase_count,
+        state.modes,
+        copy(group.voltage_modal_to_phase),
+        copy(group.current_modal_to_phase),
+        copy(group.transform_line_numbers),
+        group.imaginary_transform_parts_supplied,
+    ))
+    record_card!(result, :semlyen_frequency_dependent_line_group)
+    return nothing
 end
 
 function _semlyen_mode_builder!(result::DeckParseResult, line, line_no::Int, phase_count::Int)

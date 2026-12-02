@@ -323,6 +323,7 @@ function _parse_deck_records(
     pending_sampled_frequency_line = nothing
     pending_semlyen_line = nothing
     pending_semlyen_setup = nothing
+    semlyen_case_group_start = 1
     pending_rational_frequency_line = nothing
     semlyen_transform_imaginary_parts = true
     branch_unit_frequencies = nothing
@@ -1388,6 +1389,15 @@ function _parse_deck_records(
             )
             continue
         end
+        if active_section == :blank_branch
+            copy_source = semlyen_copy_source(result, line, semlyen_case_group_start)
+            if copy_source !== nothing
+                pending_semlyen_line = parse_semlyen_line_card!(
+                    result, SemlyenLineCopyParseState(copy_source, DeckSemlyenModeRow[]), line, line_no,
+                )
+                continue
+            end
+        end
         if active_section == :blank_branch && rational_frequency_line_header_card(line)
             pending_rational_frequency_line = start_rational_frequency_line_parse!(
                 result, line, line_no; historical_marti_real_projection,
@@ -1545,6 +1555,7 @@ function _parse_deck_records(
             pending_synchronous_machine_data = nothing
             pending_dc_simulator_source = nothing
             pending_semlyen_line = nothing
+            semlyen_case_group_start = length(result.semlyen_line_groups) + 1
             pending_rational_frequency_line = nothing
             branch_unit_frequencies = nothing
             preceding_steady_state_branch_inputs = steady_state_generated_branch_input_count(result)
@@ -1708,7 +1719,9 @@ function _parse_deck_records(
             result.validation,
             missing_data(
                 "end of deck",
-                "expected the remaining Semlyen modes and both modal transformation matrices",
+                pending_semlyen_line isa SemlyenLineCopyParseState ?
+                    "expected the remaining Semlyen COPY phase cards" :
+                    "expected the remaining Semlyen modes and both modal transformation matrices",
             ),
         )
     end
