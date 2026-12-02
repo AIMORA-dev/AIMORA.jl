@@ -445,6 +445,14 @@ function run_deck_universal_machine_horizon(
         (state.history_currents .= retained_automatic_histories)
     record_machine_result!(1, initial_result)
     if predicted_current_coupling
+        if parameters.machine_type == 4 && !manually_initialized_machine
+            # The harmonic inlet owns the accepted winding current at t=0.
+            # The predictor below supplies the first positive-time solve.
+            for position in active_power_positions
+                power_terminal_network_currents[position, 1] =
+                    initial_result.output_values[3 + position]
+            end
+        end
         histories[1:3, 1] .= initial_prediction_history
         predicted_terminal_currents[:, 1] .= predict_machine_terminal_currents!(
             terminal_prediction,
