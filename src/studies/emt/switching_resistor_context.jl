@@ -206,8 +206,48 @@ function _switching_nonlinear_resistor_point_groups(
     return groups
 end
 
+function _deck_has_prearmed_switching_resistor(parsed)
+    return any(row -> row.activation_segment_count < 0, parsed.switching_nonlinear_resistor_rows)
+end
+
+function _fixed_prearmed_switching_resistor_initial_sample(parsed, config)
+    config.nonlinear_types == [SWITCHING_NONLINEAR_RESISTOR_TYPE] &&
+        length(parsed.over5a_source_rows) == length(parsed.over2_branch_rows) == 1 &&
+        maximum(values(parsed.node_map); init = 0) == 2 ||
+        throw(ArgumentError("prearmed Type 99 requires a single grounded load and resistive feed"))
+    source = only(parsed.over5a_source_rows)
+    load = only(parsed.switching_nonlinear_resistor_rows)
+    feed = only(parsed.over2_branch_rows)
+    source.iform == 14 && source.sfreq > 0.0 &&
+        DeckParser._active_steady_state_frequency_source(source) &&
+        feed.conductance > 0.0 && load.to_node_index == 0 &&
+        load.source_kind !== :copy_reference &&
+        minmax(feed.from_node_value, feed.to_node_value) ==
+            minmax(source.node_value, load.from_node_index) ||
+        throw(ArgumentError("prearmed Type 99 requires a prestarted Type 14 voltage source and resistive feed"))
+    start = only(config.nonlinear_admittance_nodes)
+    conductance = config.gslope[start]
+    conductance > 0.0 || throw(ArgumentError("prearmed Type 99 requires a conductive first segment"))
+    node_voltage_values = _fixed_resistive_load_initial_voltages(parsed, 2, load, conductance)
+    voltage = node_voltage_values[load.from_node_index]
+    abs(voltage) <= config.vchar[start] ||
+        throw(ArgumentError("prearmed Type 99 initial voltage exceeds its first segment"))
+    segment = voltage < 0.0 ? -1 : 1
+    return (; node_voltage_values, voltage, segment, conductance)
+end
+
 function deck_switching_nonlinear_resistor_current_config(
     parsed::DeckParser.DeckParseResult;
+    delta2::Real=1.0,
+    fltinf::Real=1.0e99,
+    flzero::Real=1.0e-12,
+)
+    return _deck_switching_nonlinear_resistor_current_config(parsed; delta2, fltinf, flzero)
+end
+
+function _deck_switching_nonlinear_resistor_current_config(
+    parsed::DeckParser.DeckParseResult;
+    allow_prearmed::Bool=false,
     delta2::Real=1.0,
     fltinf::Real=1.0e99,
     flzero::Real=1.0e-12,
@@ -215,6 +255,8 @@ function deck_switching_nonlinear_resistor_current_config(
     DeckParser.assert_deck_valid!(parsed)
     rows = DeckParser.deck_switching_nonlinear_resistor_rows(parsed)
     isempty(rows) && throw(ArgumentError("deck has no switching nonlinear resistor rows"))
+    _deck_has_prearmed_switching_resistor(parsed) && !allow_prearmed &&
+        throw(ArgumentError("prearmed Type 99 requires the ordinary fixed-card nonlinear runtime"))
     point_groups = _switching_nonlinear_resistor_point_groups(
         rows,
         DeckParser.deck_switching_nonlinear_resistor_point_rows(parsed),
@@ -340,7 +382,7 @@ function deck_switching_nonlinear_resistor_current_config(
         nonlinear_required_node_count = required_node_count,
         initialize_nonlinear_state = true,
         initial_companion_current_values = [
-            Float64(row.activation_segment_count) for row in rows
+            Float64(abs(row.activation_segment_count)) for row in rows
         ],
         initial_characteristic_current_values = [row.turn_off_voltage for row in rows],
         initial_stored_voltage_values = [row.turn_on_voltage for row in rows],
@@ -421,10 +463,18 @@ function _switching_nonlinear_resistor_report(run, config::NamedTuple)
     subsystem_indices = Int.(get(config, :nonlinear_subsystem_indices, Int[]))
     subsystem_heads = Int.(get(config, :subsystem_begin_indices, Int[]))
     nodal_to_reference = Int.(get(config, :deck_to_runtime_node_indices, Int[]))
+    initial = get(run, :fixed_prearmed_switching_resistor_initial_sample, nothing)
+    offset = initial === nothing ? 0 : 1
     times = Float64[]
-    currents = zeros(Float64, length(indices), length(run.over16_updates))
+    currents = zeros(Float64, length(indices), length(run.over16_updates) + offset)
     voltages = similar(currents)
     segments = zeros(Int, size(currents))
+    if initial !== nothing
+        push!(times, 0.0)
+        voltages[1, 1] = initial.voltage
+        currents[1, 1] = initial.conductance * initial.voltage
+        segments[1, 1] = initial.segment
+    end
     for (step, update) in enumerate(run.over16_updates)
         push!(times, Float64(update.t_s))
         result = update.over16_update.nonlinear_current_result
@@ -449,9 +499,9 @@ function _switching_nonlinear_resistor_report(run, config::NamedTuple)
                 table_index = table_starts[nonlinear_index] + abs(segment) - 1
                 result.gslope[table_index] * voltage + companion
             end
-            voltages[row_position, step] = voltage
-            currents[row_position, step] = current
-            segments[row_position, step] = segment
+            voltages[row_position, step + offset] = voltage
+            currents[row_position, step + offset] = current
+            segments[row_position, step + offset] = segment
         end
     end
     return (

@@ -1887,10 +1887,11 @@ function push_switching_nonlinear_resistor_row!(
         return true
     end
     segment_count = Float64(raw_segment_count) == 0.0 ? 1 : trunc(Int, raw_segment_count)
-    segment_count >= 1 && Float64(raw_segment_count) == segment_count || begin
+    (segment_count == -1 || segment_count >= 1) &&
+        Float64(raw_segment_count) == segment_count || begin
         add_issue!(result.validation, invalid_value(
             "line $line_no",
-            "switching nonlinear resistor activation segment count must be a positive integer",
+            "switching nonlinear resistor activation segment count must be a positive integer or -1 for prearm",
         ))
         return true
     end
@@ -2015,7 +2016,7 @@ function finish_switching_nonlinear_resistor_table!(
         point -> point.resistor_row_index == row_index,
         result.switching_nonlinear_resistor_point_rows,
     )
-    row.activation_segment_count <= point_count || begin
+    abs(row.activation_segment_count) <= point_count || begin
         add_issue!(result.validation, invalid_value(
             "line $(row.line_no)",
             "switching nonlinear resistor activation segment exceeds its V-I table",

@@ -767,6 +767,7 @@ function _deck_nonlinear_current_config(
     parsed::DeckParser.DeckParseResult,
     saturated_transformer_current_config;
     delta2::Real,
+    allow_prearmed_switching_resistor::Bool=false,
 )
     deck_configs = NamedTuple[]
     saturated_transformer_config_index = 0
@@ -791,7 +792,9 @@ function _deck_nonlinear_current_config(
     if !isempty(DeckParser.deck_switching_nonlinear_resistor_rows(parsed))
         push!(
             deck_configs,
-            deck_switching_nonlinear_resistor_current_config(parsed; delta2 = delta2),
+            _deck_switching_nonlinear_resistor_current_config(
+                parsed; delta2, allow_prearmed = allow_prearmed_switching_resistor,
+            ),
         )
     end
     if !isempty(DeckParser.deck_piecewise_nonlinear_inductor_rows(parsed))
@@ -1100,6 +1103,7 @@ function _run_primary_nonlinear_deck(
         parsed,
         nothing;
         delta2 = dt_s / 2.0,
+        allow_prearmed_switching_resistor = fixed_card_startup,
     )
     nonlinear_current_config === nothing &&
         throw(ArgumentError("primary nonlinear runtime requires parsed nonlinear owners"))
@@ -1172,9 +1176,24 @@ function _run_primary_nonlinear_deck(
         nonlinear_current_config = merge(nonlinear_current_config, (stage_timed_resistance = true,))
         copyto!(context.system.v, timed_initial_sample.node_voltage_values)
     end
+    prearmed_sample = if _deck_has_prearmed_switching_resistor(parsed)
+        sample = _fixed_prearmed_switching_resistor_initial_sample(parsed, nonlinear_current_config)
+        nonlinear_current_config = merge(nonlinear_current_config, (
+            initial_current_segment_values = [Float64(sample.segment)],
+        ))
+        copyto!(context.system.v, sample.node_voltage_values)
+        sample
+    else
+        nothing
+    end
     if !includes_inductive_state
-        initial_sample = timed_initial_sample === nothing ?
-            _deck_runtime_initial_voltage_sample(parsed, :zero) : timed_initial_sample
+        initial_sample = if prearmed_sample !== nothing
+            prearmed_sample
+        elseif timed_initial_sample !== nothing
+            timed_initial_sample
+        else
+            _deck_runtime_initial_voltage_sample(parsed, :zero)
+        end
         _apply_steady_state_initial_sample!(context, initial_sample, nothing)
         context.step_index = 1
         context.t_s = min(context.step_index, context.step_count) * context.dt_s
@@ -1215,6 +1234,7 @@ function _run_primary_nonlinear_deck(
         trace = deck_trace(context),
         nonlinear_state = state.nonlinear_inverse,
         fixed_timed_resistance_initial_sample = timed_initial_sample,
+        fixed_prearmed_switching_resistor_initial_sample = prearmed_sample,
         updates = updates,
         over16_updates = updates,
         nonlinear_owner_count = length(nonlinear_current_config.nonlinear_types),

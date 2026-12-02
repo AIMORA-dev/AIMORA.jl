@@ -546,6 +546,16 @@ function _run_deck_emt(
             schedule = output_schedule,
         ) :
         recorded_step_indices
+    if _deck_has_prearmed_switching_resistor(parsed) &&
+       !(time_horizon == :deck && initial_voltage_source == :none &&
+         !saturated_transformer_branch_runtime_enabled &&
+         !coupled_lumped_sequence_history_enabled &&
+         !synchronous_machine_output_runtime_enabled &&
+         isempty(series_rlc_alterations) &&
+         source_signal_provider isa IdentitySourceSignalProvider &&
+         _deck_uses_primary_mixed_nonlinear_runtime(parsed))
+        throw(ArgumentError("prearmed Type 99 requires the ordinary fixed-card nonlinear runtime"))
+    end
     universal_machine_definitions = [
         row for row in DeckParser.deck_universal_machine_definition_rows(parsed)
         if row.card_index == 1 && row.machine_type in 1:12
@@ -906,6 +916,8 @@ function prepare_emt_study(
            parsed.elements)
         throw(ArgumentError("historical JMARTI real-projection replay requires fixed cold startup"))
     end
+    _deck_has_prearmed_switching_resistor(parsed) &&
+        throw(ArgumentError("prepared EMT does not support prearmed Type 99"))
     parsed = deepcopy(parsed)
     time_horizon in (:arguments, :deck) ||
         throw(ArgumentError("unsupported EMT time horizon $time_horizon"))

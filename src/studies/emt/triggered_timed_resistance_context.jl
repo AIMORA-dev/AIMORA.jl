@@ -216,12 +216,18 @@ function _fixed_timed_resistance_initial_sample(parsed, config)
         return nothing
     node_count = maximum(values(parsed.node_map); init = 0)
     node_count == 2 || return nothing
+    segment = Int(only(config.initial_current_segment_values))
+    conductance = segment == 0 ? 0.0 : config.gslope[only(config.nonlinear_admittance_nodes)]
+    voltage = _fixed_resistive_load_initial_voltages(parsed, node_count, load, conductance)
+    return (node_voltage_values = voltage, segment = segment, conductance = conductance,
+            voltage = voltage[load.from_node_index])
+end
+
+function _fixed_resistive_load_initial_voltages(parsed, node_count, load, conductance)
     partition = DeckParser.deck_steady_state_frequency_partition(parsed)
     admittance, rhs, groups = _deck_steady_state_nodal_equations(
         parsed, node_count; frequency_partition = partition, bpa_fixed_source_startup = true,
     )
-    segment = Int(only(config.initial_current_segment_values))
-    conductance = segment == 0 ? 0.0 : config.gslope[only(config.nonlinear_admittance_nodes)]
     _stamp_complex_branch_admittance!(
         admittance, load.from_node_index, load.to_node_index, complex(conductance, 0.0),
     )
@@ -229,9 +235,7 @@ function _fixed_timed_resistance_initial_sample(parsed, config)
     solution = _grouped_steady_state_diagnostics(
         admittance, rhs, groups; fixed_node_phasors = fixed_phasors,
     ).solution
-    voltage = real.(something(solution))
-    return (node_voltage_values = voltage, segment = segment, conductance = conductance,
-            voltage = voltage[load.from_node_index])
+    return real.(something(solution))
 end
 
 function _triggered_timed_resistance_report(run, config::NamedTuple)
