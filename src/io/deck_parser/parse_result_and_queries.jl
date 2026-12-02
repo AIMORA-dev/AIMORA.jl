@@ -567,6 +567,12 @@ struct DeckTransformerBranchShuntCapacitanceRow
     capacitance::Float64
 end
 
+struct DeckSaturatedTransformerInterconnection
+    link_node::Symbol
+    coupling::Float64
+    line_no::Int
+end
+
 struct DeckSaturatedTransformerIntake
     source::String
     transformers::Vector{DeckSaturatedTransformerHeaderRow}
@@ -575,7 +581,11 @@ struct DeckSaturatedTransformerIntake
     copies::Vector{DeckSaturatedTransformerCopyRow}
     card_counts::Dict{Symbol,Int}
     validation::ValidationResult
+    interconnection::Union{Nothing,DeckSaturatedTransformerInterconnection}
 end
+
+DeckSaturatedTransformerIntake(source, transformers, breakpoints, windings, copies, counts, validation) =
+    DeckSaturatedTransformerIntake(source, transformers, breakpoints, windings, copies, counts, validation, nothing)
 
 struct DeckBergeronLineRow
     name::Symbol

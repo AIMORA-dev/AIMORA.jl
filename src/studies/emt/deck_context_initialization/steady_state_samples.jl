@@ -683,6 +683,7 @@ function deck_steady_state_voltage_phasors(
     node_map = Dict{Symbol,Int}(parsed.node_map)
     frequency_partition = DeckParser.deck_steady_state_frequency_partition(parsed)
     branch_assembly = nothing
+    interconnection_branches = ()
     transformer_frequency_hz = _deck_steady_state_frequency_hz(parsed)
     if saturated_transformer_intake !== nothing
         arrays = saturated_transformer_nonlinear_arrays(saturated_transformer_intake)
@@ -706,6 +707,9 @@ function deck_steady_state_voltage_phasors(
             physical_node_map,
             branch_assembly,
         )
+        interconnection_branches = _saturated_transformer_interconnection_branches!(
+            node_map, branch_assembly, saturated_transformer_intake, 2pi * transformer_frequency_hz,
+        )
     end
     node_count = maximum(values(node_map); init = 0)
     transformer_admittance = saturated_transformer_intake === nothing ? nothing :
@@ -724,6 +728,11 @@ function deck_steady_state_voltage_phasors(
         bpa_fixed_source_startup,
         bpa_control_startup,
     )
+    for branch in interconnection_branches
+        _stamp_complex_phase_admittance!(
+            admittance, branch.a, branch.b, _coupled_inductive_steady_state_admittance(branch),
+        )
+    end
     fixed_node_phasors = bpa_fixed_source_startup ?
         _stamp_bpa_fixed_startup_sources!(admittance, rhs, parsed, frequency_partition) :
         nothing
@@ -1661,7 +1670,7 @@ function _deck_runtime_saturated_transformer_intake(
         ]
         return DeckParser.DeckSaturatedTransformerIntake(
             intake.source, intake.transformers, intake.breakpoints, windings,
-            intake.copies, intake.card_counts, intake.validation,
+            intake.copies, intake.card_counts, intake.validation, intake.interconnection,
         )
     end
     source_path = DeckParser.deck_source_path(parsed)

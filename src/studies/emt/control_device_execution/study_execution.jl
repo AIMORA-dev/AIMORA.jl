@@ -293,6 +293,12 @@ function _deck_bpa_initial_sample(
         return merge(sample, (exact_discrete_histories = true,))
     end
     time_horizon == :deck && initial_voltage_source == :none || return nothing
+    if saturated_transformer_intake isa DeckParser.DeckSaturatedTransformerIntake &&
+       saturated_transformer_intake.interconnection !== nothing
+        return _deck_fixed_source_initial_voltage_sample(
+            parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
+        )
+    end
     if length(parsed.sampled_frequency_line_rows) == 1 &&
        any(row -> DeckParser._deck_sampled_line_pi_startup(
             parsed, parsed.coupled_line_rows[row.branch_row_index],
@@ -510,6 +516,8 @@ function _run_deck_emt(
     _require_supported_semlyen_setup(parsed)
     time_horizon in (:arguments, :deck) ||
         throw(ArgumentError("unsupported EMT time horizon $time_horizon"))
+    saturated_transformer_branch_runtime_enabled |=
+        get(parsed.card_counts, :fixed_card_saturated_transformer_interconnection, 0) > 0
     if time_horizon != :deck && any(
         row -> row.layout_kind === :statistical_current_margin_opening, parsed.over5_switch_rows,
     )
@@ -899,6 +907,8 @@ function prepare_emt_study(
     parsed = deepcopy(parsed)
     time_horizon in (:arguments, :deck) ||
         throw(ArgumentError("unsupported EMT time horizon $time_horizon"))
+    saturated_transformer_branch_runtime_enabled |=
+        get(parsed.card_counts, :fixed_card_saturated_transformer_interconnection, 0) > 0
     declared_statistical_opening = any(
         row -> row.layout_kind === :statistical_current_margin_opening, parsed.over5_switch_rows,
     )

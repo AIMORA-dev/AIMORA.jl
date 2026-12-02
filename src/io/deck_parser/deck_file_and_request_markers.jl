@@ -1337,6 +1337,9 @@ function _parse_deck_records(
             ))
             lmfs_next_card = 4
         end
+        if transformer_header && _fixed_transformer_interconnection_card(line, tokens)
+            record_card!(result, :fixed_card_saturated_transformer_interconnection)
+        end
         if transformer_header && !fixed_saturated_transformer_intake_active
             fixed_saturated_transformer_intake_active = true
             record_card!(result, :fixed_field)
@@ -1742,7 +1745,8 @@ function _parse_deck_records(
         ))
     end
     validate_fixed_source_load_flow_rows!(result)
-    if transformer_unit_override_seen
+    if transformer_unit_override_seen ||
+       get(result.card_counts, :fixed_card_saturated_transformer_interconnection, 0) > 0
         _retain_fixed_transformer_unit_records!(result, lines)
     end
     if machine_branch_units !== nothing && machine_branch_units.override !== nothing

@@ -410,6 +410,12 @@ function parse_saturated_transformer_winding_line!(
     return true
 end
 
+function _fixed_transformer_interconnection_card(line, tokens)
+    fixed_card_saturated_transformer_header_card(tokens) || return false
+    image = fixed_image(line)
+    return fixed_field(image, 15, 20) == "THREE" && fixed_field(image, 21, 26) == "PHASE"
+end
+
 function parse_saturated_transformer_intake_lines(lines; source::AbstractString="deck")
     source_text = String(source)
     validation = validation_result(source=source_text)
@@ -420,6 +426,7 @@ function parse_saturated_transformer_intake_lines(lines; source::AbstractString=
     card_counts = Dict{Symbol,Int}()
     active_name = nothing
     reading_breakpoints = false
+    interconnection = nothing
 
     for (line_no, raw_line) in enumerate(lines)
         line = strip_deck_line(raw_line)
@@ -427,6 +434,25 @@ function parse_saturated_transformer_intake_lines(lines; source::AbstractString=
         tokens = deck_tokens(line)
         isempty(tokens) && continue
         first_token = normalized_deck_token(tokens[1])
+
+        if _fixed_transformer_interconnection_card(line, tokens)
+            image = fixed_image(line)
+            link_node = fixed_field(image, 27, 32)
+            coupling = _tryparse_fixed_float(fixed_field(image, 33, 38), 2)
+            if interconnection !== nothing || !isempty(transformers) || isempty(link_node) ||
+               coupling === nothing || !isfinite(coupling) || coupling <= 0.0
+                add_issue!(validation, invalid_value(
+                    "line $line_no",
+                    "expected one TRANSFORMER THREE PHASE request with a link name and positive coupling before its windings",
+                ))
+            else
+                interconnection = DeckSaturatedTransformerInterconnection(
+                    saturated_transformer_symbol(link_node), coupling, line_no,
+                )
+                record_saturated_transformer_card!(card_counts, :saturated_transformer_interconnection)
+            end
+            continue
+        end
 
         if first_token == "transformer"
             header_current = length(tokens) >= 2 ? tryparse_deck_float(tokens[2]) : nothing
@@ -497,6 +523,7 @@ function parse_saturated_transformer_intake_lines(lines; source::AbstractString=
         copies,
         card_counts,
         validation,
+        interconnection,
     )
 end
 

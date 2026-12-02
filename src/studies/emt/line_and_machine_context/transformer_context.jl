@@ -512,6 +512,7 @@ end
 function saturated_transformer_augmented_step_context(
     parsed::DeckParser.DeckParseResult,
     saturated_transformer_current_config::NamedTuple;
+    saturated_transformer_intake = nothing,
     dt_s::Float64 = 20e-6,
     t_end_s::Float64 = 0.0,
     include_coupled_lumped_sequence_history::Bool = false,
@@ -528,9 +529,13 @@ function saturated_transformer_augmented_step_context(
     nonlinear_slope_branches =
         saturated_transformer_nonlinear_slope_branches(saturated_transformer_current_config)
     node_map = _saturated_transformer_augmented_node_map(parsed, branch_assembly)
-    node_count = maximum(values(node_map); init = 0)
     elements = Any[parsed.elements...; branch_elements.elements...]
     element_names = Symbol[parsed.element_names...; branch_elements.element_names...]
+    _append_saturated_transformer_interconnection!(
+        elements, element_names, node_map, branch_assembly, saturated_transformer_intake,
+        2pi * _deck_steady_state_frequency_hz(parsed),
+    )
+    node_count = maximum(values(node_map); init = 0)
     _append_switching_nonlinear_resistor_safety_shunts!(
         elements,
         element_names,
@@ -776,6 +781,53 @@ function saturated_transformer_winding_node_map(saturated_transformer_intake)
     )
 end
 
+function _saturated_transformer_interconnection_branches!(
+    node_map, branch_assembly, intake, angular_frequency,
+)
+    intake isa DeckParser.DeckSaturatedTransformerIntake || return ()
+    request = intake.interconnection
+    request === nothing && return ()
+    names = branch_assembly.transformer_names
+    length(names) == 3 && length(intake.windings) == 6 &&
+        branch_assembly.reference_names[2:3] == [first(names), first(names)] ||
+        throw(ArgumentError("TRANSFORMER THREE PHASE requires one named two-winding transformer followed by two copies"))
+    primary = [_saturated_transformer_winding_index(branch_assembly, name, 1) for name in names]
+    secondary = [_saturated_transformer_winding_index(branch_assembly, name, 2) for name in names]
+    all(>(0), primary) && all(>(0), secondary) ||
+        throw(ArgumentError("TRANSFORMER THREE PHASE requires two windings per phase"))
+    delta_from = branch_assembly.winding_from_node_indices[secondary]
+    delta_to = branch_assembly.winding_terminal_node_indices[secondary]
+    all(iszero, branch_assembly.winding_terminal_node_indices[primary]) &&
+        all(>(0), delta_from) && length(unique(delta_from)) == 3 &&
+        delta_to == circshift(delta_from, -1) ||
+        throw(ArgumentError("TRANSFORMER THREE PHASE requires grounded primary windings and ordered delta secondary windings"))
+    !_deck_reference_node_name(request.link_node) && !haskey(node_map, request.link_node) ||
+        throw(ArgumentError("TRANSFORMER THREE PHASE link node must have a distinct name"))
+    turns = branch_assembly.series_branch_turns[primary[1]]
+    inverse_inductance = 2 * request.coupling / turns^2
+    isfinite(inverse_inductance) && inverse_inductance > 0.0 ||
+        throw(ArgumentError("TRANSFORMER THREE PHASE requires finite positive turn-scaled coupling"))
+    phase_a, phase_b, phase_c = branch_assembly.internal_top_node_indices
+    link = _deck_add_runtime_node!(node_map, Set(values(node_map)), request.link_node)
+    susceptance = (-inverse_inductance / angular_frequency) .* [1.0 -1.0; -1.0 1.0]
+    return (
+        CoupledInductiveBranch([phase_b, 0], [0, link], susceptance, angular_frequency),
+        CoupledInductiveBranch([phase_c, link], [0, phase_a], susceptance, angular_frequency),
+    )
+end
+
+function _append_saturated_transformer_interconnection!(
+    elements, element_names, node_map, branch_assembly, intake, angular_frequency,
+)
+    for (index, branch) in enumerate(_saturated_transformer_interconnection_branches!(
+        node_map, branch_assembly, intake, angular_frequency,
+    ))
+        push!(elements, branch)
+        push!(element_names, Symbol("saturated_transformer_interconnection_", index))
+    end
+    return nothing
+end
+
 function saturated_transformer_branch_augmented_step_context(
     parsed::DeckParser.DeckParseResult,
     saturated_transformer_intake;
@@ -829,6 +881,10 @@ function saturated_transformer_branch_augmented_step_context(
         _convert_deck_current_zero_switches!(deck_elements, deck_element_names, parsed)
     elements = Any[deck_elements...; branch_elements.elements...]
     element_names = Symbol[deck_element_names...; branch_elements.element_names...]
+    _append_saturated_transformer_interconnection!(
+        elements, element_names, node_map, branch_assembly, saturated_transformer_intake,
+        2pi * transformer_frequency_hz,
+    )
     _append_transformer_branch_shunt_capacitance_elements!(
         elements,
         element_names,
@@ -886,5 +942,7 @@ function _saturated_transformer_runtime_node_count(
         physical_node_map,
         branch_assembly,
     )
-    return maximum(values(node_map); init = 0)
+    node_count = maximum(values(node_map); init = 0)
+    return saturated_transformer_intake isa DeckParser.DeckSaturatedTransformerIntake &&
+        saturated_transformer_intake.interconnection !== nothing ? node_count + 1 : node_count
 end

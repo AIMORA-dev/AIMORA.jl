@@ -2020,6 +2020,7 @@ function _prepare_dynamic_deck_runtime(
         saturated_transformer_augmented_step_context(
             parsed,
             saturated_transformer_current_config;
+            saturated_transformer_intake = resolved_saturated_transformer_intake,
             dt_s = dt_s,
             t_end_s = t_end_s,
             include_coupled_lumped_sequence_history =
