@@ -234,9 +234,10 @@ function _deck_control_system_network_runtime(
     network_voltage_source_windows = Dict{Symbol,Tuple{Float64,Float64}}()
     for row in source_rows
         row.source_type == 90 || continue
-        node_index = get(parsed.node_map, row.name, 0)
+        node_name = DeckParser._control_system_observed_node(row)
+        node_index = get(parsed.node_map, node_name, 0)
         node_index > 0 ||
-            throw(ArgumentError("control-system voltage source $(row.name) has no network node"))
+            throw(ArgumentError("control-system voltage source $(row.name) references missing node $node_name"))
         push!(network_voltage_source_names, row.name)
         push!(network_voltage_source_node_indices, node_index)
         if !_short_control_voltage_observation(row)
@@ -449,7 +450,7 @@ end
 
 function _short_control_voltage_observation(source::DeckParser.DeckControlSystemSourceRow)
     # The short voltage-observation form has no startup mode or time fields.
-    return ncodeunits(rstrip(source.raw_text)) <= 8
+    return source.observed_node !== nothing || ncodeunits(rstrip(source.raw_text)) <= 8
 end
 
 function _control_voltage_observation_active(start_time::Float64, stop_time::Float64, time::Float64)
@@ -488,7 +489,8 @@ function _deck_control_system_source_values(
             if time_s == 0.0 && !_short_control_voltage_observation(row)
                 observes_voltage &= row.amplitude === 1.0
             end
-            values[row.name] = observes_voltage ? get(network_source_values, row.name, 0.0) : 0.0
+            node_name = DeckParser._control_system_observed_node(row)
+            values[row.name] = observes_voltage ? get(network_source_values, node_name, 0.0) : 0.0
         elseif row.source_type == 14
             values[row.name] = sinusoidal_control_signal_value(
                 _deck_control_system_sinusoidal_signal(row),
@@ -657,7 +659,7 @@ function _deck_trace_control_system_source_values(
     )
     for row in parsed.control_system_source_rows
         row.source_type == 90 || continue
-        node_index = get(trace.node_map, row.name, 0)
+        node_index = get(trace.node_map, DeckParser._control_system_observed_node(row), 0)
         node_index > 0 || continue
         values[row.name] = trace.voltage_pu[node_index, sample_index]
     end

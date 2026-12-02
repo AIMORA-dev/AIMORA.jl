@@ -1250,10 +1250,15 @@ struct DeckControlSystemExpressionRow
     expression::String
     raw_text::String
     initial_model_output::Union{Nothing,Float64}
+    model_startup_from_input::Bool
 end
 
 DeckControlSystemExpressionRow(line_no, group_type, name, expression, raw_text) =
     DeckControlSystemExpressionRow(line_no, group_type, name, expression, raw_text, nothing)
+DeckControlSystemExpressionRow(line_no, group_type, name, expression, raw_text, initial_model_output) =
+    DeckControlSystemExpressionRow(
+        line_no, group_type, name, expression, raw_text, initial_model_output, false,
+    )
 
 struct DeckControlSystemSourceRow
     line_no::Int
@@ -1266,7 +1271,19 @@ struct DeckControlSystemSourceRow
     activation_stop_time_s::Float64
     numeric_values::Vector{Float64}
     raw_text::String
+    observed_node::Union{Nothing,Symbol}
 end
+
+DeckControlSystemSourceRow(
+    line_no, source_type, name, amplitude, delay_or_time_constant, phase_or_width,
+    activation_start_time_s, activation_stop_time_s, numeric_values, raw_text,
+) = DeckControlSystemSourceRow(
+    line_no, source_type, name, amplitude, delay_or_time_constant, phase_or_width,
+    activation_start_time_s, activation_stop_time_s, numeric_values, raw_text, nothing,
+)
+
+_control_system_observed_node(row::DeckControlSystemSourceRow) =
+    something(row.observed_node, row.name)
 
 mutable struct DeckControlSystemDeviceRow
     line_no::Int

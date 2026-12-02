@@ -615,6 +615,8 @@ function _next_bpa_control_random!(state::Ref{Int64})
     # The compiled GNU RAN profile discards the low nine bits before scaling.
     return ldexp(Float64((next - 1) & ~Int64(511)), -31)
 end
+_scalar_model_startup_operation(operation) =
+    operation === :model_startup || operation === :model_startup_from_input
 
 function evaluate_control_expression!(
     runtime::ControlExpressionRuntime,
@@ -631,7 +633,7 @@ function evaluate_control_expression!(
     stack_index = 0
     for instruction in runtime.program.instructions
         operation = instruction.operation
-        operation == :model_startup && continue
+        _scalar_model_startup_operation(operation) && continue
         if operation == :literal
             stack_index += 1
             runtime.stack[stack_index] = instruction.value

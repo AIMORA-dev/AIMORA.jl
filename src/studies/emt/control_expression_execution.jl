@@ -9,8 +9,9 @@ function _deck_control_system_expression_runtimes(
             :bpa_accumulator : :bpa_factor
         program = _compile_control_expression(row.name, row.expression, arithmetic)
         if row.initial_model_output !== nothing
+            startup = row.model_startup_from_input ? :model_startup_from_input : :model_startup
             push!(program.instructions, ControlExpressionInstruction(
-                :model_startup, row.initial_model_output, row.name,
+                startup, row.initial_model_output, row.name,
             ))
         end
         return ControlExpressionRuntime(program)
@@ -42,20 +43,32 @@ function _deck_control_system_expression_runtimes(
     return runtimes
 end
 
-function _initialize_scalar_model_outputs!(runtime)
+function _initialize_scalar_model_outputs!(runtime, voltage)
     runtime === nothing && return nothing
     for expression in runtime.control_expressions
         initial = last(expression.program.instructions)
-        initial.operation == :model_startup || continue
+        _scalar_model_startup_operation(initial.operation) || continue
         runtime.state.values[initial.name] = initial.value
+        if initial.operation == :model_startup_from_input
+            for (name, node) in zip(
+                runtime.network_voltage_source_names, runtime.network_voltage_source_node_indices,
+            )
+                name in expression.program.input_names || continue
+                runtime.state.values[name] = Float64(voltage[node])
+            end
+            runtime.state.values[initial.name] = evaluate_control_expression!(
+                expression, runtime.state.values; require_positive_log = true,
+            )
+        end
     end
     return nothing
 end
 
 function _has_scalar_model_output(runtime)
     runtime === nothing && return false
-    return any(expression -> last(expression.program.instructions).operation == :model_startup,
-               runtime.control_expressions)
+    return any(expression -> _scalar_model_startup_operation(
+                   last(expression.program.instructions).operation,
+               ), runtime.control_expressions)
 end
 
 function _advance_control_system_expressions!(

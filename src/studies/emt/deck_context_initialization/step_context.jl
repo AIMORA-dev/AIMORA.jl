@@ -502,7 +502,7 @@ function record_step!(
         end
         context.output_pu[:, column] .= output_values
     end
-    context.step_index == 0 && _initialize_scalar_model_outputs!(context.control_system_runtime)
+    context.step_index == 0 && _initialize_scalar_model_outputs!(context.control_system_runtime, voltage)
     context.step_index += 1
     context.t_s = min(context.step_index, context.step_count) * context.dt_s
     return voltage

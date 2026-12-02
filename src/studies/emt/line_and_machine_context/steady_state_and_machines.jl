@@ -33,7 +33,7 @@ function _apply_steady_state_initial_sample!(
         end
         context.output_pu[:, column] .= output_sample
     end
-    _initialize_scalar_model_outputs!(context.control_system_runtime)
+    _initialize_scalar_model_outputs!(context.control_system_runtime, voltage)
     return context
 end
 

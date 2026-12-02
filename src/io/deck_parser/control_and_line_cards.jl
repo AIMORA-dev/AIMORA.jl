@@ -2376,11 +2376,14 @@ function parse_scalar_control_model!(result::DeckParseResult, cards, line_no::In
     rows = uppercase.(strip.(cards))
     unsupported() = add_issue!(result.validation, unknown_field(
         "line $line_no",
-        "COPY MODEL/USE requires scalar additive instances, finite literal DATA, and unique named output bindings",
+        "COPY MODEL/USE requires scalar additive instances, supported named voltage input or finite literal DATA, and unique named output bindings",
     ))
     length(rows) >= 14 || return unsupported()
-    output_header = match(r"^OUTPUT\s+(.+)$", rows[1])
-    model = match(r"^MODEL\s+([A-Z][A-Z0-9_]*)$", rows[2])
+    observation = match(r"^INPUT\s+([A-Z][A-Z0-9_]{0,5})\s*\{V\(([A-Z][A-Z0-9_]{0,5})\)\}$", rows[1])
+    live_input = observation !== nothing
+    header = live_input ? 2 : 1
+    output_header = match(r"^OUTPUT\s+(.+)$", rows[header])
+    model = match(r"^MODEL\s+([A-Z][A-Z0-9_]*)$", rows[header + 1])
     any(isnothing, (output_header, model)) && return unsupported()
     outputs = strip.(split(only(output_header.captures), ','))
     all(name -> occursin(r"^[A-Z][A-Z0-9_]{0,5}$", name), outputs) &&
@@ -2389,7 +2392,18 @@ function parse_scalar_control_model!(result::DeckParseResult, cards, line_no::In
         return unsupported()
 
     defaults = Dict{String,Float64}()
-    index = 3
+    index = header + 2
+    input_name = ""
+    if live_input
+        input = match(r"^INPUT\s+([A-Z][A-Z0-9_]*)$", rows[index])
+        input === nothing && return unsupported()
+        input_name = only(input.captures)
+        observation_name = Symbol(first(observation.captures))
+        any(row -> row.name == observation_name, result.control_system_source_rows) &&
+            return unsupported()
+        String(observation_name) in outputs && return unsupported()
+        index += 1
+    end
     while index <= length(rows) && startswith(rows[index], "DATA ")
         declaration = match(r"^DATA\s+([A-Z][A-Z0-9_]*)\s*\{DFLT\s*:\s*(.+)\}$", rows[index])
         declaration === nothing && return unsupported()
@@ -2414,7 +2428,7 @@ function parse_scalar_control_model!(result::DeckParseResult, cards, line_no::In
     haskey(defaults, state_name) && return unsupported()
 
     instances = Set{String}()
-    bindings = Dict{String,Tuple{Float64,Float64}}()
+    bindings = Dict{String,Tuple{Float64,String}}()
     index += 9
     while index <= length(rows)
         use = match(r"^USE\s+([A-Z][A-Z0-9_]*)\s+AS\s+([A-Z][A-Z0-9_]*)$", rows[index])
@@ -2424,7 +2438,13 @@ function parse_scalar_control_model!(result::DeckParseResult, cards, line_no::In
         push!(instances, instance)
         index += 1
         overrides = Dict{String,Float64}()
-        if index <= length(rows) && rows[index] == "DATA"
+        if live_input
+            index <= length(rows) || return unsupported()
+            actual = match(r"^INPUT\s+([A-Z][A-Z0-9_]*)\s*:=\s*([A-Z][A-Z0-9_]*)$", rows[index])
+            actual !== nothing && actual.captures == [input_name, first(observation.captures)] ||
+                return unsupported()
+            index += 1
+        elseif index <= length(rows) && rows[index] == "DATA"
             index += 1
             while index <= length(rows) && !startswith(rows[index], "OUTPUT ")
                 assignment = match(r"^([A-Z][A-Z0-9_]*)\s*:=\s*(.+)$", rows[index])
@@ -2447,22 +2467,38 @@ function parse_scalar_control_model!(result::DeckParseResult, cards, line_no::In
         seed_text = strip(initial.captures[2])
         increment_text = strip(advance.captures[4])
         seed = get(overrides, seed_text, get(defaults, seed_text, _scalar_model_literal(seed_text)))
+        seed === nothing && return unsupported()
+        if live_input
+            increment_text == input_name && input_name != state_name && isempty(defaults) ||
+                return unsupported()
+            operator = advance.captures[3]
+            bindings[output] = (seed, "$output $operator $(first(observation.captures))")
+            index += 2
+            continue
+        end
         increment = get(overrides, increment_text,
                         get(defaults, increment_text, _scalar_model_literal(increment_text)))
-        (seed === nothing || increment === nothing) && return unsupported()
+        increment === nothing && return unsupported()
         step_increment = advance.captures[3] == "-" ? -increment : increment
         initial_output = seed + step_increment
         isfinite(initial_output) || return unsupported()
-        bindings[output] = (initial_output, step_increment)
+        bindings[output] = (initial_output, "$output + ($step_increment)")
         index += 2
     end
     length(bindings) == length(outputs) || return unsupported()
 
     raw = join(cards, "\n")
+    if live_input
+        signal, node = Symbol.(observation.captures)
+        push!(result.control_system_source_rows, DeckControlSystemSourceRow(
+            line_no, 90, signal, missing, missing, missing, 0.0, Inf,
+            Float64[], String(first(cards)), node,
+        ))
+    end
     for output in outputs
-        initial_output, increment = bindings[output]
+        initial_output, expression = bindings[output]
         push!(result.control_system_expression_rows, DeckControlSystemExpressionRow(
-            line_no, 0, Symbol(output), "$output + ($increment)", raw, initial_output,
+            line_no, 0, Symbol(output), expression, raw, initial_output, live_input,
         ))
     end
     return record_card!(result, :scalar_control_model)

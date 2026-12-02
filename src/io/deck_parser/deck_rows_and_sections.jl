@@ -177,6 +177,7 @@ function deck_control_system_expression_rows(result::DeckParseResult)
             row.expression,
             row.raw_text,
             row.initial_model_output,
+            row.model_startup_from_input,
         )
         for row in result.control_system_expression_rows
     ]
@@ -195,6 +196,7 @@ function deck_control_system_source_rows(result::DeckParseResult)
             row.activation_stop_time_s,
             copy(row.numeric_values),
             row.raw_text,
+            row.observed_node,
         )
         for row in result.control_system_source_rows
     ]
