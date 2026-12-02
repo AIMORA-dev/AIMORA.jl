@@ -2376,10 +2376,10 @@ function parse_scalar_control_model!(result::DeckParseResult, cards, line_no::In
     rows = uppercase.(strip.(cards))
     unsupported() = add_issue!(result.validation, unknown_field(
         "line $line_no",
-        "COPY MODEL/USE requires scalar additive instances, supported named voltage or switch-current input or finite literal DATA, and unique named output bindings",
+        "COPY MODEL/USE requires scalar additive instances, a supported named voltage, switch-current or switch-status input or finite literal DATA, and unique named output bindings",
     ))
     length(rows) >= 14 || return unsupported()
-    observation = match(r"^INPUT\s+([A-Z][A-Z0-9_]{0,5})\s*\{([VI])\(([A-Z][A-Z0-9_]{0,5})\)\}$", rows[1])
+    observation = match(r"^INPUT\s+([A-Z][A-Z0-9_]{0,5})\s*\{(V|I|SWITCH)\(([A-Z][A-Z0-9_]{0,5})\)\}$", rows[1])
     live_input = observation !== nothing
     header = live_input ? 2 : 1
     output_header = match(r"^OUTPUT\s+(.+)$", rows[header])
@@ -2490,7 +2490,7 @@ function parse_scalar_control_model!(result::DeckParseResult, cards, line_no::In
     raw = join(cards, "\n")
     if live_input
         signal, quantity, node = Symbol.(observation.captures)
-        source_type = quantity === :V ? 90 : 91
+        source_type = quantity === :V ? 90 : quantity === :I ? 91 : 93
         push!(result.control_system_source_rows, DeckControlSystemSourceRow(
             line_no, source_type, signal, missing, missing, missing, 0.0, Inf,
             Float64[], String(first(cards)), node,

@@ -60,6 +60,11 @@ function _initialize_scalar_model_outputs!(context::EMTStepContext, voltage)
             end
             for observation in runtime.switch_observations
                 observation.name in expression.program.input_names || continue
+                card = observation.model_switch_card
+                if card !== nothing
+                    runtime.state.values[observation.name] = Float64(card.initially_closed)
+                    continue
+                end
                 if switch_currents === nothing
                     switch_currents = _deck_time_switch_report_current_values!(context, voltage, 0.0)
                 end

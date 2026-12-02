@@ -170,6 +170,15 @@ function _portable_emt_control_system_identity_record(
                 "ordinary_switch_index" => observation.ordinary_switch_index,
                 "source_type" => observation.source_type,
                 "switch_kind" => String(nameof(typeof(observation.switch))),
+                (
+                    observation.model_switch_card === nothing ?
+                        Pair{String,Any}[] :
+                        Pair{String,Any}[
+                            "model_close_command_s" =>
+                                observation.model_switch_card.close_time_s,
+                            "model_initially_closed" => observation.model_switch_card.initially_closed,
+                        ]
+                )...,
             ],
         ) for observation in runtime.switch_observations
     ]

@@ -1105,6 +1105,7 @@ struct ControlSwitchObservation
     source_type::Int
     switch::ControlObservedSwitch
     ordinary_switch_index::Int
+    model_switch_card::Union{Nothing,DeckParser.DeckOVER5SwitchRow}
 end
 
 mutable struct ControlSystemNetworkRuntime

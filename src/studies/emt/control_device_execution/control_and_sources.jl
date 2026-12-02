@@ -626,6 +626,15 @@ function _sample_control_switch_observations!(
     ordinary_switch_closed_flags::Union{Nothing,AbstractVector{<:Integer}},
 )
     for observation in runtime.switch_observations
+        card = observation.model_switch_card
+        if card !== nothing
+            time_s < card.open_time_s ||
+                throw(ArgumentError("MODEL SWITCH input $(observation.name) does not support an opening"))
+            # MODEL sees the detected close before it enters the next network stamp.
+            runtime.state.values[observation.name] =
+                Float64(card.initially_closed || time_s >= card.close_time_s)
+            continue
+        end
         switch = observation.switch
         ordinary_switch =
             switch isa Union{IdealSwitch,TimeSwitch,CurrentZeroSwitch}

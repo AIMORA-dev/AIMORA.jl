@@ -105,12 +105,36 @@ function _deck_control_switch_observations(
             !(candidates[switch_index] isa Union{TimeSwitch,CurrentZeroSwitch}))
             throw(ArgumentError("MODEL input $(row.name) requires one ordinary switch at node $node"))
         end
+        switch = candidates[switch_index]
+        model_switch_card = nothing
+        if row.source_type == 93 && row.observed_node !== nothing
+            fixed_rows = filter(DeckParser.deck_over5_switch_rows(parsed)) do fixed
+                fixed.from_node_value == switch.a && fixed.to_node_value == switch.b
+            end
+            fixed = length(fixed_rows) == 1 ? only(fixed_rows) : nothing
+            tmax = DeckParser.deck_fixed_time_horizon_options(parsed).tmax_s
+            if fixed === nothing || !(switch isa TimeSwitch) ||
+               fixed.switch_type != 0 || fixed.layout_kind !== :fixed_field ||
+               fixed.measuring || !isfinite(fixed.close_time_s) ||
+               fixed.raw_close_time_s == 0.0 ||
+               fixed.open_time_s <= tmax
+                throw(ArgumentError(
+                    "MODEL SWITCH input $(row.name) requires a held or scheduled closed fixed switch without an opening in the study",
+                ))
+            end
+            original = parsed.elements[only(findall(==(fixed.name), parsed.element_names))]
+            original isa TimeSwitch &&
+                original.close_time_s == fixed.close_time_s &&
+                original.open_time_s == fixed.open_time_s ||
+                throw(ArgumentError("MODEL SWITCH input $(row.name) requires the fixed deck switch schedule"))
+            model_switch_card = fixed
+        end
         push!(
             observations,
             ControlSwitchObservation(
                 row.name,
                 row.source_type,
-                candidates[switch_index],
+                switch,
                 something(
                     findfirst(
                         switch -> switch === candidates[switch_index],
@@ -118,6 +142,7 @@ function _deck_control_switch_observations(
                     ),
                     0,
                 ),
+                model_switch_card,
             ),
         )
     end
