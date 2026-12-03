@@ -810,6 +810,7 @@ function _apply_power_semiconductor_gate_event!(
         accepted_side=:localized_boundary,
     )
     device.semiconductor_dissipated_energy_j += event_energy_j
+    fidelity.companion_energy_residual_j -= event_energy_j
     return device
 end
 

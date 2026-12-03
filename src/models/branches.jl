@@ -35,6 +35,8 @@ export ConductanceBranch,
 
 abstract type EMTElement end
 
+refresh_accepted_dependents!(::EMTElement, _voltages, _dt_s::Float64) = nothing
+
 @enum CompanionIntegrationMethod begin
     TrapezoidalCompanion
     BackwardEulerCompanion
