@@ -1,5 +1,6 @@
 using ..CoupledLineRuntime
-using ..CoupledLineFitting: CoupledLineFitResult
+using ..CoupledLineFitting: CoupledLineFitResult, CoupledLineDelayFitResult
+using LinearAlgebra: dot
 using TOML
 
 import ..Branches:
@@ -9,6 +10,7 @@ import ..Branches:
     trace_output_values!
 
 export CoupledFrequencyDependentLine,
+       CoupledDelayedFrequencyDependentLine,
        coupled_frequency_dependent_line,
        initialize_coupled_frequency_dependent_line_deenergized!,
        initialize_coupled_frequency_dependent_line_sinusoidal!,
@@ -26,8 +28,18 @@ mutable struct CoupledFrequencyDependentLine <: EMTElement
     voltage_workspace_v::Vector{Float64}
 end
 
+mutable struct CoupledDelayedFrequencyDependentLine <: EMTElement
+    from_nodes::Vector{Int}
+    to_nodes::Vector{Int}
+    port_nodes::Vector{Int}
+    runtime_state::CoupledLineDelayRuntimeState
+    voltage_workspace_v::Vector{Float64}
+end
+
+const CoupledPhaseDomainLine = Union{CoupledFrequencyDependentLine,CoupledDelayedFrequencyDependentLine}
+
 function _checked_coupled_line_runtime_nodes(
-    preparation::CoupledLineRuntimePreparation,
+    preparation::Union{CoupledLineRuntimePreparation,CoupledLineDelayRuntimePreparation},
     from_nodes,
     to_nodes,
 )
@@ -55,7 +67,7 @@ function _checked_coupled_line_runtime_nodes(
 end
 
 function coupled_frequency_dependent_line(
-    preparation::CoupledLineRuntimePreparation,
+    preparation::Union{CoupledLineRuntimePreparation,CoupledLineDelayRuntimePreparation},
     from_nodes,
     to_nodes,
 )
@@ -65,7 +77,9 @@ function coupled_frequency_dependent_line(
         to_nodes,
     )
     state = coupled_line_runtime_state(preparation)
-    return CoupledFrequencyDependentLine(
+    line_type = preparation isa CoupledLineDelayRuntimePreparation ?
+        CoupledDelayedFrequencyDependentLine : CoupledFrequencyDependentLine
+    return line_type(
         sending,
         receiving,
         ports,
@@ -75,7 +89,7 @@ function coupled_frequency_dependent_line(
 end
 
 function coupled_frequency_dependent_line(
-    fit::CoupledLineFitResult,
+    fit::Union{CoupledLineFitResult,CoupledLineDelayFitResult},
     settings::CoupledLineRuntimeSettings,
     from_nodes,
     to_nodes,
@@ -88,7 +102,7 @@ function coupled_frequency_dependent_line(
 end
 
 function initialize_coupled_frequency_dependent_line_deenergized!(
-    line::CoupledFrequencyDependentLine,
+    line::CoupledPhaseDomainLine,
 )
     initialize_coupled_line_runtime_deenergized!(line.runtime_state)
     fill!(line.voltage_workspace_v, 0.0)
@@ -116,8 +130,17 @@ function initialize_coupled_frequency_dependent_line_sinusoidal!(
     return line
 end
 
+function initialize_coupled_frequency_dependent_line_sinusoidal!(
+    line::CoupledDelayedFrequencyDependentLine,
+    from_voltage_phasor_v::AbstractVector{<:Complex},
+    to_voltage_phasor_v::AbstractVector{<:Complex},
+    frequency_hz::Real,
+)
+    throw(ArgumentError("explicit coupled delay lines require deenergized initialization"))
+end
+
 function _coupled_line_runtime_timestep_matches(
-    line::CoupledFrequencyDependentLine,
+    line::CoupledPhaseDomainLine,
     timestep_s::Float64,
 )
     expected = line.runtime_state.preparation.settings.timestep_s
@@ -132,7 +155,7 @@ end
 function stamp!(
     admittance::AbstractMatrix{Float64},
     right_hand_side::AbstractVector{Float64},
-    line::CoupledFrequencyDependentLine,
+    line::CoupledPhaseDomainLine,
     _time_s::Float64,
     timestep_s::Float64,
 )
@@ -169,24 +192,33 @@ function update!(
         node = line.port_nodes[port]
         line.voltage_workspace_v[port] = node == 0 ? 0.0 : voltage[node]
     end
-    accept_coupled_line_runtime_step!(
-        line.runtime_state,
-        line.voltage_workspace_v,
-    )
+    accept_coupled_line_runtime_step!(line.runtime_state,line.voltage_workspace_v)
     return nothing
 end
 
-line_terminal_voltages(line::CoupledFrequencyDependentLine) = (
+function update!(
+    line::CoupledDelayedFrequencyDependentLine,
+    voltage::AbstractVector{Float64},
+    timestep_s::Float64,
+)
+    _coupled_line_runtime_timestep_matches(line, timestep_s)
+    samples = [node == 0 ? 0.0 : voltage[node] for node in line.port_nodes]
+    accept_coupled_line_runtime_step!(line.runtime_state,samples)
+    line.voltage_workspace_v .= samples
+    return nothing
+end
+
+line_terminal_voltages(line::CoupledPhaseDomainLine) = (
     from=copy(@view(line.runtime_state.terminal_voltage_v[1:length(line.from_nodes)])),
     to=copy(@view(line.runtime_state.terminal_voltage_v[(length(line.from_nodes) + 1):end])),
 )
 
-line_terminal_currents(line::CoupledFrequencyDependentLine) = (
+line_terminal_currents(line::CoupledPhaseDomainLine) = (
     from=copy(@view(line.runtime_state.terminal_current_a[1:length(line.from_nodes)])),
     to=copy(@view(line.runtime_state.terminal_current_a[(length(line.from_nodes) + 1):end])),
 )
 
-line_history_currents(line::CoupledFrequencyDependentLine) = (
+line_history_currents(line::CoupledPhaseDomainLine) = (
     from=copy(@view(line.runtime_state.history_current_a[1:length(line.from_nodes)])),
     to=copy(@view(line.runtime_state.history_current_a[(length(line.from_nodes) + 1):end])),
 )
@@ -198,10 +230,23 @@ struct CoupledFrequencyDependentLineSnapshot
     runtime_snapshot::CoupledLineRuntimeSnapshot
 end
 
+struct CoupledDelayedFrequencyDependentLineSnapshot
+    schema_version::Int
+    from_nodes::Vector{Int}
+    to_nodes::Vector{Int}
+    runtime_snapshot::CoupledLineRuntime.CoupledLineDelayRuntimeSnapshot
+end
+
+const CoupledPhaseDomainLineSnapshot = Union{
+    CoupledFrequencyDependentLineSnapshot,CoupledDelayedFrequencyDependentLineSnapshot,
+}
+
 function coupled_frequency_dependent_line_snapshot(
-    line::CoupledFrequencyDependentLine,
+    line::CoupledPhaseDomainLine,
 )
-    return CoupledFrequencyDependentLineSnapshot(
+    snapshot_type = line isa CoupledDelayedFrequencyDependentLine ?
+        CoupledDelayedFrequencyDependentLineSnapshot : CoupledFrequencyDependentLineSnapshot
+    return snapshot_type(
         1,
         copy(line.from_nodes),
         copy(line.to_nodes),
@@ -210,8 +255,8 @@ function coupled_frequency_dependent_line_snapshot(
 end
 
 function restore_coupled_frequency_dependent_line_snapshot!(
-    line::CoupledFrequencyDependentLine,
-    snapshot::CoupledFrequencyDependentLineSnapshot,
+    line::CoupledPhaseDomainLine,
+    snapshot::CoupledPhaseDomainLineSnapshot,
 )
     snapshot.schema_version == 1 || throw(ArgumentError(
         "coupled frequency-dependent line snapshot schema is unsupported",
@@ -220,6 +265,9 @@ function restore_coupled_frequency_dependent_line_snapshot!(
         throw(ArgumentError(
             "coupled frequency-dependent line snapshot terminal nodes are stale",
         ))
+    (line isa CoupledDelayedFrequencyDependentLine) ==
+        (snapshot isa CoupledDelayedFrequencyDependentLineSnapshot) ||
+        throw(ArgumentError("coupled frequency-dependent line snapshot realization changed"))
     restore_coupled_line_runtime_snapshot!(line.runtime_state, snapshot.runtime_snapshot)
     line.voltage_workspace_v .= line.runtime_state.terminal_voltage_v
     return line
@@ -227,7 +275,7 @@ end
 
 function write_coupled_frequency_dependent_line_snapshot(
     path::AbstractString,
-    snapshot::CoupledFrequencyDependentLineSnapshot,
+    snapshot::CoupledPhaseDomainLineSnapshot,
 )
     output_path = abspath(path)
     data = Dict{String,Any}(
@@ -265,13 +313,17 @@ function read_coupled_frequency_dependent_line_snapshot(path::AbstractString)
             "coupled frequency-dependent line snapshot schema is unsupported",
         ))
     try
-        return CoupledFrequencyDependentLineSnapshot(
+        runtime = data["runtime"]
+        delayed = get(runtime,"schema","") == "aimora.coupled_delay_line_snapshot.v1"
+        snapshot_type = delayed ? CoupledDelayedFrequencyDependentLineSnapshot :
+            CoupledFrequencyDependentLineSnapshot
+        state = delayed ? CoupledLineRuntime._coupled_delay_snapshot_from_dictionary(runtime) :
+            CoupledLineRuntime._coupled_line_runtime_snapshot_from_dictionary(runtime)
+        return snapshot_type(
             Int(data["schema_version"]),
             Int.(data["from_nodes"]),
             Int.(data["to_nodes"]),
-            CoupledLineRuntime._coupled_line_runtime_snapshot_from_dictionary(
-                data["runtime"],
-            ),
+            state,
         )
     catch error
         error isa ArgumentError && rethrow()
@@ -281,15 +333,15 @@ function read_coupled_frequency_dependent_line_snapshot(path::AbstractString)
     end
 end
 
-trace_output_channel_count(line::CoupledFrequencyDependentLine) =
+trace_output_channel_count(line::CoupledPhaseDomainLine) =
     8 * length(line.from_nodes) + 3
 
-trace_output_is_public(::CoupledFrequencyDependentLine) = true
+trace_output_is_public(::CoupledPhaseDomainLine) = true
 
 function trace_output_channel_names!(
     names::Vector{Symbol},
     element_name::Symbol,
-    line::CoupledFrequencyDependentLine,
+    line::CoupledPhaseDomainLine,
 )
     phase_count = length(line.from_nodes)
     for phase in 1:phase_count
@@ -312,14 +364,28 @@ function trace_output_channel_names!(
     return names
 end
 
+function _coupled_line_trace_values(state::CoupledLineRuntimeState)
+    return state.incident_wave,state.outgoing_wave,state.terminal_power_w,
+        state.cumulative_supplied_energy_j
+end
+
+function _coupled_line_trace_values(state::CoupledLineDelayRuntimeState)
+    reference = sqrt.(state.preparation.model.reference_impedance_ohm)
+    voltage = state.terminal_voltage_v ./ reference
+    current = state.terminal_current_a .* reference
+    return (voltage+current)/2,(voltage-current)/2,
+        dot(state.terminal_voltage_v,state.terminal_current_a),state.terminal_work_j
+end
+
 function trace_output_values!(
     output::AbstractMatrix{Float64},
     first_channel::Int,
     sample::Int,
-    line::CoupledFrequencyDependentLine,
+    line::CoupledPhaseDomainLine,
     _voltage::AbstractVector{Float64},
 )
     state = line.runtime_state
+    incoming,outgoing,power,energy = _coupled_line_trace_values(state)
     phase_count = length(line.from_nodes)
     channel = first_channel
     for phase in 1:phase_count
@@ -328,14 +394,14 @@ function trace_output_values!(
         output[channel + 1, sample] = state.terminal_current_a[receiving]
         output[channel + 2, sample] = state.history_current_a[phase]
         output[channel + 3, sample] = state.history_current_a[receiving]
-        output[channel + 4, sample] = state.incident_wave[phase]
-        output[channel + 5, sample] = state.incident_wave[receiving]
-        output[channel + 6, sample] = state.outgoing_wave[phase]
-        output[channel + 7, sample] = state.outgoing_wave[receiving]
+        output[channel + 4, sample] = incoming[phase]
+        output[channel + 5, sample] = incoming[receiving]
+        output[channel + 6, sample] = outgoing[phase]
+        output[channel + 7, sample] = outgoing[receiving]
         channel += 8
     end
-    output[channel, sample] = state.terminal_power_w
-    output[channel + 1, sample] = state.cumulative_supplied_energy_j
+    output[channel, sample] = power
+    output[channel + 1, sample] = energy
     output[channel + 2, sample] = state.maximum_kcl_residual_a
     return channel + 3
 end

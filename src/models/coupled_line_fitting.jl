@@ -2720,5 +2720,6 @@ function write_coupled_line_fit_report(path::AbstractString, result::CoupledLine
     write(path, coupled_line_fit_report_text(result))
     return path
 end
+include("coupled_line_delay_model.jl")
 
 end

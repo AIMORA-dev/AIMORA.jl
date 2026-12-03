@@ -1178,4 +1178,6 @@ function coupled_line_runtime_report_text(state::CoupledLineRuntimeState)
     return String(take!(io))
 end
 
+include("coupled_line_delay_runtime.jl")
+
 end
