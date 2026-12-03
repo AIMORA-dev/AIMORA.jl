@@ -367,4 +367,61 @@ end
     )
     @test abs(sum(four_wire_command.phase_current_reference_a)) > 0.0
     @test four_wire_command.duties[4] != 0.5
+
+    if AIMORA.solver_available()
+        vsc_params = ExtendedVSC.ExtendedVSCParameters(
+            controller=ExtendedVSC.ExtendedVSCControlParameters(control_delay_s=5.0e-6),
+            carrier_frequency_hz=5.0e3,
+            scheduler_tick_s=5.0e-6,
+            timestep_s=5.0e-6,
+            commutation_dead_time_s=5.0e-6,
+            minimum_gate_pulse_width_s=5.0e-6,
+            scenario=ExtendedVSC.ExtendedVSCScenarioParameters(
+                fault_start_s=0.3e-3,
+                fault_end_s=0.4e-3,
+                dc_sag_start_s=0.5e-3,
+                dc_sag_end_s=0.6e-3,
+                block_time_s=0.65e-3,
+                restart_time_s=0.75e-3,
+                island_start_s=0.8e-3,
+                reconnect_time_s=0.9e-3,
+                end_time_s=1.0e-3,
+            ),
+        )
+        integrator = AIMORA.EMTStudy.configure_extended_vsc(vsc_params)
+        rt = integrator.runtime
+        txn = integrator.transaction
+        AIMORA.EMTStudy._begin_extended_vsc_transaction!(txn)
+        orig_v = copy(AIMORA.NonlinearNodal.nonlinear_linear_system(rt.nonlinear_system).v)
+        orig_pll_int = rt.control_state.pll_integral_rad_per_s
+        orig_id_int = rt.control_state.direct_current_integral_v
+        orig_dispatch = rt.dispatch_count
+        orig_occ_len = length(rt.boundary_occurrences)
+
+        AIMORA.NonlinearNodal.nonlinear_linear_system(rt.nonlinear_system).v .+= 123.45
+        rt.control_state.pll_integral_rad_per_s += 9.87
+        rt.control_state.direct_current_integral_v -= 4.32
+        rt.dispatch_count += 42
+        rt.cumulative_energy_residual_j += 55.0
+
+        AIMORA.EMTStudy._restore_extended_vsc_transaction!(txn)
+        @test AIMORA.NonlinearNodal.nonlinear_linear_system(rt.nonlinear_system).v == orig_v
+        @test rt.control_state.pll_integral_rad_per_s == orig_pll_int
+        @test rt.control_state.direct_current_integral_v == orig_id_int
+        @test rt.dispatch_count == orig_dispatch
+        @test length(rt.boundary_occurrences) == orig_occ_len
+        @test rt.cumulative_energy_residual_j == 0.0
+        @test txn.checkpoint.control_state !== rt.control_state
+        @test txn.checkpoint.protection !== rt.protection
+        @test txn.checkpoint.boundary_occurrences !== rt.boundary_occurrences
+
+        AIMORA.EMTStudy._begin_extended_vsc_transaction!(txn)
+        AIMORA.EMTStudy._commit_extended_vsc_transaction!(txn)
+        alloc_txn = @allocated begin
+            AIMORA.EMTStudy._begin_extended_vsc_transaction!(txn)
+            AIMORA.EMTStudy._commit_extended_vsc_transaction!(txn)
+        end
+        @test alloc_txn < 32_768
+    end
 end
+

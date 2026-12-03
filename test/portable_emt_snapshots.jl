@@ -1279,6 +1279,24 @@ if AIMORA.solver_available()
             Dict(field.identity => field for field in captured.fields),
             1,
         )
+
+        probe_voltages = [400.0, 20.0, -20.0, 0.0]
+        full_bridge_state = AIMORA.Nonlinear.power_semiconductor_bridge_topology_state(
+            topology,
+            probe_voltages,
+            5.0e-6,
+        )
+        fast_bridge_energy = AIMORA.Nonlinear._power_semiconductor_bridge_energy_accounting(
+            topology,
+            probe_voltages,
+            5.0e-6,
+        )
+        @test fast_bridge_energy.semiconductor_loss_w == full_bridge_state.semiconductor_loss_w
+        @test fast_bridge_energy.passive_dissipated_power_w ==
+            full_bridge_state.passive_dissipated_power_w
+        @test fast_bridge_energy.stored_energy_j == full_bridge_state.stored_energy_j
+        @test fast_bridge_energy.companion_energy_residual_j ==
+            full_bridge_state.companion_energy_residual_j
     end
 
     @testset "extended semiconductor result provenance across portable restore" begin

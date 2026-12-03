@@ -453,6 +453,41 @@ function _bridge_topology_state_signature(topology_signature, requested, applied
     return bytes2hex(SHA.sha256(take!(io)))
 end
 
+function _power_semiconductor_bridge_energy_accounting(
+    bridge::PowerSemiconductorBridgeTopology,
+    voltages::AbstractVector{Float64},
+    dt_s::Real=bridge.last_step_s,
+)
+    step = Float64(dt_s)
+    isfinite(step) && step > 0.0 || throw(ArgumentError(
+        "bridge topology state requires a finite positive accepted timestep",
+    ))
+    semiconductor_loss = 0.0
+    valve_stored_energy = 0.0
+    companion_energy_residual = 0.0
+    for valve in bridge.valves
+        state = power_semiconductor_terminal_state(valve)
+        semiconductor_loss += state.semiconductor_loss_w + state.snubber_resistor_loss_w
+        valve_stored_energy += state.snubber_capacitor_energy_j +
+            _power_semiconductor_junction_stored_energy_j(valve)
+        companion_energy_residual +=
+            _power_semiconductor_companion_energy_residual_j(valve)
+    end
+    passive_loss = 0.0
+    passive_stored_energy = 0.0
+    for passive in bridge.passives
+        pstate = _bridge_topology_passive_state(passive, voltages, step)
+        passive_loss += pstate.loss
+        passive_stored_energy += pstate.stored
+    end
+    return (
+        semiconductor_loss_w=semiconductor_loss,
+        passive_dissipated_power_w=passive_loss,
+        stored_energy_j=passive_stored_energy + valve_stored_energy,
+        companion_energy_residual_j=companion_energy_residual,
+    )
+end
+
 function power_semiconductor_bridge_topology_state(
     bridge::PowerSemiconductorBridgeTopology,
     voltages::AbstractVector{Float64},
@@ -496,14 +531,13 @@ function power_semiconductor_bridge_topology_state(
         sum(valve -> begin
             state = power_semiconductor_terminal_state(valve)
             state.snubber_capacitor_energy_j +
-                (power_semiconductor_has_extended_fidelity(valve) ?
-                    power_semiconductor_extended_state(valve).junction_stored_energy_j : 0.0)
+                _power_semiconductor_junction_stored_energy_j(valve)
         end, bridge.valves; init=0.0)
-    companion_energy_residual = sum(bridge.valves; init=0.0) do valve
-        power_semiconductor_has_extended_fidelity(valve) ?
-            power_semiconductor_extended_state(valve).
-                companion_energy_residual_j : 0.0
-    end
+    companion_energy_residual = sum(
+        _power_semiconductor_companion_energy_residual_j,
+        bridge.valves;
+        init=0.0,
+    )
     terminal_power = sum(terminal_voltage .* terminal_current)
     kcl_residual = sum(terminal_current)
     signature = _bridge_topology_state_signature(topology_signature, requested, applied,
