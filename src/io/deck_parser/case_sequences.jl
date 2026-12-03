@@ -161,7 +161,8 @@ function parse_deck_case_sequence(
             # The per-case parser owns section context. Only an ordinary scalar
             # sampled branch can make this otherwise terminal marker nonterminal.
             prefix = _parse_sequence_case(physical_lines, source_text, length(cases) + 1,
-                case_start, line_no, sample_fixed_statistics, origins).parsed
+                case_start, line_no, sample_fixed_statistics,
+                historical_marti_real_projection, origins).parsed
             ends_section = any(prefix.control_cards) do card
                 card.line_no == line_no && card.kind in (
                     :fixed_card_branch_section_end,
