@@ -1625,12 +1625,18 @@ end
 function update!(b::SeriesRLCBranch, v, dt::Float64)
     previous_current = b.i_prev
     previous_capacitor_voltage = b.capacitor_voltage_prev
-    g, ih = companion(b, dt)
+    inductive_resistance = 2.0 * b.l / dt
+    capacitive_resistance = dt / (2.0 * b.c)
+    g = inv(b.r + inductive_resistance + capacitive_resistance)
     branch_value = branch_voltage(v, b.a, b.b)
-    current = g * branch_value + ih
+    current = g * (
+        (branch_value - previous_capacitor_voltage) +
+        (inductive_resistance - capacitive_resistance) * previous_current +
+        b.inductor_voltage_prev
+    )
     capacitor_voltage =
-        previous_capacitor_voltage + dt / (2.0 * b.c) * (current + previous_current)
-    b.inductor_voltage_prev = branch_value - b.r * current - capacitor_voltage
+        previous_capacitor_voltage + capacitive_resistance * (current + previous_current)
+    b.inductor_voltage_prev = (branch_value - capacitor_voltage) - b.r * current
     b.capacitor_voltage_prev = capacitor_voltage
     b.v_prev = branch_value
     b.i_prev = current
@@ -1762,17 +1768,20 @@ function update!(
     dt::Float64,
     ::Val{BackwardEulerCompanion},
 )
-    conductance, history_current = companion(
-        branch,
-        dt,
-        Val(BackwardEulerCompanion),
-    )
+    previous_current = branch.i_prev
+    previous_capacitor_voltage = branch.capacitor_voltage_prev
+    inductive_resistance = branch.l / dt
+    capacitive_resistance = dt / branch.c
+    conductance = inv(branch.r + inductive_resistance + capacitive_resistance)
     branch_voltage_v = branch_voltage(voltage, branch.a, branch.b)
-    branch_current_a = conductance * branch_voltage_v + history_current
-    capacitor_voltage_v = branch.capacitor_voltage_prev +
-        dt * branch_current_a / branch.c
-    inductor_voltage_v = branch_voltage_v -
-        branch.r * branch_current_a - capacitor_voltage_v
+    branch_current_a = conductance * (
+        (branch_voltage_v - previous_capacitor_voltage) +
+        inductive_resistance * previous_current
+    )
+    capacitor_voltage_v = previous_capacitor_voltage +
+        capacitive_resistance * branch_current_a
+    inductor_voltage_v = (branch_voltage_v - capacitor_voltage_v) -
+        branch.r * branch_current_a
     all(isfinite, (
         branch_voltage_v,
         branch_current_a,

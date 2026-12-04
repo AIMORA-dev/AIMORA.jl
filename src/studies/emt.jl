@@ -5,6 +5,7 @@ using Serialization
 using Unicode
 using ..PortableSnapshots
 using ..Sources: AnalyticSourceSignal
+import ..Lines
 
 include(joinpath(@__DIR__, "emt", "source_signal_program.jl"))
 include(joinpath(@__DIR__, "emt", "types_and_horizons.jl"))
@@ -52,6 +53,11 @@ include(joinpath(@__DIR__, "emt", "converter_system_execution.jl"))
 include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "shunt_compensator_execution.jl"))
 include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "series_compensator_execution.jl"))
 include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "phase_shifter_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "statcom_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "statcom_periodic_initialization.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "sssc_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "shared_dc_vsc_facts_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "lcc_hvdc_execution.jl"))
 include(joinpath(@__DIR__, "emt", "terminal_state.jl"))
 include(joinpath(@__DIR__, "emt", "trace_and_control_inputs.jl"))
 include(joinpath(@__DIR__, "emt", "control_expression_execution.jl"))

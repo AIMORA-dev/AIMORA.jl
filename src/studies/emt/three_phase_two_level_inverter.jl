@@ -580,18 +580,81 @@ function _stabilize_three_phase_inverter_topology!(runtime, time_s, step_s)
     throw(ArgumentError("three-phase inverter switching topology failed to stabilize"))
 end
 
-function _synchronize_three_phase_inverter_conduction!(runtime, time_s)
+function _complete_two_level_bridge_conduction_chart!(
+    controlled_valves,
+    freewheel_diodes,
+    chart,
+    time_s;
+    extinguished_positions=(),
+    allow_already_open_extinguished::Bool=false,
+)
+    length(controlled_valves) == length(freewheel_diodes) == 6 ||
+        throw(DimensionMismatch(
+            "two-level three-phase bridge requires six controlled and six freewheel devices",
+        ))
+    length(chart) == 12 || throw(DimensionMismatch(
+        "two-level bridge conduction chart requires twelve devices",
+    ))
+    all(value -> value isa Bool, chart) || throw(ArgumentError(
+        "two-level bridge conduction chart must contain Boolean decisions",
+    ))
+    for phase in 1:3
+        upper = 2phase - 1
+        count(identity, (chart[upper], chart[upper + 1],
+            chart[upper + 6], chart[upper + 7])) <= 1 ||
+            throw(ArgumentError(
+                "two-level bridge conduction chart has multiple paths in phase $phase",
+            ))
+    end
+    for position in extinguished_positions
+        1 <= position <= 12 || throw(BoundsError(1:12, position))
+        allow_already_open_extinguished || chart[position] || throw(ArgumentError(
+            "two-level bridge holding correction requires an active recorded path",
+        ))
+    end
+    changed = false
+    for index in 1:6
+        changed |= _set_full_bridge_device_state!(
+            controlled_valves[index],
+            chart[index] && !(index in extinguished_positions),
+            time_s,
+        )
+        changed |= _set_full_bridge_device_state!(
+            freewheel_diodes[index],
+            chart[index + 6] && !(index + 6 in extinguished_positions),
+            time_s,
+        )
+    end
+    return changed
+end
+
+function _synchronize_two_level_bridge_conduction!(
+    controlled_valves,
+    freewheel_diodes,
+    phase_current_a,
+    time_s;
+    mapped_devices=nothing,
+    excluded_positions=(),
+    enforce_forward_turn_on_guard::Bool=true,
+)
+    length(controlled_valves) == length(freewheel_diodes) == 6 ||
+        throw(DimensionMismatch(
+            "two-level three-phase bridge requires six controlled and six freewheel devices",
+        ))
+    length(phase_current_a) == 3 || throw(DimensionMismatch(
+        "two-level three-phase bridge requires three phase currents",
+    ))
     controlled_target = falses(6)
     diode_target = falses(6)
     tolerance = maximum(
-        valve.holding_current for valve in _three_phase_inverter_devices(runtime)
+        valve.holding_current for valve in (controlled_valves..., freewheel_diodes...)
     )
     for phase in 1:3
         upper = 2 * phase - 1
         lower = 2 * phase
-        current = runtime.load_branches[phase].i_last
-        upper_applied = runtime.controlled_valves[upper].gate_driver.applied_on
-        lower_applied = runtime.controlled_valves[lower].gate_driver.applied_on
+        current = phase_current_a[phase]
+        upper_applied = controlled_valves[upper].gate_driver.applied_on
+        lower_applied = controlled_valves[lower].gate_driver.applied_on
         if upper_applied && current >= -tolerance
             controlled_target[upper] = true
         elseif lower_applied && current <= tolerance
@@ -606,20 +669,73 @@ function _synchronize_three_phase_inverter_conduction!(runtime, time_s)
             controlled_target[lower] = true
         end
     end
+    if enforce_forward_turn_on_guard
+        for (devices, targets) in (
+            (controlled_valves, controlled_target),
+            (freewheel_diodes, diode_target),
+        )
+            for index in eachindex(targets)
+                targets[index] && !devices[index].closed || continue
+                margin = Nonlinear.power_semiconductor_forward_turn_on_residual(devices[index])
+                if margin === nothing
+                    devices[index] isa Nonlinear.MOSFETSwitch || (targets[index] = false)
+                elseif margin < 0.0
+                    targets[index] = false
+                end
+            end
+        end
+    end
+    if mapped_devices !== nothing
+        length(mapped_devices) == 12 || throw(DimensionMismatch(
+            "two-level bridge mapped conduction requires twelve devices",
+        ))
+        for index in 1:6
+            if controlled_target[index] && mapped_devices[index].closed
+                margin = Nonlinear.power_semiconductor_forward_extinction_residual(
+                    mapped_devices[index],
+                )
+                margin !== nothing && margin < 0.0 && (controlled_target[index] = false)
+            end
+            if diode_target[index] && mapped_devices[index + 6].closed
+                margin = Nonlinear.power_semiconductor_forward_extinction_residual(
+                    mapped_devices[index + 6],
+                )
+                margin !== nothing && margin < 0.0 && (diode_target[index] = false)
+            end
+        end
+    end
+    for position in excluded_positions
+        1 <= position <= 12 || throw(BoundsError(1:12, position))
+        if position <= 6
+            controlled_target[position] = false
+        else
+            diode_target[position - 6] = false
+        end
+    end
     changed = false
     for index in 1:6
         changed |= _set_full_bridge_device_state!(
-            runtime.controlled_valves[index],
+            controlled_valves[index],
             controlled_target[index],
             time_s,
         )
         changed |= _set_full_bridge_device_state!(
-            runtime.freewheel_diodes[index],
+            freewheel_diodes[index],
             diode_target[index],
             time_s,
         )
     end
     return changed
+end
+
+function _synchronize_three_phase_inverter_conduction!(runtime, time_s)
+    return _synchronize_two_level_bridge_conduction!(
+        runtime.controlled_valves,
+        runtime.freewheel_diodes,
+        [branch.i_last for branch in runtime.load_branches],
+        time_s;
+        enforce_forward_turn_on_guard=false,
+    )
 end
 
 function _request_three_phase_inverter_gates!(runtime, time_s)

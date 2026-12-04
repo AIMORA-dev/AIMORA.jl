@@ -20,6 +20,8 @@ include("surge_insulation.jl")
 include("portable_emt_snapshots.jl")
 include("converter_systems.jl")
 include("facts_lcc_thyristor_systems.jl")
+include("facts_lcc_vsc_systems.jl")
+include("facts_lcc_hvdc_systems.jl")
 
 @testset "public package isolation" begin
     for module_name in (

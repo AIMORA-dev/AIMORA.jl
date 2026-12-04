@@ -46,6 +46,7 @@ export AbstractNonlinearCurrentDevice,
        nonlinear_device_event_capacitance,
        nonlinear_device_event_current,
        rebase_nonlinear_device_event_derivative!,
+       refresh_nonlinear_device_event_dependents!,
        apply_nonlinear_device_event!,
        classify_numerical_chatter,
        validate_nonlinear_solve_options,
@@ -145,6 +146,14 @@ function prepare_nonlinear_device_step!(
 )
     return nothing
 end
+
+"""Prepare an event-localized companion; unqualified devices keep their normal step guard."""
+prepare_nonlinear_device_event_substep!(
+    device,
+    time_s::Float64,
+    step_s::Float64,
+    companion_method::Symbol,
+) = prepare_nonlinear_device_step!(device, time_s, step_s, companion_method)
 
 """Accept device state only after the coupled network solution has converged; stateless devices use the default no-op."""
 function accept_nonlinear_device_state!(
@@ -296,8 +305,8 @@ function nonlinear_device_event_value_tolerance(
     return tolerance
 end
 
-nonlinear_device_event_capacitance(::AbstractNonlinearCurrentDevice) = nothing
-nonlinear_device_event_current(::AbstractNonlinearCurrentDevice) = nothing
+nonlinear_device_event_capacitance(::Any) = nothing
+nonlinear_device_event_current(::Any) = nothing
 
 """Rebase an accepted device derivative without changing its physical stored state."""
 function rebase_nonlinear_device_event_derivative!(
@@ -309,6 +318,9 @@ function rebase_nonlinear_device_event_derivative!(
     ))
     return nothing
 end
+
+"""Refresh post-event dependent state on a nonlinear device after an accepted localized event."""
+refresh_nonlinear_device_event_dependents!(::Any, ::Float64) = nothing
 
 function _validate_two_terminal_nodes(positive_node::Integer, negative_node::Integer)
     positive = Int(positive_node)
