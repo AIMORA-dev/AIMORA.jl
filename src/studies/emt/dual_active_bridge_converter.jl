@@ -423,8 +423,8 @@ function _dab_stored_energy(runtime)
     _dab_is_detailed(runtime.study) || return leakage_energy
     device_energy = sum(_dab_devices(runtime); init=0.0) do valve
         terminal = Nonlinear.power_semiconductor_terminal_state(valve)
-        extended = Nonlinear.power_semiconductor_extended_state(valve)
-        terminal.snubber_capacitor_energy_j + extended.junction_stored_energy_j
+        terminal.snubber_capacitor_energy_j +
+            Nonlinear._power_semiconductor_junction_stored_energy_j(valve)
     end
     return leakage_energy + device_energy
 end
@@ -449,7 +449,7 @@ end
 function _dab_device_companion_residual(runtime)
     _dab_is_detailed(runtime.study) || return 0.0
     return sum(
-        Nonlinear.power_semiconductor_extended_state(valve).companion_energy_residual_j
+        Nonlinear._power_semiconductor_companion_energy_residual_j(valve)
         for valve in _dab_devices(runtime)
     )
 end
@@ -654,7 +654,6 @@ end
 function _record_dab_sample!(recorder, runtime, sample_index, energy_residual_w)
     study = runtime.study
     network = _dab_linear_network(runtime)
-    primary_state, secondary_state = _dab_bridge_states(runtime)
     primary_dc_voltage = network.v[runtime.primary_dc_positive_node] -
         (runtime.primary_dc_negative_node == 0 ? 0.0 :
          network.v[runtime.primary_dc_negative_node])
@@ -679,25 +678,30 @@ function _record_dab_sample!(recorder, runtime, sample_index, energy_residual_w)
     recorder.leakage_current_a[sample_index] = runtime.leakage_branch.i_last
     controlled = (runtime.primary_controlled..., runtime.secondary_controlled...)
     diodes = (runtime.primary_diodes..., runtime.secondary_diodes...)
-    requested = vcat(primary_state.requested_gate_state,
-        secondary_state.requested_gate_state)
-    applied = vcat(primary_state.applied_gate_state, secondary_state.applied_gate_state)
+    bridge_valves = (runtime.primary_bridge.valves..., runtime.secondary_bridge.valves...)
+    semiconductor_loss_w = 0.0
+    for valve in bridge_valves
+        semiconductor_loss_w += valve.last_semiconductor_loss_w +
+            (valve.snubber === nothing ? 0.0 : valve.snubber.last_resistor_loss_w)
+    end
+    detailed = _dab_is_detailed(study)
     for index in 1:8
-        recorder.requested_gate_state[index, sample_index] = requested[index]
-        recorder.applied_gate_state[index, sample_index] = applied[index]
+        driver = bridge_valves[index].gate_driver
+        recorder.requested_gate_state[index, sample_index] =
+            driver === nothing ? false : driver.commanded_on
+        recorder.applied_gate_state[index, sample_index] =
+            driver === nothing ? false : driver.applied_on
         recorder.controlled_conducting_state[index, sample_index] = controlled[index].closed
         recorder.diode_conducting_state[index, sample_index] = diodes[index].closed
-        if _dab_is_detailed(study)
-            controlled_state = Nonlinear.power_semiconductor_extended_state(controlled[index])
-            diode_state = Nonlinear.power_semiconductor_extended_state(diodes[index])
+        if detailed
             recorder.controlled_junction_temperature_k[index, sample_index] =
-                controlled_state.junction_temperature_k
+                Nonlinear._power_semiconductor_junction_temperature_k(controlled[index])
             recorder.diode_junction_temperature_k[index, sample_index] =
-                diode_state.junction_temperature_k
+                Nonlinear._power_semiconductor_junction_temperature_k(diodes[index])
             recorder.diode_recovered_charge_c[index, sample_index] =
-                diode_state.stored_recovery_charge_c
+                Nonlinear._power_semiconductor_stored_recovery_charge_c(diodes[index])
             recorder.controlled_turn_off_tail_current_a[index, sample_index] =
-                controlled_state.tail_current_a
+                Nonlinear._power_semiconductor_tail_current_a(controlled[index])
         else
             recorder.controlled_junction_temperature_k[index, sample_index] = 0.0
             recorder.diode_junction_temperature_k[index, sample_index] = 0.0
@@ -706,8 +710,7 @@ function _record_dab_sample!(recorder, runtime, sample_index, energy_residual_w)
         end
     end
     recorder.stored_energy_j[sample_index] = _dab_stored_energy(runtime)
-    recorder.semiconductor_loss_w[sample_index] =
-        primary_state.semiconductor_loss_w + secondary_state.semiconductor_loss_w
+    recorder.semiconductor_loss_w[sample_index] = semiconductor_loss_w
     recorder.kcl_residual_a[sample_index] = if _dab_is_detailed(study)
         runtime.last_kcl_residual_a
     else

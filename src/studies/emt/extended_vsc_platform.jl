@@ -324,9 +324,10 @@ function _restore_extended_vsc_runtime!(runtime, checkpoint)
     return runtime
 end
 
-mutable struct ExtendedVSCRuntimeTransaction{R,C}
+mutable struct ExtendedVSCRuntimeTransaction{R,C,T}
     runtime::R
     checkpoint::C
+    restorer::T
     active::Bool
 end
 
@@ -334,7 +335,51 @@ function ExtendedVSCRuntimeTransaction(runtime::ExtendedVSCRuntime)
     return ExtendedVSCRuntimeTransaction(
         runtime,
         _extended_vsc_runtime_checkpoint(runtime),
+        TimestepStateRestorer(),
         false,
+    )
+end
+
+function _capture_extended_vsc_runtime!(
+    checkpoint::ExtendedVSCRuntimeCheckpoint,
+    runtime::ExtendedVSCRuntime,
+    restorer,
+)
+    nonlinear_system = runtime.nonlinear_system
+    timestep_transaction_active(nonlinear_system.transaction) && throw(ArgumentError(
+        "nonlinear network cannot be checkpointed during an active timestep transaction",
+    ))
+    restore_timestep_state!(
+        checkpoint.nonlinear_network.accepted_state,
+        nonlinear_system.accepted_state,
+        restorer,
+    )
+    nonlinear_checkpoint_type = typeof(checkpoint.nonlinear_network)
+    restored_nonlinear = nonlinear_checkpoint_type(
+        checkpoint.nonlinear_network.schema_version,
+        checkpoint.nonlinear_network.accepted_state,
+        nonlinear_system.topology_signature,
+        nonlinear_system.solve_count,
+    )
+    restore_timestep_state!(checkpoint.control_state, runtime.control_state, restorer)
+    restore_timestep_state!(checkpoint.protection, runtime.protection, restorer)
+    resize!(checkpoint.boundary_occurrences, length(runtime.boundary_occurrences))
+    copyto!(checkpoint.boundary_occurrences, runtime.boundary_occurrences)
+    return ExtendedVSCRuntimeCheckpoint(
+        restored_nonlinear,
+        checkpoint.control_state,
+        runtime.dispatched_request,
+        runtime.held_measurement,
+        runtime.held_command,
+        checkpoint.protection,
+        checkpoint.boundary_occurrences,
+        runtime.next_boundary_index,
+        runtime.dispatch_count,
+        runtime.measurement_count,
+        runtime.maximum_nonlinear_kcl_residual_a,
+        runtime.last_nonlinear_kcl_residual_a,
+        runtime.cumulative_energy_residual_j,
+        runtime.cumulative_linear_companion_energy_residual_j,
     )
 end
 
@@ -342,7 +387,11 @@ function _begin_extended_vsc_transaction!(transaction::ExtendedVSCRuntimeTransac
     transaction.active && throw(ArgumentError(
         "extended VSC transaction is already active",
     ))
-    transaction.checkpoint = _extended_vsc_runtime_checkpoint(transaction.runtime)
+    transaction.checkpoint = _capture_extended_vsc_runtime!(
+        transaction.checkpoint,
+        transaction.runtime,
+        transaction.restorer,
+    )
     transaction.active = true
     return transaction
 end
@@ -983,7 +1032,10 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
             initial_measurement,
             current_time,
         )
-        initial_stored_energy_j = _extended_vsc_stored_energy(runtime)
+        initial_stored_energy_j = _extended_vsc_stored_energy(
+            runtime,
+            initial_accounting.bridge,
+        )
         initial_companion_energy_residual_j =
             initial_accounting.bridge.companion_energy_residual_j
         initial_linear_companion = _extended_vsc_linear_companion_accounting(runtime)
@@ -1017,7 +1069,10 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
             final_measurement,
             segment_endpoint,
         )
-        final_stored_energy_j = _extended_vsc_stored_energy(runtime)
+        final_stored_energy_j = _extended_vsc_stored_energy(
+            runtime,
+            final_accounting.bridge,
+        )
         final_linear_companion = _extended_vsc_linear_companion_accounting(runtime)
         linear_companion_energy_residual_j = 0.5 * segment_step * (
             initial_linear_companion.capacitor_power_w +
@@ -1056,7 +1111,15 @@ function _extended_vsc_bridge_state(runtime)
     )
 end
 
-function _extended_vsc_stored_energy(runtime)
+function _extended_vsc_bridge_energy(runtime)
+    return Nonlinear._power_semiconductor_bridge_energy_accounting(
+        runtime.bridge_topology,
+        _extended_vsc_linear_system(runtime).v,
+        runtime.parameters.timestep_s,
+    )
+end
+
+function _extended_vsc_stored_energy(runtime, bridge=_extended_vsc_bridge_energy(runtime))
     p = runtime.parameters
     system = _extended_vsc_linear_system(runtime)
     layout = runtime.layout
@@ -1072,7 +1135,7 @@ function _extended_vsc_stored_energy(runtime)
     end)
     runtime.neutral_filter === nothing ||
         (energy += 0.5 * runtime.neutral_filter.l * runtime.neutral_filter.i_last^2)
-    return energy + _extended_vsc_bridge_state(runtime).stored_energy_j
+    return energy + bridge.stored_energy_j
 end
 
 function _extended_vsc_linear_companion_accounting(runtime)
@@ -1158,7 +1221,7 @@ function _extended_vsc_power(runtime, measurement, time_s)
         voltage = system.v[grounding.a]
         filter_loss += grounding.g * voltage^2
     end
-    bridge = _extended_vsc_bridge_state(runtime)
+    bridge = _extended_vsc_bridge_energy(runtime)
     return (
         external_power_w=external_power,
         dissipated_power_w=source_loss + filter_loss + bridge.semiconductor_loss_w +
@@ -1201,7 +1264,7 @@ function _record_extended_vsc_sample!(recorder, runtime, time_s)
     recorder.controller_frequency_hz[sample] = command.frequency_hz
     recorder.operating_mode[sample] = command.mode
     recorder.request_disposition[sample] = command.request_disposition
-    recorder.stored_energy_j[sample] = _extended_vsc_stored_energy(runtime)
+    recorder.stored_energy_j[sample] = _extended_vsc_stored_energy(runtime, accounting.bridge)
     recorder.dissipated_power_w[sample] = accounting.dissipated_power_w
     recorder.external_power_w[sample] = accounting.external_power_w
     recorder.companion_energy_residual_j[sample] =
