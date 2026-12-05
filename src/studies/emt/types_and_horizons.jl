@@ -71,15 +71,19 @@ using ..Lines: distributed_transposed_line_modal_timestep_update!,
                LineStepResponseExponentialFitResult,
                line_step_response_exponential_fit,
                pole_residue_transfer_value
+using ..FACTSLCCSystems
+using ..TransformerApparatus
 using ..Nodal
 using ..NonlinearNetwork: NonlinearChatterDecision,
                           NonlinearNetworkScales,
                           NonlinearSolveDiagnostics,
+                          NonlinearSolveFailure,
                           NonlinearSolveOptions
 using ..NonlinearNodal: NonlinearNodalSystem,
                         advance_nonlinear_step!,
                         nonlinear_nodal_checkpoint,
                         nonlinear_linear_system,
+                        replace_nonlinear_linear_elements!,
                         restore_nonlinear_nodal_checkpoint!,
                         solve_nonlinear_algebraic_state!
 using ..Sources: AnalyticSourceSignal,
