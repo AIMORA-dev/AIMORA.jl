@@ -628,6 +628,12 @@ function _complete_two_level_bridge_conduction_chart!(
     return changed
 end
 
+@inline function _power_semiconductor_nonchannel_current_a(device)
+    active_channel_a = (device.closed ? device.last_forward_current_a : 0.0) -
+        (device.reverse_diode_conducting ? device.last_reverse_diode_current_a : 0.0)
+    return device.last_current - active_channel_a
+end
+
 function _synchronize_two_level_bridge_conduction!(
     controlled_valves,
     freewheel_diodes,
@@ -644,6 +650,10 @@ function _synchronize_two_level_bridge_conduction!(
     length(phase_current_a) == 3 || throw(DimensionMismatch(
         "two-level three-phase bridge requires three phase currents",
     ))
+    mapped_devices === nothing || length(mapped_devices) == 12 ||
+        throw(DimensionMismatch(
+            "two-level bridge mapped conduction requires twelve devices",
+        ))
     controlled_target = falses(6)
     diode_target = falses(6)
     tolerance = maximum(
@@ -652,7 +662,26 @@ function _synchronize_two_level_bridge_conduction!(
     for phase in 1:3
         upper = 2 * phase - 1
         lower = 2 * phase
-        current = phase_current_a[phase]
+        current = if enforce_forward_turn_on_guard
+            uc, lc, ud, ld = mapped_devices === nothing ? (
+                controlled_valves[upper],
+                controlled_valves[lower],
+                freewheel_diodes[upper],
+                freewheel_diodes[lower],
+            ) : (
+                mapped_devices[upper],
+                mapped_devices[lower],
+                mapped_devices[upper + 6],
+                mapped_devices[lower + 6],
+            )
+            phase_current_a[phase] -
+                _power_semiconductor_nonchannel_current_a(uc) +
+                _power_semiconductor_nonchannel_current_a(ud) +
+                _power_semiconductor_nonchannel_current_a(lc) -
+                _power_semiconductor_nonchannel_current_a(ld)
+        else
+            phase_current_a[phase]
+        end
         upper_applied = controlled_valves[upper].gate_driver.applied_on
         lower_applied = controlled_valves[lower].gate_driver.applied_on
         if upper_applied && current >= -tolerance
@@ -686,9 +715,6 @@ function _synchronize_two_level_bridge_conduction!(
         end
     end
     if mapped_devices !== nothing
-        length(mapped_devices) == 12 || throw(DimensionMismatch(
-            "two-level bridge mapped conduction requires twelve devices",
-        ))
         for index in 1:6
             if controlled_target[index] && mapped_devices[index].closed
                 margin = Nonlinear.power_semiconductor_forward_extinction_residual(

@@ -718,6 +718,42 @@ if AIMORA.solver_available()
         @test restarted_trace.controlled_conducting_state == trace.controlled_conducting_state
         @test restarted_trace.diode_conducting_state == trace.diode_conducting_state
 
+        # Islanding-to-reconnection conduction chronology and atomic boundary selection
+        chronology = AIMORA.prepare_facts_lcc_system(study)
+        emt_mod = AIMORA.EMTStudy
+        spurious_valve_resets = 0
+        for step_idx in 1:161
+            rt_c = chronology.runtime
+            devs_c = emt_mod._statcom_devices(rt_c)
+            in_closed = ntuple(i -> devs_c[i].closed, 6)
+            in_tr = ntuple(i -> devs_c[i].last_transition_time_s, 6)
+            t_left = rt_c.time_s
+            AIMORA.advance_facts_lcc_system!(chronology, 1)
+            for i in 1:6
+                if in_closed[i] && devs_c[i].closed &&
+                   devs_c[i].last_transition_time_s == t_left && in_tr[i] < t_left
+                    spurious_valve_resets += 1
+                end
+            end
+            if step_idx in (159, 160)
+                @test devs_c[6].closed
+                @test devs_c[6].last_forward_current_a > 0.0
+                @test !devs_c[12].closed
+                @test devs_c[12].last_forward_current_a == 0.0
+            elseif step_idx == 161
+                @test !devs_c[6].closed
+                @test devs_c[6].last_transition_time_s ≈ 0.8e-3 atol=1.0e-12
+                @test devs_c[12].closed
+                @test devs_c[12].last_transition_time_s > 0.8e-3
+                @test devs_c[12].last_forward_current_a > 0.0
+            end
+        end
+        @test spurious_valve_resets == 0
+        @test any(
+            b -> b.name === :grid_reconnects && isapprox(b.time_s, 0.8e-3; atol=1.0e-12),
+            chronology.runtime.boundary_occurrences,
+        )
+
         # Typed event commands (reactive reference step, block, deblock)
         event_trace = AIMORA.execute_facts_lcc_system!(AIMORA.prepare_facts_lcc_system(
             _vsc_facts_test_statcom_study(; with_events=true),

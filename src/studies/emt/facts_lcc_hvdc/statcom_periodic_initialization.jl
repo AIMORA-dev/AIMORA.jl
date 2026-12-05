@@ -595,6 +595,25 @@ function _statcom_pack_elec_ctrl_vector(integrator::STATCOMIntegrator)
             push!(x, r.derivative_state, r.integral_state)
         end
     end
+    hm = rt.held_measurement
+    hc = rt.held_command
+    append!(x, collect(hm.phase_voltage_v))
+    append!(x, collect(hm.converter_current_a))
+    append!(x, collect(hm.grid_current_a))
+    append!(x, collect(hm.filter_voltage_v))
+    push!(x, hm.neutral_current_a, hm.dc_link_voltage_v)
+    append!(x, collect(hc.phase_current_reference_a))
+    hc_ang = atan(sin(hc.angle_rad), cos(hc.angle_rad))
+    push!(
+        x,
+        hc_ang,
+        hc.frequency_hz,
+        hc.active_power_w,
+        hc.reactive_power_var,
+        hc.positive_sequence_voltage_v,
+        hc.negative_sequence_voltage_v,
+        hc.zero_sequence_voltage_v,
+    )
     return x
 end
 
@@ -687,16 +706,82 @@ function _statcom_unpack_elec_ctrl_vector!(integrator::STATCOMIntegrator, x::Vec
             idx += 2
         end
     end
+    hm = rt.held_measurement
+    hm_pv = (x[idx], x[idx + 1], x[idx + 2]); idx += 3
+    hm_cc = (x[idx], x[idx + 1], x[idx + 2]); idx += 3
+    hm_gc = (x[idx], x[idx + 1], x[idx + 2]); idx += 3
+    hm_fv = (x[idx], x[idx + 1], x[idx + 2]); idx += 3
+    hm_nc = x[idx]; hm_vdc = max(1.0, x[idx + 1]); idx += 2
+    hm_time = rt.time_s - rt.parameters.controller.control_period_s
+    rt.held_measurement = typeof(hm)(hm_pv, hm_cc, hm_gc, hm_fv, hm_nc, hm_vdc, hm_time)
+
     cmd = rt.held_command
+    cmd_iref = (x[idx], x[idx + 1], x[idx + 2]); idx += 3
+    cmd_ang = mod(x[idx], 2pi)
+    cmd_freq = x[idx + 1]
+    cmd_p = x[idx + 2]
+    cmd_q = x[idx + 3]
+    cmd_vp = max(0.0, x[idx + 4])
+    cmd_vn = max(0.0, x[idx + 5])
+    cmd_vz = max(0.0, x[idx + 6])
     new_cmd = typeof(cmd)(
         cmd.controller_family, cmd.wire_form, hd, hp,
-        cmd.phase_current_reference_a, cs.angle_rad, cs.frequency_rad_per_s / (2pi),
-        cmd.active_power_w, cmd.reactive_power_var, cmd.positive_sequence_voltage_v,
-        cmd.negative_sequence_voltage_v, cmd.zero_sequence_voltage_v,
+        cmd_iref, cmd_ang, cmd_freq,
+        cmd_p, cmd_q, cmd_vp, cmd_vn, cmd_vz,
         cmd.sequence_extractor_settled, cmd.limited, cmd.mode, cmd.request_disposition,
     )
     rt.held_command = new_cmd
     integrator.controller_task.held_output = new_cmd
+    return integrator
+end
+
+function _statcom_pin_periodic_pi_integrals!(
+    integrator::STATCOMIntegrator,
+    target_direct_v::Float64,
+    target_quadrature_v::Float64,
+)
+    rt = integrator.runtime
+    cs = rt.control_state
+    p = rt.parameters
+    dId = target_direct_v - cs.direct_current_integral_v
+    dIq = target_quadrature_v - cs.quadrature_current_integral_v
+    cs.direct_current_integral_v = target_direct_v
+    cs.quadrature_current_integral_v = target_quadrature_v
+    if abs(dId) > 0.0 || abs(dIq) > 0.0
+        hm = rt.held_measurement
+        hc = rt.held_command
+        dv_abc = SwitchDetailedVSC.inverse_clarke_transform(
+            SwitchDetailedVSC.inverse_park_transform(
+                SwitchDetailedVSC.SynchronousReferenceFrame(dId, dIq, 0.0),
+                hc.angle_rad,
+            ),
+        )
+        new_vref3 = (
+            hc.pole_voltage_reference_v[1] + dv_abc[1],
+            hc.pole_voltage_reference_v[2] + dv_abc[2],
+            hc.pole_voltage_reference_v[3] + dv_abc[3],
+        )
+        new_duties = SwitchDetailedVSC.extended_vsc_modulation_duties(
+            new_vref3,
+            0.0,
+            hm.dc_link_voltage_v,
+            p.wire_form;
+            minimum_duty=p.minimum_duty,
+            maximum_duty=p.maximum_duty,
+        )
+        new_vref4 = (new_vref3..., 0.0)
+        cs.held_pole_voltage_reference_v = new_vref4
+        cs.held_duties = new_duties
+        new_cmd = typeof(hc)(
+            hc.controller_family, hc.wire_form, new_duties, new_vref4,
+            hc.phase_current_reference_a, hc.angle_rad, hc.frequency_hz,
+            hc.active_power_w, hc.reactive_power_var, hc.positive_sequence_voltage_v,
+            hc.negative_sequence_voltage_v, hc.zero_sequence_voltage_v,
+            hc.sequence_extractor_settled, hc.limited, hc.mode, hc.request_disposition,
+        )
+        rt.held_command = new_cmd
+        integrator.controller_task.held_output = new_cmd
+    end
     return integrator
 end
 
@@ -1071,11 +1156,226 @@ function _statcom_transfer_periodic_state_to_study(
     return target
 end
 
-"""Initialize a switching-detailed STATCOM onto its energized periodic steady state
-using the exact sampled-PWM period map, multi-stage Cauer thermal Floquet closure,
-and slow-mode coupled Anderson acceleration.
-"""
-function prepare_switching_detailed_statcom(
+function _statcom_polish_fixed_chamber_orbit!(
+    initial_cand::STATCOMIntegrator,
+    initial_out::STATCOMIntegrator,
+    initial_ticks,
+    u_star::Tuple{Float64,Float64},
+    remaining_iterations::Int,
+    period_ticks::Int,
+    period_s::Float64,
+    carrier_ticks::Int,
+    props_period,
+    group_of_device::Vector{Int},
+    scales::Vector{Float64},
+    policy::FACTSLCCSystems.FACTSLCCPeriodicInitializationPolicy;
+    initial_maps_used::Int=0,
+    initial_iterations_used::Int=0,
+    initial_max_kcl_a::Float64=0.0,
+    initial_best_start::STATCOMIntegrator=initial_cand,
+    initial_best_stop::STATCOMIntegrator=initial_out,
+    initial_best_flips::Int=0,
+    initial_best_abs_residual::Float64=Inf,
+    initial_best_scaled_residual::Float64=Inf,
+    initial_best_iteration::Int=initial_iterations_used,
+)
+    T_seed = _statcom_pack_thermal(initial_cand.runtime)
+    T_out0 = _statcom_pack_thermal(initial_out.runtime)
+    T_target0 = policy.thermal_anderson_acceleration ?
+        _statcom_cauer_exact_closure(T_seed, T_out0, props_period, group_of_device) :
+        T_out0
+    T_flat_cur = clamp.(_statcom_flatten_thermal(T_target0), 290.0, 450.0)
+
+    out_proj0 = deepcopy(initial_out)
+    _statcom_pin_periodic_pi_integrals!(out_proj0, u_star[1], u_star[2])
+    x_cur = _statcom_pack_elec_ctrl_vector(out_proj0)
+    seq_cur = _statcom_pack_sequence_vec(out_proj0.runtime.control_state.sequence)
+    chamber_scales = max.(abs.(x_cur), 1.0e-3)
+    template = deepcopy(out_proj0)
+    ticks_prev = initial_ticks
+
+    F_w_hist = Vector{Vector{Float64}}()
+    G_w_hist = Vector{Vector{Float64}}()
+    S_w_hist = Vector{Vector{Float64}}()
+
+    converged = false
+    maps_used = initial_maps_used
+    iterations_used = initial_iterations_used
+    max_kcl_a = initial_max_kcl_a
+    last_abs_residual = initial_best_abs_residual
+    last_scaled_residual = initial_best_scaled_residual
+    last_flips = initial_best_flips
+    converged_state = initial_out
+    best_start = initial_best_start
+    best_stop = initial_best_stop
+    best_flips = initial_best_flips
+    best_abs_residual = initial_best_abs_residual
+    best_scaled_residual = initial_best_scaled_residual
+    best_iteration = initial_best_iteration
+
+    for sub_iter in 1:remaining_iterations
+        iterations_used = initial_iterations_used + sub_iter
+        cand = deepcopy(template)
+        _statcom_unpack_elec_ctrl_vector!(cand, x_cur)
+        _statcom_unpack_sequence_vec!(cand.runtime.control_state.sequence, seq_cur)
+        T_in = _statcom_unflatten_thermal(T_flat_cur, T_seed)
+        _statcom_unpack_thermal!(cand.runtime, T_in)
+        _statcom_pin_periodic_pi_integrals!(cand, u_star[1], u_star[2])
+
+        out, ticks_out, kcl_it = _statcom_eval_exact_pwm_period(cand, period_ticks, period_s, carrier_ticks)
+        maps_used += 1
+        max_kcl_a = max(max_kcl_a, kcl_it)
+        flips = ticks_prev === nothing ? typemax(Int) :
+            sum(sum(ticks_prev[c][l] != ticks_out[c][l] for l in 1:3) for c in eachindex(ticks_out))
+        last_flips = flips
+
+        x_in_nat = _statcom_pack_elec_ctrl_vector(cand)
+        x_next = _statcom_pack_elec_ctrl_vector(out)
+        seq_next = _statcom_pack_sequence_vec(out.runtime.control_state.sequence)
+        T_out = _statcom_pack_thermal(out.runtime)
+        T_flat_out = _statcom_flatten_thermal(T_out)
+        T_target = policy.thermal_anderson_acceleration ?
+            _statcom_cauer_exact_closure(T_in, T_out, props_period, group_of_device) :
+            T_out
+        T_flat_target = _statcom_flatten_thermal(T_target)
+
+        f_elec = x_next .- x_in_nat
+        elec_abs = maximum(abs, f_elec)
+        elec_scaled = maximum(abs.(f_elec ./ scales))
+        th_abs = maximum(abs, T_flat_out .- T_flat_cur)
+        th_scaled = maximum(abs.((T_flat_out .- T_flat_cur) ./ max.(abs.(T_flat_cur), 1.0)))
+        last_abs_residual = max(elec_abs, th_abs)
+        last_scaled_residual = max(elec_scaled, th_scaled)
+        converged_state = out
+
+        better_candidate = (flips == 0 && best_flips > 0) ||
+            ((flips == 0) == (best_flips == 0) && last_abs_residual < best_abs_residual)
+        if better_candidate
+            best_start = deepcopy(cand)
+            best_stop = deepcopy(out)
+            best_flips = flips
+            best_abs_residual = last_abs_residual
+            best_scaled_residual = last_scaled_residual
+            best_iteration = iterations_used
+        end
+
+        if last_abs_residual <= policy.absolute_state_tolerance &&
+           last_scaled_residual <= policy.relative_state_tolerance &&
+           flips == 0
+            polish, ticks_pol, kcl_pol = _statcom_eval_exact_pwm_period(out, period_ticks, period_s, carrier_ticks)
+            maps_used += 1
+            max_kcl_a = max(max_kcl_a, kcl_pol)
+            pol_flips = sum(sum(ticks_out[c][l] != ticks_pol[c][l] for l in 1:3) for c in eachindex(ticks_pol))
+            x_pol = _statcom_pack_elec_ctrl_vector(polish)
+            T_pol = _statcom_flatten_thermal(_statcom_pack_thermal(polish.runtime))
+            pol_abs = max(maximum(abs, x_pol .- x_next), maximum(abs, T_pol .- T_flat_out))
+            pol_scaled = max(
+                maximum(abs.((x_pol .- x_next) ./ scales)),
+                maximum(abs.((T_pol .- T_flat_out) ./ max.(abs.(T_flat_out), 1.0))),
+            )
+            if pol_flips == 0 &&
+               pol_abs <= policy.absolute_state_tolerance &&
+               pol_scaled <= policy.relative_state_tolerance
+                last_abs_residual = pol_abs
+                last_scaled_residual = pol_scaled
+                converged_state = polish
+                best_start = deepcopy(out)
+                best_stop = deepcopy(polish)
+                best_flips = 0
+                best_abs_residual = pol_abs
+                best_scaled_residual = pol_scaled
+                best_iteration = iterations_used
+                converged = true
+                break
+            end
+        end
+
+        out_proj = deepcopy(out)
+        _statcom_pin_periodic_pi_integrals!(out_proj, u_star[1], u_star[2])
+        x_in_pinned = _statcom_pack_elec_ctrl_vector(cand)
+        x_next_pinned = _statcom_pack_elec_ctrl_vector(out_proj)
+        f_w = (x_next_pinned .- x_in_pinned) ./ chamber_scales
+        template = deepcopy(out_proj)
+        ticks_prev = ticks_out
+        T_flat_cur = clamp.(T_flat_target, 290.0, 450.0)
+
+        if flips > 0 || !policy.slow_state_anderson_acceleration
+            empty!(F_w_hist)
+            empty!(G_w_hist)
+            empty!(S_w_hist)
+            x_cur = x_next_pinned
+            seq_cur = seq_next
+            continue
+        end
+
+        push!(F_w_hist, f_w)
+        push!(G_w_hist, copy(x_next_pinned))
+        push!(S_w_hist, copy(seq_next))
+        if length(F_w_hist) > 3
+            popfirst!(F_w_hist)
+            popfirst!(G_w_hist)
+            popfirst!(S_w_hist)
+        end
+        m_w = length(F_w_hist) - 1
+        if m_w == 0
+            x_cur = x_next_pinned
+            seq_cur = seq_next
+        else
+            dFw = hcat([F_w_hist[j + 1] .- F_w_hist[j] for j in 1:m_w]...)
+            dGw = hcat([G_w_hist[j + 1] .- G_w_hist[j] for j in 1:m_w]...)
+            dSw = hcat([S_w_hist[j + 1] .- S_w_hist[j] for j in 1:m_w]...)
+            col_norms_w = [max(norm(dFw[:, j]), 1.0e-30) for j in 1:m_w]
+            dFws = dFw ./ col_norms_w'
+            Fw_svd = svd(dFws)
+            smax_w = isempty(Fw_svd.S) ? 0.0 : Fw_svd.S[1]
+            reg_w = m_w == 1 ? 0.0 : 5.0e-3 * smax_w
+            gamma_ws = zeros(m_w)
+            for j in eachindex(Fw_svd.S)
+                s = Fw_svd.S[j]
+                if s > 1.0e-11 * smax_w
+                    w = s / (s^2 + reg_w^2)
+                    gamma_ws .+= (dot(Fw_svd.U[:, j], f_w) * w) .* Fw_svd.Vt[j, :]
+                end
+            end
+            gamma_w = gamma_ws ./ col_norms_w
+            x_cand = x_next_pinned .- dGw * gamma_w
+            if norm((x_cand .- x_in_pinned) ./ chamber_scales) > 8.0 * norm(f_w) || !all(isfinite, x_cand)
+                x_cur = x_next_pinned
+                seq_cur = seq_next
+            else
+                beta_w = m_w == 1 ? 1.0 : 0.6
+                x_cur = (1.0 - beta_w) .* x_next_pinned .+ beta_w .* x_cand
+                seq_cand = seq_next .- dSw * gamma_w
+                seq_cur = (1.0 - beta_w) .* seq_next .+ beta_w .* seq_cand
+            end
+        end
+    end
+
+    state_dim = length(x_cur) + length(T_flat_cur) + length(seq_cur)
+    return (
+        converged=converged,
+        iterations_used=iterations_used,
+        maps_used=maps_used,
+        period_s=period_s,
+        period_ticks=period_ticks,
+        carrier_ticks=carrier_ticks,
+        max_kcl_a=max_kcl_a,
+        last_abs_residual=last_abs_residual,
+        last_scaled_residual=last_scaled_residual,
+        last_flips=last_flips,
+        converged_state=converged_state,
+        best_start=best_start,
+        best_stop=best_stop,
+        best_flips=best_flips,
+        best_abs_residual=best_abs_residual,
+        best_scaled_residual=best_scaled_residual,
+        best_iteration=best_iteration,
+        pinned_pi_integrals_v=u_star,
+        state_dim=state_dim,
+    )
+end
+
+function _statcom_solve_clean_periodic_orbit(
     study::FACTSLCCSystems.SwitchingDetailedSTATCOMStudy,
     policy::FACTSLCCSystems.FACTSLCCPeriodicInitializationPolicy,
 )
@@ -1104,6 +1404,7 @@ function prepare_switching_detailed_statcom(
     T_seed = _statcom_pack_thermal(seed.runtime)
 
     cur, ticks_prev, max_kcl_a = _statcom_eval_exact_pwm_period(seed, period_ticks, period_s, carrier_ticks)
+    maps_used = 1
     T_after1 = _statcom_pack_thermal(cur.runtime)
     T_star = policy.thermal_anderson_acceleration ?
         _statcom_cauer_exact_closure(T_seed, T_after1, props_period, group_of_device) :
@@ -1119,13 +1420,23 @@ function prepare_switching_detailed_statcom(
     S_hist = Vector{Vector{Float64}}()
     aa_depth = policy.slow_state_anderson_acceleration ? 8 : 0
     nx = length(x_cur)
+    u_star = (
+        cur.runtime.control_state.direct_current_integral_v,
+        cur.runtime.control_state.quadrature_current_integral_v,
+    )
 
     converged = false
     iterations_used = 0
     last_abs_residual = Inf
     last_scaled_residual = Inf
-    last_flips = 0
+    last_flips = typemax(Int)
     converged_state = cur
+    best_start = seed
+    best_stop = cur
+    best_flips = typemax(Int)
+    best_abs_residual = Inf
+    best_scaled_residual = Inf
+    best_iteration = 0
 
     for iter in 1:policy.maximum_iterations
         iterations_used = iter
@@ -1136,10 +1447,12 @@ function prepare_switching_detailed_statcom(
         _statcom_unpack_thermal!(cand.runtime, T_in)
 
         out, ticks_out, kcl_it = _statcom_eval_exact_pwm_period(cand, period_ticks, period_s, carrier_ticks)
+        maps_used += 1
         max_kcl_a = max(max_kcl_a, kcl_it)
         flips = sum(sum(ticks_prev[c][l] != ticks_out[c][l] for l in 1:3) for c in eachindex(ticks_out))
         last_flips = flips
 
+        x_in_nat = _statcom_pack_elec_ctrl_vector(cand)
         x_next = _statcom_pack_elec_ctrl_vector(out)
         seq_next = _statcom_pack_sequence_vec(out.runtime.control_state.sequence)
         T_out = _statcom_pack_thermal(out.runtime)
@@ -1149,7 +1462,7 @@ function prepare_switching_detailed_statcom(
             T_out
         T_flat_target = _statcom_flatten_thermal(T_target)
 
-        f_elec = x_next .- x_cur
+        f_elec = x_next .- x_in_nat
         elec_abs = maximum(abs, f_elec)
         elec_scaled = maximum(abs.(f_elec ./ scales))
         th_abs = maximum(abs, T_flat_out .- T_flat_cur)
@@ -1158,11 +1471,22 @@ function prepare_switching_detailed_statcom(
         last_scaled_residual = max(elec_scaled, th_scaled)
         converged_state = out
 
+        better_candidate = (flips == 0 && best_flips > 0) ||
+            ((flips == 0) == (best_flips == 0) && last_abs_residual < best_abs_residual)
+        if better_candidate
+            best_start = deepcopy(cand)
+            best_stop = deepcopy(out)
+            best_flips = flips
+            best_abs_residual = last_abs_residual
+            best_scaled_residual = last_scaled_residual
+            best_iteration = iter
+        end
+
         if last_abs_residual <= policy.absolute_state_tolerance &&
            last_scaled_residual <= policy.relative_state_tolerance &&
            flips == 0
-            # Verify pure natural continuation on the exact original map
             polish, ticks_pol, kcl_pol = _statcom_eval_exact_pwm_period(out, period_ticks, period_s, carrier_ticks)
+            maps_used += 1
             max_kcl_a = max(max_kcl_a, kcl_pol)
             pol_flips = sum(sum(ticks_out[c][l] != ticks_pol[c][l] for l in 1:3) for c in eachindex(ticks_pol))
             x_pol = _statcom_pack_elec_ctrl_vector(polish)
@@ -1178,9 +1502,45 @@ function prepare_switching_detailed_statcom(
                 last_abs_residual = pol_abs
                 last_scaled_residual = pol_scaled
                 converged_state = polish
+                best_start = deepcopy(out)
+                best_stop = deepcopy(polish)
+                best_flips = 0
+                best_abs_residual = pol_abs
+                best_scaled_residual = pol_scaled
+                best_iteration = iter
                 converged = true
                 break
             end
+        end
+
+        if flips == 0 && aa_depth > 0 && iter < policy.maximum_iterations
+            u_star = (
+                cand.runtime.control_state.direct_current_integral_v,
+                cand.runtime.control_state.quadrature_current_integral_v,
+            )
+            return _statcom_polish_fixed_chamber_orbit!(
+                cand,
+                out,
+                ticks_out,
+                u_star,
+                policy.maximum_iterations - iter,
+                period_ticks,
+                period_s,
+                carrier_ticks,
+                props_period,
+                group_of_device,
+                scales,
+                policy;
+                initial_maps_used=maps_used,
+                initial_iterations_used=iter,
+                initial_max_kcl_a=max_kcl_a,
+                initial_best_start=best_start,
+                initial_best_stop=best_stop,
+                initial_best_flips=best_flips,
+                initial_best_abs_residual=best_abs_residual,
+                initial_best_scaled_residual=best_scaled_residual,
+                initial_best_iteration=best_iteration,
+            )
         end
 
         template = deepcopy(out)
@@ -1246,9 +1606,47 @@ function prepare_switching_detailed_statcom(
         end
     end
 
-    converged || throw(ArgumentError(
-        "STATCOM periodic initialization did not converge within $(policy.maximum_iterations) iterations on the exact sampled-PWM map (abs=$(last_abs_residual), scaled=$(last_scaled_residual), pwm_edge_flips=$(last_flips))",
+    state_dim = length(x_cur) + length(T_flat_cur) + length(seq_cur)
+    return (
+        converged=converged,
+        iterations_used=iterations_used,
+        maps_used=maps_used,
+        period_s=period_s,
+        period_ticks=period_ticks,
+        carrier_ticks=carrier_ticks,
+        max_kcl_a=max_kcl_a,
+        last_abs_residual=last_abs_residual,
+        last_scaled_residual=last_scaled_residual,
+        last_flips=last_flips,
+        converged_state=converged_state,
+        best_start=best_start,
+        best_stop=best_stop,
+        best_flips=best_flips,
+        best_abs_residual=best_abs_residual,
+        best_scaled_residual=best_scaled_residual,
+        best_iteration=best_iteration,
+        pinned_pi_integrals_v=u_star,
+        state_dim=state_dim,
+    )
+end
+
+"""Initialize a switching-detailed STATCOM onto its energized periodic steady state
+using the exact sampled-PWM period map, multi-stage Cauer thermal Floquet closure,
+and slow-mode coupled Anderson acceleration with mode-closed fixed-chamber polish.
+"""
+function prepare_switching_detailed_statcom(
+    study::FACTSLCCSystems.SwitchingDetailedSTATCOMStudy,
+    policy::FACTSLCCSystems.FACTSLCCPeriodicInitializationPolicy,
+)
+    orbit = _statcom_solve_clean_periodic_orbit(study, policy)
+    orbit.converged || throw(ArgumentError(
+        "STATCOM periodic initialization did not converge within $(policy.maximum_iterations) iterations on the exact sampled-PWM map (abs=$(orbit.last_abs_residual), scaled=$(orbit.last_scaled_residual), pwm_edge_flips=$(orbit.last_flips), best_scaled=$(orbit.best_scaled_residual), best_flips=$(orbit.best_flips))",
     ))
+
+    converged_state = orbit.converged_state
+    period_s = orbit.period_s
+    period_ticks = orbit.period_ticks
+    carrier_ticks = orbit.carrier_ticks
 
     # Independent first-step phase discontinuity probe on the converged orbit
     probe_a = deepcopy(converged_state)
@@ -1269,7 +1667,6 @@ function prepare_switching_detailed_statcom(
 
     seeded = _statcom_transfer_periodic_state_to_study(converged_state, study)
     inventory = _statcom_periodic_state_inventory(seeded.runtime)
-    state_dim = length(x_cur) + length(T_flat_cur) + length(seq_cur)
     state_sig = bytes2hex(sha256(join((
         study.specification.signature_sha256,
         repr(period_s),
@@ -1281,15 +1678,16 @@ function prepare_switching_detailed_statcom(
         :converged,
         :periodic_anderson_cauer_exact_pwm,
         period_s,
-        iterations_used,
-        state_dim,
-        last_abs_residual,
-        last_scaled_residual,
+        orbit.iterations_used,
+        orbit.state_dim,
+        orbit.last_abs_residual,
+        orbit.last_scaled_residual,
         first_step_disc,
-        max_kcl_a,
+        orbit.max_kcl_a,
         inventory,
         state_sig,
         String[],
     )
     return seeded
 end
+

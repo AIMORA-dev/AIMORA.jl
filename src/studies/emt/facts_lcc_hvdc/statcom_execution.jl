@@ -871,13 +871,11 @@ end
 _statcom_topology_transition_counts(runtime) =
     getfield.(_statcom_devices(runtime), :topology_transition_count)
 
-function _statcom_apply_forward_guard_chart!(
-    runtime,
+function _statcom_select_forward_guard_chart!(
+    target_chart::AbstractVector{Bool},
+    devices,
     positions,
-    time_s,
 )
-    devices = _statcom_devices(runtime)
-    changed = false
     for position in positions
         1 <= position <= length(devices) || throw(BoundsError(devices, position))
     end
@@ -905,14 +903,26 @@ function _statcom_apply_forward_guard_chart!(
         end
         upper = 2 * phase - 1
         for other in (upper, upper + 1, upper + 6, upper + 7)
-            changed |= _set_full_bridge_device_state!(
-                devices[other],
-                other == selected,
-                time_s,
-            )
+            target_chart[other] = (other == selected)
         end
     end
-    return changed
+    return target_chart
+end
+
+function _statcom_apply_forward_guard_chart!(
+    runtime,
+    positions,
+    time_s,
+)
+    devices = _statcom_devices(runtime)
+    target_chart = Bool[device.closed for device in devices]
+    _statcom_select_forward_guard_chart!(target_chart, devices, positions)
+    return _complete_two_level_bridge_conduction_chart!(
+        runtime.controlled_valves,
+        runtime.freewheel_diodes,
+        target_chart,
+        time_s,
+    )
 end
 
 function _statcom_check_forward_conduction_chart!(
@@ -982,7 +992,7 @@ function _statcom_apply_boundary_conduction_chart!(
     correction_hint=nothing,
     mapped_devices=nothing,
 )
-    changed = _statcom_apply_conduction_phase!(runtime, boundary_time_s) do
+    return _statcom_apply_conduction_phase!(runtime, boundary_time_s) do
         if correction_hint === nothing
             _synchronize_two_level_bridge_conduction!(
                 runtime.controlled_valves,
@@ -992,25 +1002,37 @@ function _statcom_apply_boundary_conduction_chart!(
                 mapped_devices,
             )
         else
+            for position in correction_hint.negative_holding_positions
+                1 <= position <= 12 || throw(BoundsError(1:12, position))
+                correction_hint.rejected_chart[position] || throw(ArgumentError(
+                    "two-level bridge holding correction requires an active recorded path",
+                ))
+            end
+            excluded = hasproperty(correction_hint, :excluded_positions) ?
+                correction_hint.excluded_positions : ()
+            target_chart = Bool[
+                correction_hint.rejected_chart[i] &&
+                !(i in correction_hint.negative_holding_positions) &&
+                !(i in excluded)
+                for i in 1:12
+            ]
+            _statcom_select_forward_guard_chart!(
+                target_chart,
+                _statcom_devices(runtime),
+                correction_hint.positive_open_positions,
+            )
+            for position in excluded
+                1 <= position <= 12 || throw(BoundsError(1:12, position))
+                target_chart[position] = false
+            end
             _complete_two_level_bridge_conduction_chart!(
                 runtime.controlled_valves,
                 runtime.freewheel_diodes,
-                correction_hint.rejected_chart,
-                boundary_time_s;
-                extinguished_positions=correction_hint.negative_holding_positions,
-            )
-        end
-    end
-    if correction_hint !== nothing
-        changed |= _statcom_apply_conduction_phase!(runtime, boundary_time_s) do
-            _statcom_apply_forward_guard_chart!(
-                runtime,
-                correction_hint.positive_open_positions,
+                target_chart,
                 boundary_time_s,
             )
         end
     end
-    return changed
 end
 
 function _statcom_apply_boundary_prefix!(integrator, current_time)
