@@ -179,7 +179,7 @@ after the network has accepted the localized left substep. A candidate time is a
 analytic hard boundary; a missing candidate is localized from directed endpoint
 values by the private solver.
 """
-struct NonlinearDeviceEventSurface{V,T,C}
+struct NonlinearDeviceEventSurface{V,T,C,R}
     name::Symbol
     direction::Symbol
     priority::Int
@@ -187,6 +187,8 @@ struct NonlinearDeviceEventSurface{V,T,C}
     value::V
     transition::T
     candidate_time::C
+    certified_roots::R
+    scheduled_only::Bool
 
     function NonlinearDeviceEventSurface(
         name::Symbol,
@@ -196,14 +198,19 @@ struct NonlinearDeviceEventSurface{V,T,C}
         priority::Integer=0,
         topology_invalidating::Bool=false,
         candidate_time::C=(_device -> nothing),
-    ) where {V,T,C}
+        certified_roots::R=nothing,
+        scheduled_only::Bool=false,
+    ) where {V,T,C,R}
         name == Symbol("") && throw(ArgumentError(
             "nonlinear-device event name must not be empty",
         ))
         direction in (:falling, :any, :rising) || throw(ArgumentError(
             "nonlinear-device event direction must be :falling, :any, or :rising",
         ))
-        return new{V,T,C}(
+        scheduled_only && certified_roots !== nothing && throw(ArgumentError(
+            "scheduled-only nonlinear-device event surfaces cannot declare certified_roots",
+        ))
+        return new{V,T,C,R}(
             name,
             direction,
             Int(priority),
@@ -211,6 +218,8 @@ struct NonlinearDeviceEventSurface{V,T,C}
             value,
             transition,
             candidate_time,
+            certified_roots,
+            scheduled_only,
         )
     end
 end
