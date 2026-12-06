@@ -1156,6 +1156,121 @@ function _statcom_transfer_periodic_state_to_study(
     return target
 end
 
+function _statcom_observer_lpf_fixed_point4(
+    cand_in::STATCOMIntegrator,
+    out_raw::STATCOMIntegrator,
+    period_s::Float64,
+)
+    ctrl = out_raw.runtime.parameters.controller
+    cs0 = cand_in.runtime.control_state
+    cs1 = out_raw.runtime.control_state
+    if ctrl.family in (
+        SwitchDetailedVSC.SynchronousPLLGridFollowing,
+        SwitchDetailedVSC.StationaryResonantGridFollowing,
+    )
+        n_ctrl = max(1, round(Int, period_s / ctrl.control_period_s))
+        ap = exp(-ctrl.control_period_s / ctrl.power_filter_time_constant_s)^n_ctrl
+        avi = exp(-ctrl.control_period_s / ctrl.virtual_current_filter_time_constant_s)^n_ctrl
+        return Float64[
+            cs0.filtered_active_power_w + (cs1.filtered_active_power_w - cs0.filtered_active_power_w) / (1.0 - ap),
+            cs0.filtered_reactive_power_var + (cs1.filtered_reactive_power_var - cs0.filtered_reactive_power_var) / (1.0 - ap),
+            cs0.previous_current_alpha_a + (cs1.previous_current_alpha_a - cs0.previous_current_alpha_a) / (1.0 - avi),
+            cs0.previous_current_beta_a + (cs1.previous_current_beta_a - cs0.previous_current_beta_a) / (1.0 - avi),
+        ]
+    end
+    return Float64[
+        cs1.filtered_active_power_w,
+        cs1.filtered_reactive_power_var,
+        cs1.previous_current_alpha_a,
+        cs1.previous_current_beta_a,
+    ]
+end
+
+function _statcom_set_observer_lpf4!(integ::STATCOMIntegrator, vals::AbstractVector{Float64})
+    cs = integ.runtime.control_state
+    cs.filtered_active_power_w = vals[1]
+    cs.filtered_reactive_power_var = vals[2]
+    cs.previous_current_alpha_a = vals[3]
+    cs.previous_current_beta_a = vals[4]
+    return integ
+end
+
+function _statcom_sync_non_causal_held_diagnostics!(
+    dst::STATCOMIntegrator,
+    src_out::STATCOMIntegrator,
+)
+    rt = dst.runtime
+    src_rt = src_out.runtime
+    rt.held_measurement = src_rt.held_measurement
+    hc = rt.held_command
+    sc = src_rt.held_command
+    synced_cmd = typeof(hc)(
+        hc.controller_family,
+        hc.wire_form,
+        hc.duties,
+        hc.pole_voltage_reference_v,
+        sc.phase_current_reference_a,
+        sc.angle_rad,
+        sc.frequency_hz,
+        sc.active_power_w,
+        sc.reactive_power_var,
+        sc.positive_sequence_voltage_v,
+        sc.negative_sequence_voltage_v,
+        sc.zero_sequence_voltage_v,
+        hc.sequence_extractor_settled,
+        hc.limited,
+        hc.mode,
+        hc.request_disposition,
+    )
+    rt.held_command = synced_cmd
+    dst.controller_task.held_output = synced_cmd
+    return dst
+end
+
+function _statcom_build_exact_floquet_closure_candidate(
+    ref_cand::STATCOMIntegrator,
+    ref_out::STATCOMIntegrator,
+    period_s::Float64,
+    props_period,
+    group_of_device::Vector{Int},
+    policy::FACTSLCCSystems.FACTSLCCPeriodicInitializationPolicy,
+)
+    closed = deepcopy(ref_cand)
+    if policy.thermal_anderson_acceleration
+        T_in_ref = _statcom_pack_thermal(ref_cand.runtime)
+        T_out_ref = _statcom_pack_thermal(ref_out.runtime)
+        T_star_ref = _statcom_cauer_exact_closure(T_in_ref, T_out_ref, props_period, group_of_device)
+        T_clamped = _statcom_unflatten_thermal(
+            clamp.(_statcom_flatten_thermal(T_star_ref), 290.0, 450.0),
+            T_in_ref,
+        )
+        _statcom_unpack_thermal!(closed.runtime, T_clamped)
+    end
+    _statcom_set_observer_lpf4!(closed, _statcom_observer_lpf_fixed_point4(ref_cand, ref_out, period_s))
+    _statcom_sync_non_causal_held_diagnostics!(closed, ref_out)
+    return closed
+end
+
+function _statcom_observer_thermal_native_score(
+    cand_in::STATCOMIntegrator,
+    out_raw::STATCOMIntegrator,
+)
+    cs0, cs1 = cand_in.runtime.control_state, out_raw.runtime.control_state
+    native_ratio(a::Float64, b::Float64) = abs(b - a) / (1.0e-8 + 1.0e-8 * max(abs(a), abs(b), 1.0))
+    score = max(
+        native_ratio(cs0.filtered_active_power_w, cs1.filtered_active_power_w),
+        native_ratio(cs0.filtered_reactive_power_var, cs1.filtered_reactive_power_var),
+        native_ratio(cs0.previous_current_alpha_a, cs1.previous_current_alpha_a),
+        native_ratio(cs0.previous_current_beta_a, cs1.previous_current_beta_a),
+    )
+    T0 = _statcom_flatten_thermal(_statcom_pack_thermal(cand_in.runtime))
+    T1 = _statcom_flatten_thermal(_statcom_pack_thermal(out_raw.runtime))
+    for i in eachindex(T0, T1)
+        score = max(score, native_ratio(T0[i], T1[i]))
+    end
+    return score
+end
+
 function _statcom_polish_fixed_chamber_orbit!(
     initial_cand::STATCOMIntegrator,
     initial_out::STATCOMIntegrator,
@@ -1209,18 +1324,36 @@ function _statcom_polish_fixed_chamber_orbit!(
     best_start = initial_best_start
     best_stop = initial_best_stop
     best_flips = initial_best_flips
+    best_obs_th_score = best_flips == 0 ?
+        _statcom_observer_thermal_native_score(best_start, best_stop) : Inf
     best_abs_residual = initial_best_abs_residual
     best_scaled_residual = initial_best_scaled_residual
     best_iteration = initial_best_iteration
 
+    anchor_cand = deepcopy(initial_cand)
+    anchor_out = deepcopy(initial_out)
+    anchor_ticks = initial_ticks
+    direct_cand = remaining_iterations == 1 ? _statcom_build_exact_floquet_closure_candidate(
+        anchor_cand, anchor_out, period_s, props_period, group_of_device, policy,
+    ) : nothing
+
     for sub_iter in 1:remaining_iterations
         iterations_used = initial_iterations_used + sub_iter
-        cand = deepcopy(template)
-        _statcom_unpack_elec_ctrl_vector!(cand, x_cur)
-        _statcom_unpack_sequence_vec!(cand.runtime.control_state.sequence, seq_cur)
-        T_in = _statcom_unflatten_thermal(T_flat_cur, T_seed)
-        _statcom_unpack_thermal!(cand.runtime, T_in)
-        _statcom_pin_periodic_pi_integrals!(cand, u_star[1], u_star[2])
+        cand = if direct_cand !== nothing
+            c_use = direct_cand
+            direct_cand = nothing
+            c_use
+        else
+            c_tmp = deepcopy(template)
+            _statcom_unpack_elec_ctrl_vector!(c_tmp, x_cur)
+            _statcom_unpack_sequence_vec!(c_tmp.runtime.control_state.sequence, seq_cur)
+            T_in_tmp = _statcom_unflatten_thermal(T_flat_cur, T_seed)
+            _statcom_unpack_thermal!(c_tmp.runtime, T_in_tmp)
+            _statcom_pin_periodic_pi_integrals!(c_tmp, u_star[1], u_star[2])
+            c_tmp
+        end
+        T_in = _statcom_pack_thermal(cand.runtime)
+        T_flat_in = _statcom_flatten_thermal(T_in)
 
         out, ticks_out, kcl_it = _statcom_eval_exact_pwm_period(cand, period_ticks, period_s, carrier_ticks)
         maps_used += 1
@@ -1242,18 +1375,36 @@ function _statcom_polish_fixed_chamber_orbit!(
         f_elec = x_next .- x_in_nat
         elec_abs = maximum(abs, f_elec)
         elec_scaled = maximum(abs.(f_elec ./ scales))
-        th_abs = maximum(abs, T_flat_out .- T_flat_cur)
-        th_scaled = maximum(abs.((T_flat_out .- T_flat_cur) ./ max.(abs.(T_flat_cur), 1.0)))
+        th_abs = maximum(abs, T_flat_out .- T_flat_in)
+        th_scaled = maximum(abs.((T_flat_out .- T_flat_in) ./ max.(abs.(T_flat_in), 1.0)))
         last_abs_residual = max(elec_abs, th_abs)
         last_scaled_residual = max(elec_scaled, th_scaled)
+        obs_th_score = _statcom_observer_thermal_native_score(cand, out)
         converged_state = out
 
-        better_candidate = (flips == 0 && best_flips > 0) ||
-            ((flips == 0) == (best_flips == 0) && last_abs_residual < best_abs_residual)
+        if flips == 0 && sub_iter < remaining_iterations
+            anchor_cand = deepcopy(cand)
+            anchor_out = deepcopy(out)
+            anchor_ticks = ticks_out
+        end
+
+        better_candidate = if flips == 0 && best_flips > 0
+            true
+        elseif flips > 0 && best_flips == 0
+            false
+        elseif flips > 0
+            last_abs_residual < best_abs_residual
+        elseif obs_th_score <= 1.0 && best_obs_th_score <= 1.0
+            last_abs_residual < best_abs_residual * (1.0 - 1.0e-4) ||
+                (last_abs_residual <= best_abs_residual * (1.0 + 1.0e-4) && obs_th_score < best_obs_th_score)
+        else
+            obs_th_score < best_obs_th_score
+        end
         if better_candidate
             best_start = deepcopy(cand)
             best_stop = deepcopy(out)
             best_flips = flips
+            best_obs_th_score = obs_th_score
             best_abs_residual = last_abs_residual
             best_scaled_residual = last_scaled_residual
             best_iteration = iterations_used
@@ -1282,12 +1433,53 @@ function _statcom_polish_fixed_chamber_orbit!(
                 best_start = deepcopy(out)
                 best_stop = deepcopy(polish)
                 best_flips = 0
+                best_obs_th_score = _statcom_observer_thermal_native_score(out, polish)
                 best_abs_residual = pol_abs
                 best_scaled_residual = pol_scaled
                 best_iteration = iterations_used
                 converged = true
                 break
             end
+        end
+
+        sub_iter == remaining_iterations && break
+
+        if remaining_iterations >= 2 && sub_iter == remaining_iterations - 2
+            km_cand = deepcopy(anchor_cand)
+            cs_a = anchor_cand.runtime.control_state
+            cs_b = anchor_out.runtime.control_state
+            da_km = atan(sin(cs_b.angle_rad - cs_a.angle_rad), cos(cs_b.angle_rad - cs_a.angle_rad))
+            km_cand.runtime.control_state.angle_rad = mod(cs_a.angle_rad + 0.5 * da_km, 2pi)
+            km_cand.runtime.control_state.pll_integral_rad_per_s =
+                0.5 * (cs_a.pll_integral_rad_per_s + cs_b.pll_integral_rad_per_s)
+            km_cand.runtime.control_state.frequency_rad_per_s =
+                0.5 * (cs_a.frequency_rad_per_s + cs_b.frequency_rad_per_s)
+            seq_a = _statcom_pack_sequence_vec(cs_a.sequence)
+            seq_b = _statcom_pack_sequence_vec(cs_b.sequence)
+            _statcom_unpack_sequence_vec!(km_cand.runtime.control_state.sequence, 0.5 .* (seq_a .+ seq_b))
+            if policy.thermal_anderson_acceleration
+                T_km = _statcom_cauer_exact_closure(
+                    _statcom_pack_thermal(anchor_cand.runtime),
+                    _statcom_pack_thermal(anchor_out.runtime),
+                    props_period,
+                    group_of_device,
+                )
+                _statcom_unpack_thermal!(
+                    km_cand.runtime,
+                    _statcom_unflatten_thermal(clamp.(_statcom_flatten_thermal(T_km), 290.0, 450.0), T_seed),
+                )
+            end
+            _statcom_set_observer_lpf4!(km_cand, _statcom_observer_lpf_fixed_point4(anchor_cand, anchor_out, period_s))
+            _statcom_pin_periodic_pi_integrals!(km_cand, u_star[1], u_star[2])
+            ticks_prev = anchor_ticks
+            direct_cand = km_cand
+            continue
+        elseif sub_iter == remaining_iterations - 1
+            ticks_prev = anchor_ticks
+            direct_cand = _statcom_build_exact_floquet_closure_candidate(
+                anchor_cand, anchor_out, period_s, props_period, group_of_device, policy,
+            )
+            continue
         end
 
         out_proj = deepcopy(out)
