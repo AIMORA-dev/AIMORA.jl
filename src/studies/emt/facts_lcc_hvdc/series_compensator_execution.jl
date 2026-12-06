@@ -416,12 +416,15 @@ function _observe_series_compensator_substep!(
     return nothing
 end
 
-function _command_series_valves!(runtime, start_time_s, endpoint)
+function _command_series_valves!(runtime, start_time_s, endpoint, endpoint_index::Int)
     study = runtime.study
     omega = 2pi * study.source_frequency_hz
     pulse_width = max(
         study.specification.timing.minimum_pulse_s,
         study.specification.timing.fixed_step_s,
+    )
+    calendar_pulse_start_s = _periodic_thyristor_endpoint_pulse_start(
+        study.start_time_s, study.specification.timing.fixed_step_s, endpoint_index, pulse_width,
     )
     firing_angle = runtime.bypassed ? 0.0 : study.tcsc.firing_angle_rad
     enabled = !runtime.blocked
@@ -436,6 +439,7 @@ function _command_series_valves!(runtime, start_time_s, endpoint)
             phase,
             firing_angle,
             pulse_width,
+            calendar_pulse_start_s,
         )
         changed |= _schedule_periodic_thyristor_gate!(
             runtime.valves[2phase],
@@ -446,6 +450,7 @@ function _command_series_valves!(runtime, start_time_s, endpoint)
             phase,
             firing_angle + pi,
             pulse_width,
+            calendar_pulse_start_s,
         )
     end
     return changed
@@ -601,7 +606,7 @@ function _advance_switching_detailed_series_compensator!(integrator)
         accounting = SeriesCompensatorBalanceAccounting(runtime)
         step_events = FACTSLCCSystems.FACTSLCCEventRecord[]
         command_changed = _apply_series_commands!(runtime, endpoint)
-        gate_changed = _command_series_valves!(runtime, start_time, endpoint)
+        gate_changed = _command_series_valves!(runtime, start_time, endpoint, next_step)
         conduction_changed = _synchronize_series_conduction!(runtime, start_time)
         _record_series_topology_events!(step_events, runtime, previous_state, start_time)
         topology_changed = command_changed || gate_changed || conduction_changed ||
