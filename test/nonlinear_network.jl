@@ -116,6 +116,29 @@ end
     )
     @test validate_nonlinear_solve_options(NonlinearSolveOptions()) isa
         NonlinearSolveOptions
+    scheduled_surface = NonlinearDeviceEventSurface(
+        :scheduled_gate_edge,
+        (_dev, _t) -> 0.0,
+        (dev, _t) -> dev;
+        scheduled_only=true,
+    )
+    @test scheduled_surface.scheduled_only
+    @test scheduled_surface.certified_roots === nothing
+    certified_surface = NonlinearDeviceEventSurface(
+        :certified_zero_crossing,
+        (_dev, _t) -> 0.0,
+        (dev, _t) -> dev;
+        certified_roots=(_dev, _a, _b) -> (),
+    )
+    @test !certified_surface.scheduled_only
+    @test certified_surface.certified_roots !== nothing
+    @test_throws ArgumentError NonlinearDeviceEventSurface(
+        :conflicting_event_mode,
+        (_dev, _t) -> 0.0,
+        (dev, _t) -> dev;
+        scheduled_only=true,
+        certified_roots=(_dev, _a, _b) -> (),
+    )
     for options in (
         NonlinearSolveOptions(current_absolute_tolerance_a=Inf),
         NonlinearSolveOptions(current_relative_tolerance=Inf),

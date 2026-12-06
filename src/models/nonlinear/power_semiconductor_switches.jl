@@ -1082,6 +1082,7 @@ const _POWER_SEMICONDUCTOR_GATE_TRANSITION_EVENT = NonlinearDeviceEventSurface(
     priority=0,
     topology_invalidating=true,
     candidate_time=power_semiconductor_gate_transition_time,
+    scheduled_only=true,
 )
 
 const _POWER_SEMICONDUCTOR_TAIL_CUTOFF_EVENT = NonlinearDeviceEventSurface(
@@ -1091,6 +1092,7 @@ const _POWER_SEMICONDUCTOR_TAIL_CUTOFF_EVENT = NonlinearDeviceEventSurface(
     direction=:falling,
     priority=20,
     candidate_time=power_semiconductor_tail_cutoff_time,
+    scheduled_only=true,
 )
 
 function nonlinear_device_event_surfaces(device::PowerSemiconductorSwitch)
@@ -2460,18 +2462,68 @@ function _activate_power_semiconductor_tail!(
     return device
 end
 
+@inline function _power_semiconductor_junction_stored_energy_j(
+    device::PowerSemiconductorSwitch,
+)
+    fidelity = device.extended_fidelity
+    fidelity === nothing && return 0.0
+    junction = fidelity.junction_charge
+    junction === nothing && return 0.0
+    voltage = junction.last_charge_c == junction.previous_charge_c ?
+        junction.previous_voltage_v : device.last_voltage
+    return power_semiconductor_junction_stored_energy(junction, voltage)
+end
+
+@inline function _power_semiconductor_companion_energy_residual_j(
+    device::PowerSemiconductorSwitch,
+)
+    fidelity = device.extended_fidelity
+    fidelity === nothing && return 0.0
+    return fidelity.companion_energy_residual_j
+end
+
+@inline function _power_semiconductor_junction_temperature_k(
+    device::PowerSemiconductorSwitch,
+)
+    fidelity = device.extended_fidelity
+    fidelity === nothing && return 0.0
+    thermal = fidelity.thermal
+    thermal === nothing && return 0.0
+    return thermal.node_temperature_k[1]
+end
+
+@inline function _power_semiconductor_stored_recovery_charge_c(
+    device::PowerSemiconductorSwitch,
+)
+    fidelity = device.extended_fidelity
+    fidelity === nothing && return 0.0
+    recovery = fidelity.recovered_charge
+    recovery === nothing && return 0.0
+    return recovery.stored_charge_c
+end
+
+@inline function _power_semiconductor_tail_current_a(
+    device::PowerSemiconductorSwitch,
+)
+    fidelity = device.extended_fidelity
+    fidelity === nothing && return 0.0
+    tail = fidelity.turn_off_tail
+    tail === nothing && return 0.0
+    return tail.current_a
+end
+
 function _power_semiconductor_fidelity_components(
     fidelity::PowerSemiconductorExtendedFidelity,
 )
-    components = Symbol[]
-    fidelity.recovered_charge === nothing || push!(components, :recovered_charge)
-    fidelity.junction_charge === nothing || push!(components, :nonlinear_junction_charge)
-    fidelity.turn_off_tail === nothing || push!(components, :turn_off_tail)
-    fidelity.switching_energy === nothing || push!(components, :event_energy_map)
-    fidelity.thermal === nothing || push!(components, :lumped_electrothermal)
-    fidelity.declared_model === nothing || push!(components, :declared_compact_model)
-    fidelity.channel_temperature_law === nothing || push!(components, :declared_channel_temperature)
-    return Tuple(components)
+    return (
+        (fidelity.recovered_charge === nothing ? () : (:recovered_charge,))...,
+        (fidelity.junction_charge === nothing ? () : (:nonlinear_junction_charge,))...,
+        (fidelity.turn_off_tail === nothing ? () : (:turn_off_tail,))...,
+        (fidelity.switching_energy === nothing ? () : (:event_energy_map,))...,
+        (fidelity.thermal === nothing ? () : (:lumped_electrothermal,))...,
+        (fidelity.declared_model === nothing ? () : (:declared_compact_model,))...,
+        (fidelity.channel_temperature_law === nothing ? () : (:declared_channel_temperature,))...,
+    )
 end
 
 function power_semiconductor_extended_state(device::PowerSemiconductorSwitch)
@@ -2499,8 +2551,7 @@ function power_semiconductor_extended_state(device::PowerSemiconductorSwitch)
         junction === nothing ? 0.0 : junction.last_capacitance_f,
         junction === nothing ? 0.0 : junction.last_charge_c,
         junction === nothing ? 0.0 : junction.last_displacement_current_a,
-        junction === nothing ? 0.0 :
-            power_semiconductor_junction_stored_energy(junction, junction.last_charge_c == junction.previous_charge_c ? junction.previous_voltage_v : device.last_voltage),
+        _power_semiconductor_junction_stored_energy_j(device),
         fidelity.companion_energy_residual_j,
         tail === nothing ? false : tail.active,
         tail === nothing ? 0.0 : tail.current_a,
