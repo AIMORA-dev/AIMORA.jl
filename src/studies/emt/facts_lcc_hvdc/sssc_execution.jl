@@ -934,6 +934,7 @@ function _sssc_network_window!(integrator, start_time_s, endpoint_time_s)
             runtime.network,
             segment_endpoint,
             segment_step;
+            require_event_root_value=true,
             discontinuity_treatment=topology_changed ?
                 :two_backward_euler_half_steps : :none,
             discontinuity_reason=topology_changed ? :topology_change : :none,

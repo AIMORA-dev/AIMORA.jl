@@ -1151,6 +1151,7 @@ function _statcom_network_window!(
                 probe_runtime.network,
                 segment_endpoint,
                 segment_step;
+                require_event_root_value=true,
                 discontinuity_treatment=:two_backward_euler_half_steps,
                 discontinuity_reason=:topology_change,
                 defer_endpoint_gate_events=true,
@@ -1193,6 +1194,7 @@ function _statcom_network_window!(
             runtime.network,
             segment_endpoint,
             segment_step;
+            require_event_root_value=true,
             discontinuity_treatment=topology_changed ?
                 :two_backward_euler_half_steps : :none,
             discontinuity_reason=topology_changed ? :topology_change : :none,
