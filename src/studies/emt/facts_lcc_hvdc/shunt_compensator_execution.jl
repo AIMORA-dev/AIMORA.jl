@@ -485,10 +485,7 @@ function _shunt_pulse_active(angle, target, pulse_angle)
     return distance <= pulse_angle
 end
 
-# A pulse with an exactly registered onset and integral declared width ends
-# on that same fixed grid. Use the calendar's addition order for its end.
-function _periodic_thyristor_endpoint_pulse_start(
-    origin_s::Float64,
+function _periodic_thyristor_pulse_steps(
     fixed_step_s::Float64,
     endpoint_index::Int,
     pulse_width_s::Float64,
@@ -496,7 +493,23 @@ function _periodic_thyristor_endpoint_pulse_start(
     pulse_steps = round(pulse_width_s / fixed_step_s)
     1 <= pulse_steps <= endpoint_index && pulse_steps * fixed_step_s == pulse_width_s ||
         return nothing
-    return origin_s + (endpoint_index - Int(pulse_steps)) * fixed_step_s
+    return Int(pulse_steps)
+end
+
+function _canonical_periodic_thyristor_onset(
+    onset_s::Float64,
+    target_rad::Float64,
+    phase::Int,
+    cycle::Int,
+    calendar,
+    index::Int,
+)
+    time_s = calendar.origin_s + index * calendar.fixed_step_s
+    onset_s == prevfloat(time_s) || return onset_s
+    turns = calendar.origin_s * calendar.frequency_hz +
+        index * (calendar.fixed_step_s * calendar.frequency_hz)
+    declared_target = 2pi * (turns - cycle - (phase - 1) / 3)
+    return target_rad == declared_target ? time_s : onset_s
 end
 
 function _schedule_periodic_thyristor_gate!(
@@ -508,7 +521,7 @@ function _schedule_periodic_thyristor_gate!(
     phase::Int,
     target_rad::Float64,
     pulse_width_s::Float64,
-    calendar_pulse_start_s::Union{Nothing,Float64},
+    calendar,
 )
     if !enabled
         return Nonlinear.request_power_semiconductor_gate!(valve, false, start_time_s)
@@ -518,7 +531,19 @@ function _schedule_periodic_thyristor_gate!(
     base_angle = target_rad + phase_offset
     k = floor(Int, (omega * endpoint_s - base_angle) / (2pi) + 1.0e-12)
     t_on = (base_angle + 2pi * k) / omega
-    t_off = t_on == calendar_pulse_start_s ? endpoint_s : t_on + pulse_width_s
+    t_on = _canonical_periodic_thyristor_onset(
+        t_on, target_rad, phase, k, calendar, calendar.endpoint_index,
+    )
+    t_off = t_on + pulse_width_s
+    if calendar.pulse_steps !== nothing
+        start_index = calendar.endpoint_index - calendar.pulse_steps
+        t_on = _canonical_periodic_thyristor_onset(
+            t_on, target_rad, phase, k, calendar, start_index,
+        )
+        calendar_start = calendar.origin_s + start_index * calendar.fixed_step_s
+        # A registered onset plus an integral declared pulse width ends on this grid.
+        t_off = t_on == calendar_start ? endpoint_s : t_on + pulse_width_s
+    end
     if t_on > start_time_s + tol && t_on <= endpoint_s + tol
         edge_s = min(t_on, endpoint_s)
         return Nonlinear.request_power_semiconductor_gate!(
@@ -552,8 +577,14 @@ function _command_shunt_valves!(runtime, start_time_s, endpoint, endpoint_index:
         study.specification.timing.minimum_pulse_s,
         study.specification.timing.fixed_step_s,
     )
-    calendar_pulse_start_s = _periodic_thyristor_endpoint_pulse_start(
-        study.start_time_s, study.specification.timing.fixed_step_s, endpoint_index, pulse_width,
+    calendar = (
+        origin_s=study.start_time_s,
+        fixed_step_s=study.specification.timing.fixed_step_s,
+        endpoint_index,
+        frequency_hz=study.source_frequency_hz,
+        pulse_steps=_periodic_thyristor_pulse_steps(
+            study.specification.timing.fixed_step_s, endpoint_index, pulse_width,
+        ),
     )
     index = 1
     transitioned = false
@@ -570,7 +601,7 @@ function _command_shunt_valves!(runtime, start_time_s, endpoint, endpoint_index:
                 phase,
                 firing_angle,
                 pulse_width,
-                calendar_pulse_start_s,
+                calendar,
             )
             transitioned |= _schedule_periodic_thyristor_gate!(
                 runtime.valves[index + 1],
@@ -581,7 +612,7 @@ function _command_shunt_valves!(runtime, start_time_s, endpoint, endpoint_index:
                 phase,
                 firing_angle + pi,
                 pulse_width,
-                calendar_pulse_start_s,
+                calendar,
             )
             index += 2
         end
@@ -599,7 +630,7 @@ function _command_shunt_valves!(runtime, start_time_s, endpoint, endpoint_index:
                 phase,
                 connection_angle,
                 pulse_width,
-                calendar_pulse_start_s,
+                calendar,
             )
             transitioned |= _schedule_periodic_thyristor_gate!(
                 runtime.valves[index + 1],
@@ -610,7 +641,7 @@ function _command_shunt_valves!(runtime, start_time_s, endpoint, endpoint_index:
                 phase,
                 connection_angle + pi,
                 pulse_width,
-                calendar_pulse_start_s,
+                calendar,
             )
             index += 2
         end

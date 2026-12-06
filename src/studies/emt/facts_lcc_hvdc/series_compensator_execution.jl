@@ -423,8 +423,14 @@ function _command_series_valves!(runtime, start_time_s, endpoint, endpoint_index
         study.specification.timing.minimum_pulse_s,
         study.specification.timing.fixed_step_s,
     )
-    calendar_pulse_start_s = _periodic_thyristor_endpoint_pulse_start(
-        study.start_time_s, study.specification.timing.fixed_step_s, endpoint_index, pulse_width,
+    calendar = (
+        origin_s=study.start_time_s,
+        fixed_step_s=study.specification.timing.fixed_step_s,
+        endpoint_index,
+        frequency_hz=study.source_frequency_hz,
+        pulse_steps=_periodic_thyristor_pulse_steps(
+            study.specification.timing.fixed_step_s, endpoint_index, pulse_width,
+        ),
     )
     firing_angle = runtime.bypassed ? 0.0 : study.tcsc.firing_angle_rad
     enabled = !runtime.blocked
@@ -439,7 +445,7 @@ function _command_series_valves!(runtime, start_time_s, endpoint, endpoint_index
             phase,
             firing_angle,
             pulse_width,
-            calendar_pulse_start_s,
+            calendar,
         )
         changed |= _schedule_periodic_thyristor_gate!(
             runtime.valves[2phase],
@@ -450,7 +456,7 @@ function _command_series_valves!(runtime, start_time_s, endpoint, endpoint_index
             phase,
             firing_angle + pi,
             pulse_width,
-            calendar_pulse_start_s,
+            calendar,
         )
     end
     return changed
