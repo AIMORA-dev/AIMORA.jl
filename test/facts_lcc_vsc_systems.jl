@@ -1024,4 +1024,90 @@ if AIMORA.solver_available()
         @test ipfc_trace.result.relative_energy_residual < 2.0e-2
         @test length(ipfc_trace.result.state.thermal_energy_j) == 24
     end
+
+    @testset "STATCOM periodic diagnostic sync preserves timestamp, first command, restart, and family guard" begin
+        emt = AIMORA.EMTStudy
+        vsc = AIMORA.SwitchDetailedVSC
+        study = _vsc_facts_test_statcom_study(; periodic_equilibrium=true)
+        integ = emt.prepare_switching_detailed_statcom(study; periodic_operating_point=true)
+        @test emt._statcom_observer_lpf_is_open_loop(integ.runtime)
+        @test emt._statcom_measurement_due_before_control(integ)
+
+        ref_out = deepcopy(integ)
+        AIMORA.advance_facts_lcc_system!(ref_out, 10)
+        initial_duties = integ.runtime.held_command.duties
+        initial_vref = integ.runtime.held_command.pole_voltage_reference_v
+        initial_hm_time = integ.runtime.held_measurement.time_s
+
+        synced = deepcopy(integ)
+        emt._statcom_sync_non_causal_held_diagnostics!(synced, ref_out)
+        @test synced.runtime.held_measurement.time_s == initial_hm_time
+        @test synced.runtime.held_command.duties == initial_duties
+        @test synced.runtime.held_command.pole_voltage_reference_v == initial_vref
+        @test synced.controller_task.held_output.duties == initial_duties
+
+        # Fresh restart at t = 0 immediately after diagnostic sync overwrites held_measurement before first control read
+        restarted_t0 = mktempdir() do dir
+            ckpt0 = joinpath(dir, "statcom_t0.bin")
+            serialize(ckpt0, synced)
+            deserialize(ckpt0)
+        end
+        @test emt._statcom_measurement_due_before_control(restarted_t0)
+
+        # Scheduled measurement (-20) overwrites held_measurement before first control read (-10), matching unsynced trajectory
+        unsynced = deepcopy(integ)
+        AIMORA.advance_facts_lcc_system!(unsynced, 10)
+        AIMORA.advance_facts_lcc_system!(synced, 10)
+        AIMORA.advance_facts_lcc_system!(restarted_t0, 10)
+        @test synced.runtime.held_measurement == unsynced.runtime.held_measurement
+        @test restarted_t0.runtime.held_measurement == unsynced.runtime.held_measurement
+        @test synced.runtime.held_command.duties == unsynced.runtime.held_command.duties
+        @test restarted_t0.runtime.held_command == unsynced.runtime.held_command
+        @test synced.runtime.control_state.direct_current_integral_v ==
+            unsynced.runtime.control_state.direct_current_integral_v
+        @test synced.recorder.converter_current_a[:, 1:11] ==
+            unsynced.recorder.converter_current_a[:, 1:11]
+        @test restarted_t0.recorder.converter_current_a[:, 1:11] ==
+            unsynced.recorder.converter_current_a[:, 1:11]
+
+        # Mid-run checkpoint restart at 50 us (step 10 -> 20) preserves scheduled measurement overwrite and exact suffix
+        restarted = mktempdir() do dir
+            ckpt = joinpath(dir, "statcom_10.bin")
+            serialize(ckpt, synced)
+            deserialize(ckpt)
+        end
+        @test emt._statcom_measurement_due_before_control(restarted)
+        AIMORA.advance_facts_lcc_system!(synced, 10)
+        AIMORA.advance_facts_lcc_system!(restarted, 10)
+        @test restarted.runtime.held_measurement == synced.runtime.held_measurement
+        @test restarted.runtime.held_command == synced.runtime.held_command
+        @test restarted.recorder.converter_current_a[:, 1:21] ==
+            synced.recorder.converter_current_a[:, 1:21]
+
+        # Droop / VSM controller families where filtered power feeds into command skip observer shortcut
+        droop_ctrl = vsc.ExtendedVSCControlParameters(
+            family=vsc.PowerDroopGridForming,
+            control_period_s=study.vsc_parameters.controller.control_period_s,
+            control_delay_s=study.vsc_parameters.controller.control_delay_s,
+            provenance=study.vsc_parameters.controller.provenance,
+        )
+        vsm_ctrl = vsc.ExtendedVSCControlParameters(
+            family=vsc.VirtualSynchronousGridForming,
+            control_period_s=study.vsc_parameters.controller.control_period_s,
+            control_delay_s=study.vsc_parameters.controller.control_delay_s,
+            provenance=study.vsc_parameters.controller.provenance,
+        )
+        @test !emt._statcom_observer_lpf_is_open_loop((; parameters=(; controller=droop_ctrl)))
+        @test !emt._statcom_observer_lpf_is_open_loop((; parameters=(; controller=vsm_ctrl)))
+
+        # Non-observer native score detects winding/PI worsening on periodic return pairs
+        base_score = emt._statcom_non_observer_native_score(integ, integ)
+        @test base_score == 0.0
+        worsened = deepcopy(integ)
+        worsened.runtime.coupling_transformer.accepted_state.coil_current_a[5] += 0.05
+        @test emt._statcom_non_observer_native_score(integ, worsened) > 1.0e6
+        worsened_pi = deepcopy(integ)
+        worsened_pi.runtime.control_state.direct_current_integral_v += 0.05
+        @test emt._statcom_non_observer_native_score(integ, worsened_pi) > 1.0e4
+    end
 end

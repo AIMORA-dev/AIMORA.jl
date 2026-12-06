@@ -1195,13 +1195,56 @@ function _statcom_set_observer_lpf4!(integ::STATCOMIntegrator, vals::AbstractVec
     return integ
 end
 
+@inline function _statcom_observer_lpf_is_open_loop(runtime)::Bool
+    return runtime.parameters.controller.family ===
+        SwitchDetailedVSC.SynchronousPLLGridFollowing
+end
+
+function _statcom_measurement_due_before_control(integ::STATCOMIntegrator)::Bool
+    rt = integ.runtime
+    tick_s = rt.parameters.scheduler_tick_s
+    start_tick = round(Int, rt.time_s / tick_s)
+    abs(start_tick * tick_s - rt.time_s) <= 1.0e-12 * max(abs(rt.time_s), tick_s) ||
+        return false
+    O16 = OVER16TimestepIntegration
+    meas_due_priority = nothing
+    ctrl_next_tick = typemax(Int)
+    ctrl_priority = typemax(Int)
+    for task in integ.scheduler.tasks
+        if task isa O16.ExactSampledTask && task.name === :extended_vsc_measurement
+            if task.next_tick == start_tick
+                meas_due_priority = task.priority
+            end
+        elseif task isa O16.ExactSampledControlTask && task.name === :extended_vsc_control
+            ctrl_next_tick = task.next_tick
+            ctrl_priority = task.priority
+        end
+    end
+    meas_due_priority === nothing && return false
+    return start_tick < ctrl_next_tick ||
+        (start_tick == ctrl_next_tick && meas_due_priority < ctrl_priority)
+end
+
 function _statcom_sync_non_causal_held_diagnostics!(
     dst::STATCOMIntegrator,
     src_out::STATCOMIntegrator,
 )
     rt = dst.runtime
+    _statcom_observer_lpf_is_open_loop(rt) || return dst
     src_rt = src_out.runtime
-    rt.held_measurement = src_rt.held_measurement
+    if _statcom_measurement_due_before_control(dst)
+        hm_dst = rt.held_measurement
+        hm_src = src_rt.held_measurement
+        rt.held_measurement = typeof(hm_dst)(
+            hm_src.phase_voltage_v,
+            hm_src.converter_current_a,
+            hm_src.grid_current_a,
+            hm_src.filter_voltage_v,
+            hm_src.neutral_current_a,
+            hm_src.dc_link_voltage_v,
+            hm_dst.time_s,
+        )
+    end
     hc = rt.held_command
     sc = src_rt.held_command
     synced_cmd = typeof(hc)(
@@ -1246,8 +1289,10 @@ function _statcom_build_exact_floquet_closure_candidate(
         )
         _statcom_unpack_thermal!(closed.runtime, T_clamped)
     end
-    _statcom_set_observer_lpf4!(closed, _statcom_observer_lpf_fixed_point4(ref_cand, ref_out, period_s))
-    _statcom_sync_non_causal_held_diagnostics!(closed, ref_out)
+    if _statcom_observer_lpf_is_open_loop(closed.runtime)
+        _statcom_set_observer_lpf4!(closed, _statcom_observer_lpf_fixed_point4(ref_cand, ref_out, period_s))
+        _statcom_sync_non_causal_held_diagnostics!(closed, ref_out)
+    end
     return closed
 end
 
@@ -1268,6 +1313,47 @@ function _statcom_observer_thermal_native_score(
     for i in eachindex(T0, T1)
         score = max(score, native_ratio(T0[i], T1[i]))
     end
+    return score
+end
+
+function _statcom_non_observer_native_score(
+    cand_in::STATCOMIntegrator,
+    out_raw::STATCOMIntegrator,
+)
+    rt0, rt1 = cand_in.runtime, out_raw.runtime
+    native_ratio(a::Float64, b::Float64) = abs(b - a) / (1.0e-8 + 1.0e-8 * max(abs(a), abs(b), 1.0))
+    v0 = _statcom_linear_system(rt0).v
+    v1 = _statcom_linear_system(rt1).v
+    score = 0.0
+    for i in eachindex(v0, v1)
+        score = max(score, native_ratio(v0[i], v1[i]))
+    end
+    score = max(score, native_ratio(rt0.dc_link_capacitor.i_prev, rt1.dc_link_capacitor.i_prev))
+    score = max(score, native_ratio(rt0.dc_link_capacitor.v_prev, rt1.dc_link_capacitor.v_prev))
+    for i in eachindex(rt0.filter_branches, rt1.filter_branches)
+        b0, b1 = rt0.filter_branches[i], rt1.filter_branches[i]
+        score = max(score, native_ratio(b0.i_prev, b1.i_prev), native_ratio(b0.v_prev, b1.v_prev))
+    end
+    xs0, xs1 = rt0.coupling_transformer.accepted_state, rt1.coupling_transformer.accepted_state
+    for (u0, u1) in (
+        (xs0.coil_current_a, xs1.coil_current_a),
+        (xs0.capacitor_current_a, xs1.capacitor_current_a),
+        (xs0.winding_loss_state, xs1.winding_loss_state),
+    )
+        for i in eachindex(u0, u1)
+            score = max(score, native_ratio(u0[i], u1[i]))
+        end
+    end
+    cs0, cs1 = rt0.control_state, rt1.control_state
+    da = rem(cs1.angle_rad - cs0.angle_rad, 2pi, RoundNearest)
+    score = max(
+        score,
+        abs(da) / 2.0e-8,
+        native_ratio(cs0.frequency_rad_per_s, cs1.frequency_rad_per_s),
+        native_ratio(cs0.pll_integral_rad_per_s, cs1.pll_integral_rad_per_s),
+        native_ratio(cs0.direct_current_integral_v, cs1.direct_current_integral_v),
+        native_ratio(cs0.quadrature_current_integral_v, cs1.quadrature_current_integral_v),
+    )
     return score
 end
 
@@ -1326,6 +1412,9 @@ function _statcom_polish_fixed_chamber_orbit!(
     best_flips = initial_best_flips
     best_obs_th_score = best_flips == 0 ?
         _statcom_observer_thermal_native_score(best_start, best_stop) : Inf
+    best_non_obs_score = best_flips == 0 ?
+        _statcom_non_observer_native_score(best_start, best_stop) : Inf
+    best_full_score = max(best_obs_th_score, best_non_obs_score)
     best_abs_residual = initial_best_abs_residual
     best_scaled_residual = initial_best_scaled_residual
     best_iteration = initial_best_iteration
@@ -1380,6 +1469,8 @@ function _statcom_polish_fixed_chamber_orbit!(
         last_abs_residual = max(elec_abs, th_abs)
         last_scaled_residual = max(elec_scaled, th_scaled)
         obs_th_score = _statcom_observer_thermal_native_score(cand, out)
+        non_obs_score = _statcom_non_observer_native_score(cand, out)
+        full_score = max(obs_th_score, non_obs_score)
         converged_state = out
 
         if flips == 0 && sub_iter < remaining_iterations
@@ -1394,17 +1485,21 @@ function _statcom_polish_fixed_chamber_orbit!(
             false
         elseif flips > 0
             last_abs_residual < best_abs_residual
-        elseif obs_th_score <= 1.0 && best_obs_th_score <= 1.0
-            last_abs_residual < best_abs_residual * (1.0 - 1.0e-4) ||
-                (last_abs_residual <= best_abs_residual * (1.0 + 1.0e-4) && obs_th_score < best_obs_th_score)
-        else
+        elseif full_score < best_full_score * (1.0 - 1.0e-12)
+            true
+        elseif full_score <= best_full_score * (1.0 + 1.0e-12) &&
+               non_obs_score <= best_non_obs_score * (1.0 + 1.0e-12)
             obs_th_score < best_obs_th_score
+        else
+            false
         end
         if better_candidate
             best_start = deepcopy(cand)
             best_stop = deepcopy(out)
             best_flips = flips
             best_obs_th_score = obs_th_score
+            best_non_obs_score = non_obs_score
+            best_full_score = full_score
             best_abs_residual = last_abs_residual
             best_scaled_residual = last_scaled_residual
             best_iteration = iterations_used
@@ -1434,6 +1529,8 @@ function _statcom_polish_fixed_chamber_orbit!(
                 best_stop = deepcopy(polish)
                 best_flips = 0
                 best_obs_th_score = _statcom_observer_thermal_native_score(out, polish)
+                best_non_obs_score = _statcom_non_observer_native_score(out, polish)
+                best_full_score = max(best_obs_th_score, best_non_obs_score)
                 best_abs_residual = pol_abs
                 best_scaled_residual = pol_scaled
                 best_iteration = iterations_used
@@ -1469,7 +1566,9 @@ function _statcom_polish_fixed_chamber_orbit!(
                     _statcom_unflatten_thermal(clamp.(_statcom_flatten_thermal(T_km), 290.0, 450.0), T_seed),
                 )
             end
-            _statcom_set_observer_lpf4!(km_cand, _statcom_observer_lpf_fixed_point4(anchor_cand, anchor_out, period_s))
+            if _statcom_observer_lpf_is_open_loop(km_cand.runtime)
+                _statcom_set_observer_lpf4!(km_cand, _statcom_observer_lpf_fixed_point4(anchor_cand, anchor_out, period_s))
+            end
             _statcom_pin_periodic_pi_integrals!(km_cand, u_star[1], u_star[2])
             ticks_prev = anchor_ticks
             direct_cand = km_cand
