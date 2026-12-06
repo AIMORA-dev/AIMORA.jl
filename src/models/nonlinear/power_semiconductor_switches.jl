@@ -1197,8 +1197,9 @@ function apply_power_semiconductor_forward_extinction!(
     time_s::Real,
 )
     previous_forward = device.closed
+    previous_forward || return device
     previous_reverse = device.reverse_diode_conducting
-    _activate_power_semiconductor_tail!(device, Float64(time_s))
+    _activate_power_semiconductor_tail!(device, Float64(time_s); accumulate=true)
     device.closed = false
     device.conduction_direction = Int8(0)
     _record_power_semiconductor_topology_transition!(
@@ -2620,16 +2621,21 @@ end
 
 function _activate_power_semiconductor_tail!(
     device::PowerSemiconductorSwitch,
-    time_s::Float64,
+    time_s::Float64;
+    accumulate::Bool=false,
 )
     fidelity = device.extended_fidelity
     fidelity === nothing && return device
     tail = fidelity.turn_off_tail
     tail === nothing && return device
-    elapsed = tail.active ? max(0.0, time_s - tail.turn_off_time_s) : 0.0
-    surviving_current = tail.active ?
-        tail.initial_current_a * exp(-elapsed / tail.decay_time_s) : 0.0
-    initial_current = surviving_current + max(0.0, device.last_forward_current_a)
+    initial_current = max(0.0, device.last_forward_current_a)
+    if accumulate && tail.active
+        # A directed extinction with no new forward current leaves the
+        # previous episode on its existing decay clock.
+        iszero(initial_current) && return device
+        elapsed = max(0.0, time_s - tail.turn_off_time_s)
+        initial_current += tail.initial_current_a * exp(-elapsed / tail.decay_time_s)
+    end
     if initial_current > tail.cutoff_current_a
         tail.active = true
         tail.current_a = initial_current
