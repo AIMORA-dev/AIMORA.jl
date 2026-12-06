@@ -1183,7 +1183,8 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
         ))
         initial_energy = _vsc_energy_endpoint(runtime, current_time)
         accepted_energy = Ref(initial_energy)
-        topology_invalidating = false
+        topology_invalidating = scheduled_commutation && current_time > 0.0 &&
+            any(v -> v.last_transition_time_s == current_time, runtime.bridge_topology.valves)
         if !scheduled_commutation
             _apply_extended_vsc_boundaries!(integrator, segment_endpoint)
             run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint)
