@@ -1137,15 +1137,20 @@ const _POWER_SEMICONDUCTOR_TAIL_CUTOFF_EVENT = NonlinearDeviceEventSurface(
     scheduled_only=true,
 )
 
-function nonlinear_device_event_surfaces(device::PowerSemiconductorSwitch)
+nonlinear_device_event_surfaces(device::PowerSemiconductorSwitch) =
+    nonlinear_device_event_surfaces(device, Val(false))
+
+function nonlinear_device_event_surfaces(
+    device::PowerSemiconductorSwitch, ::Val{directed_conduction},
+) where {directed_conduction}
     fidelity = device.extended_fidelity
     fidelity === nothing && return ()
     gate_event = power_semiconductor_gate_transition_time(device) === nothing ? () :
         (_POWER_SEMICONDUCTOR_GATE_TRANSITION_EVENT,)
-    extinction_event = device.event_localization_enabled && device.closed &&
+    extinction_event = directed_conduction && device.event_localization_enabled && device.closed &&
         !(device isa PowerSemiconductorSwitch{MetalOxideSemiconductorFieldEffectTransistorJunction}) ?
         (_POWER_SEMICONDUCTOR_FORWARD_EXTINCTION_EVENT,) : ()
-    turn_on_event = device.event_localization_enabled && !device.closed &&
+    turn_on_event = directed_conduction && device.event_localization_enabled && !device.closed &&
         power_semiconductor_forward_turn_on_residual(device) !== nothing ?
         (_POWER_SEMICONDUCTOR_FORWARD_TURN_ON_EVENT,) : ()
     recovery_event = fidelity.recovered_charge === nothing ? () :

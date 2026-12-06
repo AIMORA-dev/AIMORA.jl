@@ -241,6 +241,9 @@ end
 """Return the stable-priority event surfaces currently admitted by a device."""
 nonlinear_device_event_surfaces(::AbstractNonlinearCurrentDevice) = ()
 
+nonlinear_device_event_surfaces(device::AbstractNonlinearCurrentDevice, ::Val{true}) =
+    nonlinear_device_event_surfaces(device)
+
 function nonlinear_device_event_value(
     surface::NonlinearDeviceEventSurface,
     device,

@@ -622,6 +622,7 @@ function _advance_switching_detailed_series_compensator!(integrator)
             endpoint,
             step;
             require_event_root_value=true,
+            directed_conduction_events=true,
             discontinuity_treatment=topology_changed ?
                 :two_backward_euler_half_steps : :none,
             discontinuity_reason=topology_changed ? :topology_change : :none,
