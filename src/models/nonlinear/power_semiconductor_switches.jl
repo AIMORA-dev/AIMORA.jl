@@ -1082,6 +1082,11 @@ const _POWER_SEMICONDUCTOR_RECOVERY_ZERO_EVENT = NonlinearDeviceEventSurface(
     candidate_time=power_semiconductor_recovery_zero_time,
 )
 
+NonlinearNetwork.nonlinear_device_event_requires_value_tolerance(
+    surface::NonlinearDeviceEventSurface,
+    ::PowerSemiconductorSwitch,
+) = surface === _POWER_SEMICONDUCTOR_RECOVERY_ZERO_EVENT
+
 function NonlinearNetwork.nonlinear_device_event_value_tolerance(
     surface::NonlinearDeviceEventSurface,
     device::PowerSemiconductorSwitch,

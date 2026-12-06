@@ -296,6 +296,9 @@ prepare_nonlinear_device_event_substep!(
     companion_method::Symbol,
 ) = prepare_nonlinear_device_step!(device, time_s, step_s, companion_method)
 
+"""Whether this transition owns a physical residual gate in addition to the time bracket."""
+nonlinear_device_event_requires_value_tolerance(::NonlinearDeviceEventSurface, _device) = false
+
 function nonlinear_device_event_value_tolerance(
     ::NonlinearDeviceEventSurface,
     _device,
