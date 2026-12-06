@@ -911,7 +911,11 @@ if AIMORA.solver_available()
         @test all(field -> !occursin("accepted_substep", field.identity), captured.fields)
 
         half_step = preparation.settings.timestep_s / 2
-        AIMORA.Lines.update!(coupled_line, [101.0, -48.0, 23.0, -12.0], half_step)
+        event_companion = Val(AIMORA.Branches.TrapezoidalCompanion)
+        @test_throws ArgumentError AIMORA.Lines.update!(
+            coupled_line, [101.0, -48.0, 23.0, -12.0], half_step,
+        )
+        AIMORA.Lines.update!(coupled_line, [101.0, -48.0, 23.0, -12.0], half_step, event_companion)
         captured, restored = portable_element_owner_roundtrip(
             coupled_line,
             coupled_candidate,
@@ -937,8 +941,8 @@ if AIMORA.solver_available()
         end
 
         voltage = [102.0, -51.0, 25.0, -11.0]
-        AIMORA.Lines.update!(coupled_line, voltage, half_step)
-        AIMORA.Lines.update!(coupled_candidate, voltage, half_step)
+        AIMORA.Lines.update!(coupled_line, voltage, half_step, event_companion)
+        AIMORA.Lines.update!(coupled_candidate, voltage, half_step, event_companion)
         @test coupled_candidate.runtime_state.accepted_time_s == 2 * preparation.settings.timestep_s
         @test AIMORA.CoupledLineRuntime.coupled_line_runtime_snapshot(
             coupled_candidate.runtime_state,
