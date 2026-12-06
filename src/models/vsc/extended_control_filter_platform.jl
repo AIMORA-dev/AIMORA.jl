@@ -760,11 +760,14 @@ function validate_extended_vsc_parameters(parameters::ExtendedVSCParameters)
     scenario = p.scenario
     0.0 <= scenario.fault_start_s < scenario.fault_end_s <= scenario.end_time_s ||
         throw(ArgumentError("VSC fault interval must be ordered inside the horizon"))
-    0.0 <= scenario.dc_sag_start_s < scenario.dc_sag_end_s <= scenario.end_time_s ||
+    (scenario.dc_sag_start_s == scenario.dc_sag_end_s == Inf ||
+        0.0 <= scenario.dc_sag_start_s < scenario.dc_sag_end_s <= scenario.end_time_s) ||
         throw(ArgumentError("VSC DC-sag interval must be ordered inside the horizon"))
-    0.0 <= scenario.block_time_s < scenario.restart_time_s <= scenario.end_time_s ||
+    (scenario.block_time_s == scenario.restart_time_s == Inf ||
+        0.0 <= scenario.block_time_s < scenario.restart_time_s <= scenario.end_time_s) ||
         throw(ArgumentError("VSC block/restart interval must be ordered inside the horizon"))
-    0.0 <= scenario.island_start_s < scenario.reconnect_time_s <= scenario.end_time_s ||
+    (scenario.island_start_s == scenario.reconnect_time_s == Inf ||
+        0.0 <= scenario.island_start_s < scenario.reconnect_time_s <= scenario.end_time_s) ||
         throw(ArgumentError("VSC island/reconnect interval must be ordered inside the horizon"))
     scenario.fault_kind in (:phase_to_ground, :phase_to_phase, :three_phase) ||
         throw(ArgumentError("unsupported VSC fault kind"))

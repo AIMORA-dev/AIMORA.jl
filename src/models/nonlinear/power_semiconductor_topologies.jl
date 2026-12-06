@@ -323,7 +323,11 @@ apply_power_semiconductor_bridge_gate_transitions!(
 
 function _stamp_power_semiconductor_bridge_topology!(admittance, rhs,
     bridge::PowerSemiconductorBridgeTopology, time_s::Float64, dt_s::Float64, method)
-    _bridge_topology_apply_due_gate_transitions!(bridge, time_s)
+    # A localized valve's pending gate is owned by the nonlinear event
+    # solver. Applying it here would mutate the mode during a trial stamp.
+    for valve in bridge.valves
+        _stamp_power_semiconductor_gate_due!(valve, time_s)
+    end
     _validate_bridge_topology_requested_state!(bridge)
     for valve in bridge.valves
         power_semiconductor_has_extended_fidelity(valve) && continue

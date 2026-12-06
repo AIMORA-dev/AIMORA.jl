@@ -1,3 +1,5 @@
+import ..NonlinearNodal
+
 export ExtendedVSCBoundaryOccurrence,
        ExtendedVSCMetrics,
        ExtendedVSCTrace,
@@ -496,7 +498,7 @@ end
 function _extended_vsc_boundary_plan(parameters)
     scenario = parameters.scenario
     return sort!(
-        [
+        filter(row -> isfinite(row[2]), [
             (:fault_begins, scenario.fault_start_s, false),
             (:fault_clears, scenario.fault_end_s, false),
             (:dc_sag_begins, scenario.dc_sag_start_s, false),
@@ -505,13 +507,17 @@ function _extended_vsc_boundary_plan(parameters)
             (:grid_reconnects, scenario.reconnect_time_s, true),
             (:commanded_block, scenario.block_time_s, true),
             (:commanded_restart, scenario.restart_time_s, true),
-        ];
+        ]);
         by=row -> (row[2], String(row[1])),
     )
 end
 
-function _extended_vsc_runtime(parameters, plant_request)
+function _extended_vsc_runtime(parameters, plant_request; initial_dc_link_voltage_v=parameters.dc_source_voltage_v,
+    dc_reference_resistance_ohm=Inf)
     p = SwitchDetailedVSC.validate_extended_vsc_parameters(parameters)
+    initial_dc_link_voltage_v = Float64(initial_dc_link_voltage_v)
+    isfinite(initial_dc_link_voltage_v) && initial_dc_link_voltage_v > 0 ||
+        throw(ArgumentError("initial DC link voltage must be positive and finite"))
     layout = ExtendedVSCNodeLayout(p)
     topology, legs, nonlinear_valves = _extended_vsc_bridge(p, layout)
     dc_link_capacitor = Branches.CapacitorBranch(
@@ -519,7 +525,7 @@ function _extended_vsc_runtime(parameters, plant_request)
         layout.dc_negative,
         p.dc_link_capacitance_f,
         0.0,
-        p.dc_source_voltage_v,
+        initial_dc_link_voltage_v,
         0.0,
     )
     converter_filters = ntuple(phase -> Branches.SeriesRLBranch(
@@ -551,6 +557,13 @@ function _extended_vsc_runtime(parameters, plant_request)
             layout.grid_neutral,
             p.filter.shunt_damping_conductance_s,
         ), 3)
+    dc_reference_resistance_ohm > 0 ||
+        throw(ArgumentError("DC reference resistance must be positive"))
+    if isfinite(dc_reference_resistance_ohm)
+        shunt_damping = (shunt_damping...,
+            Branches.ConductanceBranch(layout.dc_positive, 0, inv(Float64(dc_reference_resistance_ohm))),
+            Branches.ConductanceBranch(layout.dc_negative, 0, inv(Float64(dc_reference_resistance_ohm))))
+    end
     neutral_filter = p.wire_form === SwitchDetailedVSC.FourWireForm ?
         Branches.SeriesRLBranch(
             layout.neutral_pole,
@@ -592,9 +605,9 @@ function _extended_vsc_runtime(parameters, plant_request)
     append!(elements, grid_loads)
     neutral_grounding === nothing || push!(elements, neutral_grounding)
     linear_system = Nodal.NodalSystem(layout.node_count, elements)
-    linear_system.v[layout.dc_positive] = 0.5 * p.dc_source_voltage_v
-    linear_system.v[layout.dc_negative] = -0.5 * p.dc_source_voltage_v
-    dc_link_capacitor.v_prev = p.dc_source_voltage_v
+    linear_system.v[layout.dc_positive] = 0.5 * initial_dc_link_voltage_v
+    linear_system.v[layout.dc_negative] = -0.5 * initial_dc_link_voltage_v
+    dc_link_capacitor.v_prev = initial_dc_link_voltage_v
     for phase in 1:3
         voltage = _extended_vsc_grid_source_voltage(grid_sources[phase], 0.0)
         linear_system.v[layout.pole[phase]] = voltage
@@ -960,11 +973,199 @@ function _next_extended_vsc_boundary(runtime, current_time_s, endpoint_time_s)
     return boundary_time <= endpoint_time_s ? boundary_time : Inf
 end
 
-function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s)
+# Mode changes at fixed stored junction charge preserve the terminal voltage.
+# Once a mode changes, evaluate the next guard using that mode's channel law.
+function _vsc_forward_extinction(device, _time_s)
+    device.closed || return nothing
+    return device.on_conductance * (device.last_voltage - device.forward_voltage_drop_v) -
+        device.holding_current
+end
+
+function _vsc_reverse_extinction(device, _time_s)
+    device.reverse_diode_conducting || return nothing
+    diode = something(device.antiparallel_diode)
+    return -diode.on_conductance_s * (device.last_voltage + diode.forward_voltage_v) -
+        diode.holding_current_a
+end
+
+const _VSC_CONDUCTION_SURFACES = (
+    NonlinearNodal.NonlinearDeviceEventSurface(
+        :vsc_forward_extinction, _vsc_forward_extinction,
+        Nonlinear.apply_power_semiconductor_forward_extinction!;
+        direction=:falling, priority=-8, topology_invalidating=true),
+    NonlinearNodal.NonlinearDeviceEventSurface(
+        :vsc_reverse_extinction, _vsc_reverse_extinction,
+        Nonlinear.apply_power_semiconductor_reverse_extinction!;
+        direction=:falling, priority=-8, topology_invalidating=true),
+    NonlinearNodal.NonlinearDeviceEventSurface(
+        :vsc_forward_turn_on, Nonlinear.power_semiconductor_forward_turn_on_residual,
+        Nonlinear.apply_power_semiconductor_forward_turn_on!;
+        direction=:rising, priority=-7, topology_invalidating=true),
+    NonlinearNodal.NonlinearDeviceEventSurface(
+        :vsc_reverse_turn_on, Nonlinear.power_semiconductor_reverse_turn_on_residual,
+        Nonlinear.apply_power_semiconductor_reverse_turn_on!;
+        direction=:rising, priority=-7, topology_invalidating=true),
+)
+
+function _vsc_conduction_surfaces(device)
+    return device isa Nonlinear.PowerSemiconductorSwitch{Nonlinear.InsulatedGateBipolarTransistorJunction} ?
+        _VSC_CONDUCTION_SURFACES : ()
+end
+
+function _resolve_vsc_boundary_conduction!(bridge, time_s)
+    for valve in bridge.valves
+        seen = Set{Tuple{Bool,Bool}}()
+        while true
+            mode = (valve.closed, valve.reverse_diode_conducting)
+            mode in seen && throw(ArgumentError(
+                "VSC conduction modes cycle at $time_s s on valve $((valve.a, valve.b))",
+            ))
+            push!(seen, mode)
+            for surface in _vsc_conduction_surfaces(valve)
+                value = NonlinearNodal.nonlinear_device_event_value(surface, valve, time_s)
+                value === nothing && continue
+                violated = surface.direction === :rising ? value > 0.0 : value < 0.0
+                violated || continue
+                NonlinearNodal.apply_nonlinear_device_event!(surface, valve, time_s)
+                break
+            end
+            mode == (valve.closed, valve.reverse_diode_conducting) && break
+        end
+    end
+    return nothing
+end
+
+function _vsc_conduction_modes(bridge)
+    return map(valve -> (valve.closed, valve.reverse_diode_conducting), bridge.valves)
+end
+
+# The series-L three-wire converter has one floating capacitive component.
+# Its common-mode voltage is pinned by the DC references. Only voltage rates,
+# not node voltages or held inductor currents, change at a valve event.
+function _refresh_vsc_edge_history!(runtime, time_s)
+    layout = runtime.layout
+    bridge = runtime.bridge_topology
+    _resolve_vsc_boundary_conduction!(bridge, time_s)
+    voltage = _extended_vsc_linear_system(runtime).v
+    dynamic_nodes = (layout.dc_positive, layout.dc_negative, layout.pole...)
+    rate_nodes = collect(dynamic_nodes[2:end])
+    rows = zeros(length(voltage))
+    capacitance = zeros(length(voltage), length(voltage))
+    function add_current!(a, b, current)
+        rows[a] += current
+        b == 0 || (rows[b] -= current)
+    end
+    function add_capacitance!(a, b, c)
+        capacitance[a, a] += c
+        capacitance[b, b] += c
+        capacitance[a, b] -= c
+        capacitance[b, a] -= c
+    end
+    drop(a, b) = Branches.branch_voltage(voltage, a, b)
+    link = runtime.dc_link_capacitor
+    add_capacitance!(link.a, link.b, link.c)
+    pack = runtime.dc_source
+    add_current!(pack.a, pack.b, pack.g * (drop(pack.a, pack.b) - pack.value(time_s)))
+    for branch in runtime.converter_filters
+        add_current!(branch.a, branch.b, branch.i_prev)
+    end
+    for branch in (runtime.shunt_damping..., runtime.grid_loads...)
+        add_current!(branch.a, branch.b, branch.g * drop(branch.a, branch.b))
+    end
+    for source in runtime.grid_sources
+        _extended_vsc_grid_source_connected(source, time_s) || continue
+        a, b = source.phase_node, source.neutral_node
+        add_current!(a, b, (drop(a, b) - _extended_vsc_grid_source_voltage(source, time_s)) /
+            source.resistance_ohm)
+    end
+
+    valve_currents = map(bridge.valves) do valve
+        v = drop(valve.a, valve.b)
+        fidelity = valve.extended_fidelity
+        junction = fidelity.junction_charge
+        snubber = valve.snubber
+        channel, _ = Nonlinear._power_semiconductor_channel_current_jacobian(valve, v)
+        snubber_current = (v - snubber.capacitor_voltage_v) / snubber.resistance_ohm
+        c = Nonlinear.power_semiconductor_junction_capacitance(junction, v)
+        add_capacitance!(valve.a, valve.b, c)
+        add_current!(valve.a, valve.b, channel + snubber_current)
+        (; v, channel, snubber_current, c)
+    end
+    rates = zeros(length(voltage))
+    rates[rate_nodes] = -(capacitance[rate_nodes, rate_nodes] \ rows[rate_nodes])
+    residual = rows + capacitance * rates
+    options = runtime.nonlinear_system.options
+    limits = options.current_absolute_tolerance_a .+
+        options.current_relative_tolerance .* runtime.nonlinear_system.scales.node_current_a
+    all(abs.(residual) .<= limits) || throw(ArgumentError(
+        "fixed-storage VSC edge fails right-limit nodal KCL at $time_s s: $residual",
+    ))
+    link.i_prev = link.i_last = link.c * (rates[link.a] - rates[link.b])
+    for (valve, current) in zip(bridge.valves, valve_currents)
+        junction = valve.extended_fidelity.junction_charge
+        displacement = current.c * (rates[valve.a] - rates[valve.b])
+        junction.last_displacement_current_a = displacement
+        valve.snubber.previous_current_a = valve.snubber.last_current_a = current.snubber_current
+        valve.last_snubber_current_a = current.snubber_current
+        valve.last_forward_current_a = valve.closed ? current.channel : 0.0
+        valve.last_reverse_diode_current_a = valve.reverse_diode_conducting ? -current.channel : 0.0
+        valve.last_current = current.channel + displacement + current.snubber_current
+        valve.last_semiconductor_loss_w = max(0.0, current.v * current.channel)
+    end
+    return nothing
+end
+
+function _vsc_energy_endpoint(runtime, time_s)
+    measurement = _extended_vsc_measurement(runtime, time_s)
+    return (
+        _extended_vsc_power(runtime, measurement, time_s),
+        _extended_vsc_stored_energy(runtime),
+        _extended_vsc_linear_companion_accounting(runtime),
+    )
+end
+
+function _accumulate_vsc_interval_energy!(runtime, initial, final, segment_step;
+    backward_euler::Bool=false)
+    initial_accounting, initial_stored_energy_j, initial_linear_companion = initial
+    final_accounting, final_stored_energy_j, final_linear_companion = final
+    initial_companion_energy_residual_j = initial_accounting.bridge.companion_energy_residual_j
+    left_weight = backward_euler ? 0.0 : 0.5
+    right_weight = 1.0 - left_weight
+    companion_power(endpoint) = endpoint.capacitor_power_w +
+        endpoint.inductor_power_w - endpoint.inductor_dissipated_power_w
+    linear_companion_energy_residual_j = segment_step * (
+        left_weight * companion_power(initial_linear_companion) +
+        right_weight * companion_power(final_linear_companion)
+    ) - (
+        final_linear_companion.capacitor_stored_energy_j -
+        initial_linear_companion.capacitor_stored_energy_j +
+        final_linear_companion.inductor_stored_energy_j -
+        initial_linear_companion.inductor_stored_energy_j
+    )
+    runtime.cumulative_linear_companion_energy_residual_j +=
+        linear_companion_energy_residual_j
+    runtime.cumulative_energy_residual_j += segment_step * (
+        left_weight * (initial_accounting.external_power_w - initial_accounting.dissipated_power_w) +
+        right_weight * (final_accounting.external_power_w - final_accounting.dissipated_power_w)
+    ) - (final_stored_energy_j - initial_stored_energy_j) -
+        (final_accounting.bridge.companion_energy_residual_j -
+         initial_companion_energy_residual_j) -
+        linear_companion_energy_residual_j
+    return nothing
+end
+
+function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s;
+    scheduled_commutation::Bool=false, private_network_step=nothing)
     runtime = integrator.runtime
     current_time = start_time_s
     tolerance = runtime.parameters.scheduler_tick_s * 1.0e-9
     while current_time < endpoint_time_s - tolerance
+        if scheduled_commutation
+            before = _vsc_conduction_modes(runtime.bridge_topology)
+            _resolve_vsc_boundary_conduction!(runtime.bridge_topology, current_time)
+            before == _vsc_conduction_modes(runtime.bridge_topology) ||
+                _refresh_vsc_edge_history!(runtime, current_time)
+        end
         task_time = next_sampled_task_time(
             integrator.scheduler,
             current_time,
@@ -972,77 +1173,77 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
             tolerance_s=tolerance,
         )
         boundary_time = _next_extended_vsc_boundary(runtime, current_time, endpoint_time_s)
-        segment_endpoint = min(endpoint_time_s, task_time, boundary_time)
+        gate_time = scheduled_commutation ?
+            Nonlinear.power_semiconductor_bridge_gate_transition_time(runtime.bridge_topology) :
+            nothing
+        segment_endpoint = min(endpoint_time_s, task_time, boundary_time, something(gate_time, Inf))
         segment_step = segment_endpoint - current_time
         segment_step > tolerance || throw(ArgumentError(
             "extended VSC scheduler produced a nonadvancing interval",
         ))
-        initial_measurement = _extended_vsc_measurement(runtime, current_time)
-        initial_accounting = _extended_vsc_power(
-            runtime,
-            initial_measurement,
-            current_time,
-        )
-        initial_stored_energy_j = _extended_vsc_stored_energy(runtime)
-        initial_companion_energy_residual_j =
-            initial_accounting.bridge.companion_energy_residual_j
-        initial_linear_companion = _extended_vsc_linear_companion_accounting(runtime)
-        _apply_extended_vsc_boundaries!(integrator, segment_endpoint)
-        run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint)
-        Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
-            runtime.bridge_topology,
-            segment_endpoint,
-        )
-        topology_invalidating = sampled_task_scheduler_last_run_invalidated_power(
-            integrator.scheduler,
-        )
-        result = advance_nonlinear_step!(
-            runtime.nonlinear_system,
-            segment_endpoint,
-            segment_step;
-            discontinuity_treatment=topology_invalidating ?
-                :two_backward_euler_half_steps : :none,
-            discontinuity_reason=topology_invalidating ? :topology_change : :none,
-        )
-        result.accepted || throw(something(result.failure))
-        runtime.maximum_nonlinear_kcl_residual_a = max(
-            runtime.maximum_nonlinear_kcl_residual_a,
-            result.diagnostics.maximum_kcl_residual_a,
-        )
-        runtime.last_nonlinear_kcl_residual_a =
-            result.diagnostics.maximum_kcl_residual_a
-        final_measurement = _extended_vsc_measurement(runtime, segment_endpoint)
-        final_accounting = _extended_vsc_power(
-            runtime,
-            final_measurement,
-            segment_endpoint,
-        )
-        final_stored_energy_j = _extended_vsc_stored_energy(runtime)
-        final_linear_companion = _extended_vsc_linear_companion_accounting(runtime)
-        linear_companion_energy_residual_j = 0.5 * segment_step * (
-            initial_linear_companion.capacitor_power_w +
-            final_linear_companion.capacitor_power_w +
-            initial_linear_companion.inductor_power_w +
-            final_linear_companion.inductor_power_w -
-            initial_linear_companion.inductor_dissipated_power_w -
-            final_linear_companion.inductor_dissipated_power_w
-        ) - (
-            final_linear_companion.capacitor_stored_energy_j -
-            initial_linear_companion.capacitor_stored_energy_j +
-            final_linear_companion.inductor_stored_energy_j -
-            initial_linear_companion.inductor_stored_energy_j
-        )
-        runtime.cumulative_linear_companion_energy_residual_j +=
-            linear_companion_energy_residual_j
-        runtime.cumulative_energy_residual_j += 0.5 * segment_step * (
-            initial_accounting.external_power_w -
-            initial_accounting.dissipated_power_w +
-            final_accounting.external_power_w -
-            final_accounting.dissipated_power_w
-        ) - (final_stored_energy_j - initial_stored_energy_j) -
-            (final_accounting.bridge.companion_energy_residual_j -
-             initial_companion_energy_residual_j) -
-            linear_companion_energy_residual_j
+        initial_energy = _vsc_energy_endpoint(runtime, current_time)
+        accepted_energy = Ref(initial_energy)
+        topology_invalidating = false
+        if !scheduled_commutation
+            _apply_extended_vsc_boundaries!(integrator, segment_endpoint)
+            run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint)
+            Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
+                runtime.bridge_topology, segment_endpoint,
+            )
+            topology_invalidating = sampled_task_scheduler_last_run_invalidated_power(
+                integrator.scheduler,
+            )
+        end
+        observe_substep = function (_, time, step, method, _)
+            final_energy = _vsc_energy_endpoint(runtime, time)
+            _accumulate_vsc_interval_energy!(runtime, accepted_energy[], final_energy, step;
+                backward_euler=method === Branches.BackwardEulerCompanion)
+            accepted_energy[] = final_energy
+            return nothing
+        end
+        refresh_edge = function (_, time)
+            _refresh_vsc_edge_history!(runtime, time)
+            accepted_energy[] = _vsc_energy_endpoint(runtime, time)
+            return nothing
+        end
+        if private_network_step === nothing
+            result = advance_nonlinear_step!(
+                runtime.nonlinear_system,
+                segment_endpoint,
+                segment_step;
+                discontinuity_treatment=topology_invalidating ?
+                    :two_backward_euler_half_steps : :none,
+                discontinuity_reason=topology_invalidating ? :topology_change : :none,
+                (scheduled_commutation ? (; additional_event_surfaces=_vsc_conduction_surfaces,
+                    post_event_refresh=refresh_edge, accepted_substep_observer=observe_substep) : (;))...,
+            )
+            result.accepted || throw(something(result.failure))
+            runtime.maximum_nonlinear_kcl_residual_a = max(
+                runtime.maximum_nonlinear_kcl_residual_a,
+                result.diagnostics.maximum_kcl_residual_a,
+            )
+            runtime.last_nonlinear_kcl_residual_a =
+                result.diagnostics.maximum_kcl_residual_a
+        else
+            private_network_step(runtime, current_time, segment_endpoint)
+        end
+        if !scheduled_commutation
+            _accumulate_vsc_interval_energy!(
+                runtime, initial_energy, _vsc_energy_endpoint(runtime, segment_endpoint), segment_step,
+            )
+        end
+        if scheduled_commutation
+            before = _vsc_conduction_modes(runtime.bridge_topology)
+            if private_network_step !== nothing
+                Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
+                    runtime.bridge_topology, segment_endpoint,
+                )
+            end
+            _apply_extended_vsc_boundaries!(integrator, segment_endpoint)
+            run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint)
+            before == _vsc_conduction_modes(runtime.bridge_topology) ||
+                _refresh_vsc_edge_history!(runtime, segment_endpoint)
+        end
         current_time = segment_endpoint
     end
     return runtime
@@ -1214,15 +1415,54 @@ function _record_extended_vsc_sample!(recorder, runtime, time_s)
 end
 
 """Construct the complete coupled extended-VSC private runtime."""
+# This initialization is scoped to a converter-isolated precharge with
+# zero filter current. At the contactor instant, the capacitor imposes a
+# voltage constraint instead of a finite-step companion.
+function _initialize_precharged_vsc!(runtime, link_voltage_v)
+    runtime.parameters.wire_form === SwitchDetailedVSC.ThreeWireForm &&
+        runtime.parameters.filter.family === SwitchDetailedVSC.SeriesLFilter &&
+        all(branch -> iszero(branch.i_prev) && iszero(branch.i_last), runtime.converter_filters) ||
+        throw(ArgumentError("precharged initialization requires a three-wire series-L VSC with zero filter current"))
+    layout = runtime.layout
+    constraint = NonlinearNodal.IdealVoltageConstraint(
+        (layout.dc_positive, layout.dc_negative), (1.0, -1.0), link_voltage_v)
+    elements = Any[runtime.bridge_topology, runtime.dc_source]
+    append!(elements, runtime.shunt_damping)
+    append!(elements, runtime.grid_sources)
+    append!(elements, runtime.grid_loads)
+    original = _extended_vsc_linear_system(runtime)
+    network = Nodal.NodalSystem(layout.node_count, elements)
+    copyto!(network.v, original.v)
+    scales = NonlinearNodal.NonlinearNetworkScales(layout.node_count, 1;
+        nominal_voltage_v=runtime.parameters.dc_source_voltage_v,
+        nominal_current_a=runtime.parameters.current_limit_a)
+    system = NonlinearNodalSystem(network, runtime.bridge_topology.valves;
+        scales, ideal_constraints=(constraint,))
+    result = solve_nonlinear_algebraic_state!(system, 0.0, runtime.parameters.timestep_s)
+    result.accepted || throw(something(result.failure))
+    copyto!(original.v, result.voltage_v)
+    capacitor = runtime.dc_link_capacitor
+    capacitor.v_prev = Branches.branch_voltage(original.v, capacitor.a, capacitor.b)
+    capacitor.i_prev = capacitor.i_last = only(result.constraint_current_a)
+    for branch in runtime.converter_filters
+        branch.v_prev = Branches.branch_voltage(original.v, branch.a, branch.b)
+    end
+    return result
+end
+
 function configure_extended_vsc(
     parameters::SwitchDetailedVSC.ExtendedVSCParameters=
         SwitchDetailedVSC.ExtendedVSCParameters();
+    initial_dc_link_voltage_v::Real=parameters.dc_source_voltage_v,
+    dc_reference_resistance_ohm::Real=Inf,
+    preserve_initial_storage::Bool=false,
     plant_request::SwitchDetailedVSC.ExtendedVSCPlantRequest=
         SwitchDetailedVSC.ExtendedVSCPlantRequest(
             available_active_power_w=parameters.rated_power_va,
         ),
 )
-    runtime = _extended_vsc_runtime(parameters, plant_request)
+    runtime = _extended_vsc_runtime(parameters, plant_request; initial_dc_link_voltage_v,
+        dc_reference_resistance_ohm)
     scheduler, controller, pwm = _extended_vsc_scheduler(runtime)
     sample_count = round(Int, parameters.scenario.end_time_s / parameters.timestep_s) + 1
     integrator = ExtendedVSCIntegrator(
@@ -1247,32 +1487,37 @@ function configure_extended_vsc(
             runtime.bridge_topology,
             0.0,
         )
-        result = solve_nonlinear_algebraic_state!(
-            runtime.nonlinear_system,
-            0.0,
-            parameters.timestep_s,
-        )
-        result.accepted || throw(something(result.failure))
-        accepted_voltage = _extended_vsc_linear_system(runtime).v
-        Branches.update!(
-            runtime.dc_link_capacitor,
-            accepted_voltage,
-            parameters.timestep_s,
-        )
-        foreach(runtime.converter_filters) do branch
-            Branches.update!(branch, accepted_voltage, parameters.timestep_s)
+        result = if preserve_initial_storage
+            _initialize_precharged_vsc!(runtime, initial_dc_link_voltage_v)
+        else
+            initial = solve_nonlinear_algebraic_state!(
+                runtime.nonlinear_system,
+                0.0,
+                parameters.timestep_s,
+            )
+            initial.accepted || throw(something(initial.failure))
+            accepted_voltage = _extended_vsc_linear_system(runtime).v
+            Branches.update!(
+                runtime.dc_link_capacitor,
+                accepted_voltage,
+                parameters.timestep_s,
+            )
+            foreach(runtime.converter_filters) do branch
+                Branches.update!(branch, accepted_voltage, parameters.timestep_s)
+            end
+            runtime.grid_filters === nothing || foreach(runtime.grid_filters) do branch
+                Branches.update!(branch, accepted_voltage, parameters.timestep_s)
+            end
+            runtime.shunt_capacitors === nothing || foreach(runtime.shunt_capacitors) do branch
+                Branches.update!(branch, accepted_voltage, parameters.timestep_s)
+            end
+            runtime.neutral_filter === nothing || Branches.update!(
+                runtime.neutral_filter,
+                accepted_voltage,
+                parameters.timestep_s,
+            )
+            initial
         end
-        runtime.grid_filters === nothing || foreach(runtime.grid_filters) do branch
-            Branches.update!(branch, accepted_voltage, parameters.timestep_s)
-        end
-        runtime.shunt_capacitors === nothing || foreach(runtime.shunt_capacitors) do branch
-            Branches.update!(branch, accepted_voltage, parameters.timestep_s)
-        end
-        runtime.neutral_filter === nothing || Branches.update!(
-            runtime.neutral_filter,
-            accepted_voltage,
-            parameters.timestep_s,
-        )
         runtime.maximum_nonlinear_kcl_residual_a = max(
             runtime.maximum_nonlinear_kcl_residual_a,
             result.diagnostics.maximum_kcl_residual_a,
@@ -1290,7 +1535,8 @@ function configure_extended_vsc(
 end
 
 """Advance one exact accepted electrical step atomically."""
-function advance_extended_vsc!(integrator::ExtendedVSCIntegrator)
+function advance_extended_vsc!(integrator::ExtendedVSCIntegrator;
+    scheduled_commutation::Bool=false, private_network_step=nothing)
     integrator.failed && throw(ArgumentError(
         "extended VSC integrator is terminally failed: $(integrator.last_failure)",
     ))
@@ -1311,7 +1557,8 @@ function advance_extended_vsc!(integrator::ExtendedVSCIntegrator)
         _extended_vsc_network_window!(
             integrator,
             (next_step - 1) * p.timestep_s,
-            time_s,
+            time_s;
+            scheduled_commutation, private_network_step,
         )
         _record_extended_vsc_sample!(integrator.recorder, integrator.runtime, time_s)
         _commit_extended_vsc_transaction!(integrator.transaction)

@@ -1656,13 +1656,26 @@ function update!(b::CoupledSeriesRLBranch, v, dt::Float64)
     return nothing
 end
 
+function capacitor_companion_current(b::CapacitorBranch, voltage, dt, method)
+    a = b.a == 0 ? 0.0 : voltage[b.a]
+    negative_b = b.b == 0 ? 0.0 : -voltage[b.b]
+    drop = a + negative_b
+    rounded_b = drop - a
+    low = (a - (drop - rounded_b)) + (negative_b - rounded_b)
+    increment = (drop - b.v_prev) + low
+    g, _ = companion(b, dt, method)
+    history = method isa Val{TrapezoidalCompanion} ? b.i_prev : 0.0
+    return muladd(g, increment, -history)
+end
+
 function update!(b::CapacitorBranch, v, dt::Float64)
-    g, ih = companion(b, dt)
-    vb = branch_voltage(v, b.a, b.b)
-    i = g * vb + ih
-    b.v_prev = vb
-    b.i_prev = i
-    b.i_last = i
+    return _accept_capacitor_companion!(b, v, dt, Val(TrapezoidalCompanion))
+end
+
+function _accept_capacitor_companion!(b, voltage, dt, method)
+    current = capacitor_companion_current(b, voltage, dt, method)
+    b.v_prev = branch_voltage(voltage, b.a, b.b)
+    b.i_prev = b.i_last = current
     return nothing
 end
 
@@ -1688,7 +1701,7 @@ function update!(
 end
 
 function _update_scalar_companion!(
-    branch::Union{SeriesRLBranch,CapacitorBranch},
+    branch::SeriesRLBranch,
     voltage,
     dt::Float64,
     method,
@@ -1707,11 +1720,15 @@ end
 
 
 update!(
-    branch::Union{SeriesRLBranch,CapacitorBranch},
+    branch::SeriesRLBranch,
     voltage,
     dt::Float64,
     method::Val{BackwardEulerCompanion},
 ) = _update_scalar_companion!(branch, voltage, dt, method)
+
+update!(
+    branch::CapacitorBranch, voltage, dt::Float64, method::Val{BackwardEulerCompanion},
+) = _accept_capacitor_companion!(branch, voltage, dt, method)
 
 update!(
     branch::Union{SeriesRLBranch,CapacitorBranch},

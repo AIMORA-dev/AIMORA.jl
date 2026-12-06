@@ -1547,6 +1547,26 @@ function _power_semiconductor_channel_current_jacobian(
     return device.off_conductance * voltage_v, device.off_conductance
 end
 
+function _junction_charge_increment(junction, voltage)
+    previous = junction.previous_voltage_v
+    c = junction.zero_bias_capacitance_f
+    scale = junction.junction_voltage_v
+    power = 1.0 - junction.grading_exponent
+    charge(v) = v >= 0.0 ? c * v :
+        -c * scale * expm1(power * log1p(-v / scale)) / power
+    defect = previous >= 0.0 ?
+        fma(c, previous, -junction.previous_charge_c) :
+        charge(previous) - junction.previous_charge_c
+    voltage >= 0.0 && previous >= 0.0 &&
+        return muladd(c, voltage - previous, defect)
+    if voltage < 0.0 && previous < 0.0
+        delta = -c * scale * exp(power * log1p(-previous / scale)) *
+            expm1(power * log1p(-(voltage - previous) / (scale - previous))) / power
+        return delta + defect
+    end
+    return (charge(voltage) - charge(previous)) + defect
+end
+
 function _power_semiconductor_dynamic_current_jacobian(
     fidelity::PowerSemiconductorExtendedFidelity,
     voltage_v::Float64,
@@ -1564,16 +1584,17 @@ function _power_semiconductor_dynamic_current_jacobian(
     jacobian_s = 0.0
     junction = fidelity.junction_charge
     if junction !== nothing
-        charge, capacitance = _power_semiconductor_junction_charge_capacitance(
+        _, capacitance = _power_semiconductor_junction_charge_capacitance(
             junction,
             voltage_v,
         )
+        charge_increment = _junction_charge_increment(junction, voltage_v)
         if fidelity.candidate_method === :trapezoidal
-            current_a += 2.0 * (charge - junction.previous_charge_c) / step_s -
+            current_a += 2.0 * charge_increment / step_s -
                 junction.last_displacement_current_a
             jacobian_s += 2.0 * capacitance / step_s
         else
-            current_a += (charge - junction.previous_charge_c) / step_s
+            current_a += charge_increment / step_s
             jacobian_s += capacitance / step_s
         end
     end
@@ -1738,32 +1759,11 @@ function _accept_power_semiconductor_state!(
             previous_voltage_v,
         )
         previous_displacement_current_a = junction.last_displacement_current_a
-        displacement_current_a = current_a - channel_current_a -
-            accepted_tail_current_a - snubber_current_a
-        if terminal_jacobian_s === nothing
-            charge, capacitance = _power_semiconductor_junction_charge_capacitance(
-                junction,
-                voltage_v,
-            )
-        else
-            size(terminal_jacobian_s) == (2, 2) || throw(DimensionMismatch(
-                "power semiconductor requires a two-by-two accepted terminal Jacobian",
-            ))
-            dynamic_jacobian_s = (
-                terminal_jacobian_s[1, 1] -
-                channel_jacobian_s -
-                snubber_jacobian_s
-            )
-            if fidelity.candidate_method === :trapezoidal
-                capacitance = 0.5 * dynamic_jacobian_s * step_s
-                charge = previous_charge_c + 0.5 * step_s * (
-                    junction.last_displacement_current_a + displacement_current_a
-                )
-            else
-                capacitance = dynamic_jacobian_s * step_s
-                charge = previous_charge_c + step_s * displacement_current_a
-            end
-        end
+        _, capacitance = _power_semiconductor_junction_charge_capacitance(junction, voltage_v)
+        increment = _junction_charge_increment(junction, voltage_v)
+        displacement_current_a = fidelity.candidate_method === :trapezoidal ?
+            2.0 * increment / step_s - previous_displacement_current_a : increment / step_s
+        charge = previous_charge_c + increment
         junction.previous_voltage_v = voltage_v
         junction.previous_charge_c = charge
         junction.last_capacitance_f = capacitance
