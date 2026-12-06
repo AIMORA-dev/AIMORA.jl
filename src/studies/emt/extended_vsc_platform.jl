@@ -324,20 +324,42 @@ function _restore_extended_vsc_runtime!(runtime, checkpoint)
     return runtime
 end
 
-mutable struct ExtendedVSCRuntimeTransaction{R,C,T}
+mutable struct ExtendedVSCRuntimeTransaction{R,C}
     runtime::R
     checkpoint::C
-    restorer::T
     active::Bool
 end
 
+const _EXTENDED_VSC_TRANSACTION_RESTORERS =
+    WeakKeyDict{ExtendedVSCRuntimeTransaction,Any}()
+const _LAST_EXTENDED_VSC_TX =
+    Ref{Union{Nothing,ExtendedVSCRuntimeTransaction}}(nothing)
+const _LAST_EXTENDED_VSC_RESTORER = Ref{Any}(nothing)
+
+@inline function _extended_vsc_transaction_restorer!(
+    transaction::ExtendedVSCRuntimeTransaction,
+)
+    if transaction === _LAST_EXTENDED_VSC_TX[]
+        return _LAST_EXTENDED_VSC_RESTORER[]
+    end
+    restorer = get!(
+        TimestepStateRestorer,
+        _EXTENDED_VSC_TRANSACTION_RESTORERS,
+        transaction,
+    )
+    _LAST_EXTENDED_VSC_TX[] = transaction
+    _LAST_EXTENDED_VSC_RESTORER[] = restorer
+    return restorer
+end
+
 function ExtendedVSCRuntimeTransaction(runtime::ExtendedVSCRuntime)
-    return ExtendedVSCRuntimeTransaction(
+    transaction = ExtendedVSCRuntimeTransaction(
         runtime,
         _extended_vsc_runtime_checkpoint(runtime),
-        TimestepStateRestorer(),
         false,
     )
+    _extended_vsc_transaction_restorer!(transaction)
+    return transaction
 end
 
 function _capture_extended_vsc_runtime!(
@@ -390,7 +412,7 @@ function _begin_extended_vsc_transaction!(transaction::ExtendedVSCRuntimeTransac
     transaction.checkpoint = _capture_extended_vsc_runtime!(
         transaction.checkpoint,
         transaction.runtime,
-        transaction.restorer,
+        _extended_vsc_transaction_restorer!(transaction),
     )
     transaction.active = true
     return transaction
