@@ -1316,6 +1316,11 @@ function _statcom_observer_thermal_native_score(
     return score
 end
 
+"""
+Evaluate the aggregate shortlist merit across non-observer electrical, winding,
+PLL/PI, and held-command P/Q rows under native denominators. Used to shortlist
+fixed-chamber candidates; full four-family release scoring remains authoritative.
+"""
 function _statcom_non_observer_native_score(
     cand_in::STATCOMIntegrator,
     out_raw::STATCOMIntegrator,
@@ -1345,6 +1350,7 @@ function _statcom_non_observer_native_score(
         end
     end
     cs0, cs1 = rt0.control_state, rt1.control_state
+    hc0, hc1 = rt0.held_command, rt1.held_command
     da = rem(cs1.angle_rad - cs0.angle_rad, 2pi, RoundNearest)
     score = max(
         score,
@@ -1353,6 +1359,8 @@ function _statcom_non_observer_native_score(
         native_ratio(cs0.pll_integral_rad_per_s, cs1.pll_integral_rad_per_s),
         native_ratio(cs0.direct_current_integral_v, cs1.direct_current_integral_v),
         native_ratio(cs0.quadrature_current_integral_v, cs1.quadrature_current_integral_v),
+        native_ratio(hc0.active_power_w, hc1.active_power_w),
+        native_ratio(hc0.reactive_power_var, hc1.reactive_power_var),
     )
     return score
 end
@@ -1479,6 +1487,9 @@ function _statcom_polish_fixed_chamber_orbit!(
             anchor_ticks = ticks_out
         end
 
+        # Bound the selected aggregate infinity-norm shortlist merits
+        # (full_score, non_obs_score, obs_th_score) rather than per-row
+        # coordinate dominance; full four-family release scoring remains external.
         better_candidate = if flips == 0 && best_flips > 0
             true
         elseif flips > 0 && best_flips == 0
