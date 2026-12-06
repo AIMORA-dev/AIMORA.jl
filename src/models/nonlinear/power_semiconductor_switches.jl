@@ -1199,7 +1199,7 @@ function apply_power_semiconductor_forward_extinction!(
     previous_forward = device.closed
     previous_forward || return device
     previous_reverse = device.reverse_diode_conducting
-    _activate_power_semiconductor_tail!(device, Float64(time_s); accumulate=true)
+    _activate_power_semiconductor_tail!(device, Float64(time_s))
     device.closed = false
     device.conduction_direction = Int8(0)
     _record_power_semiconductor_topology_transition!(
@@ -1464,7 +1464,6 @@ function _update_power_semiconductor_sampled_state!(
 )
     if !device.gate_driver.applied_on && device.closed
         if abs(device.last_forward_current_a) <= device.gate_turn_off_current_limit_a
-            _activate_power_semiconductor_tail!(device, device.last_evaluation_time_s)
             device.closed = false
             device.conduction_direction = Int8(0)
             device.gate_turn_off_disposition = :accepted
@@ -1553,6 +1552,9 @@ function update!(
         previous_forward = device.closed
         previous_reverse = device.reverse_diode_conducting
         _update_power_semiconductor_sampled_state!(device)
+        if previous_forward && !device.closed
+            _activate_power_semiconductor_tail!(device, device.last_evaluation_time_s)
+        end
         _update_power_semiconductor_reverse_state!(device)
         _record_power_semiconductor_topology_transition!(
             device,
@@ -2455,6 +2457,9 @@ function update!(
         previous_forward = device.closed
         previous_reverse = device.reverse_diode_conducting
         _update_power_semiconductor_sampled_state!(device)
+        if previous_forward && !device.closed
+            _activate_power_semiconductor_tail!(device, device.last_evaluation_time_s)
+        end
         _update_power_semiconductor_reverse_state!(device)
         _record_power_semiconductor_topology_transition!(
             device,
@@ -2621,17 +2626,16 @@ end
 
 function _activate_power_semiconductor_tail!(
     device::PowerSemiconductorSwitch,
-    time_s::Float64;
-    accumulate::Bool=false,
+    time_s::Float64,
 )
     fidelity = device.extended_fidelity
     fidelity === nothing && return device
     tail = fidelity.turn_off_tail
     tail === nothing && return device
     initial_current = max(0.0, device.last_forward_current_a)
-    if accumulate && tail.active
-        # A directed extinction with no new forward current leaves the
-        # previous episode on its existing decay clock.
+    model = fidelity.declared_model
+    if tail.active && model !== nothing && model.schema === _EXPONENTIAL_TAIL_SUPERPOSITION_SCHEMA
+        # No new release leaves the existing exponential and cutoff clock intact.
         iszero(initial_current) && return device
         elapsed = max(0.0, time_s - tail.turn_off_time_s)
         initial_current += tail.initial_current_a * exp(-elapsed / tail.decay_time_s)
@@ -2705,13 +2709,21 @@ end
 function _power_semiconductor_fidelity_components(
     fidelity::PowerSemiconductorExtendedFidelity,
 )
+    model = fidelity.declared_model
+    declared_components = if model === nothing
+        ()
+    elseif model.schema === _EXPONENTIAL_TAIL_SUPERPOSITION_SCHEMA
+        (:exponential_tail_superposition,)
+    else
+        (:declared_compact_model,)
+    end
     return (
         (fidelity.recovered_charge === nothing ? () : (:recovered_charge,))...,
         (fidelity.junction_charge === nothing ? () : (:nonlinear_junction_charge,))...,
         (fidelity.turn_off_tail === nothing ? () : (:turn_off_tail,))...,
         (fidelity.switching_energy === nothing ? () : (:event_energy_map,))...,
         (fidelity.thermal === nothing ? () : (:lumped_electrothermal,))...,
-        (fidelity.declared_model === nothing ? () : (:declared_compact_model,))...,
+        declared_components...,
         (fidelity.channel_temperature_law === nothing ? () : (:declared_channel_temperature,))...,
     )
 end

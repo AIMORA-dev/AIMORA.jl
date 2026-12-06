@@ -1321,12 +1321,21 @@ end
 function _validate_portable_semiconductor_provenance(switch, fields, prefix)
     fidelity = switch.extended_fidelity
     fidelity === nothing && return nothing
-    for field in _portable_semiconductor_extended_fields(fidelity, "$prefix.extended_fidelity")
-        occursin(".provenance.", field.identity) || continue
-        _portable_emt_scalar(fields, field.identity, :checkpoint, "1", String) ==
-            field.value || _portable_emt_fail(
-                :model_mismatch, "portable semiconductor parameter provenance changed",
-            )
+    extended = "$prefix.extended_fidelity"
+    _portable_semiconductor_require_presence(fields, extended, "declared_model", fidelity.declared_model)
+    for field in _portable_semiconductor_extended_fields(fidelity, extended)
+        if startswith(field.identity, "$extended.declared_model.")
+            restored_field = _portable_emt_inventory_field(fields, field.identity, :checkpoint, "1")
+            restored_field.owner == field.owner && isempty(restored_field.axes) &&
+                restored_field.value == field.value || _portable_emt_fail(
+                    :model_mismatch, "portable semiconductor equation identity changed",
+                )
+        elseif occursin(".provenance.", field.identity)
+            _portable_emt_scalar(fields, field.identity, :checkpoint, "1", String) ==
+                field.value || _portable_emt_fail(
+                    :model_mismatch, "portable semiconductor parameter provenance changed",
+                )
+        end
     end
     return nothing
 end

@@ -222,8 +222,9 @@ function _detailed_chopper_thermal_fidelity(parameters)
     )
 end
 
-function _detailed_chopper_controlled_fidelity(parameters)
+function _detailed_chopper_controlled_fidelity(parameters; declared_model=nothing)
     return Nonlinear.PowerSemiconductorExtendedFidelity(
+        declared_model=declared_model,
         junction_charge=Nonlinear.NonlinearJunctionChargeFidelity(
             parameters.controlled_junction_capacitance_f,
             parameters.junction_potential_v,

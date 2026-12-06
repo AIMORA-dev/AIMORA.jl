@@ -551,6 +551,7 @@ function _seed_statcom(
         dc_positive_node,
         dc_negative_node,
     )
+    turn_off_model = Nonlinear.exponential_turn_off_tail_superposition(study.detailed_semiconductor.provenance)
     controlled = ntuple(6) do index
         _switching_detailed_converter_controlled_valve(
             study.detailed_semiconductor,
@@ -559,7 +560,8 @@ function _seed_statcom(
             study.start_time_s,
             p.commutation_dead_time_s,
             false,
-            false,
+            false;
+            declared_model=turn_off_model,
         )
     end
     diodes = ntuple(6) do index
