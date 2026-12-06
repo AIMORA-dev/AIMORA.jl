@@ -284,6 +284,18 @@ function _portable_emt_element_state_fields(
         _portable_emt_state_field("$prefix.initialization_kind", "emt.coupled_line", :discrete, "1", String(state.initialization_kind)),
         _portable_emt_state_field("$prefix.initialization_frequency", "emt.coupled_line", :checkpoint, "Hz", state.initialization_frequency_hz),
     ])
+    if state.accepted_substep_count > 0
+        append!(fields, (
+            _portable_emt_state_field(
+                "$prefix.accepted_substep_count", "emt.coupled_line", :scheduler, "1",
+                state.accepted_substep_count,
+            ),
+            _portable_emt_state_field(
+                "$prefix.accepted_substep_duration", "emt.coupled_line", :scheduler, "s",
+                state.accepted_substep_duration_s,
+            ),
+        ))
+    end
     return fields
 end
 
@@ -298,6 +310,24 @@ function _restore_portable_emt_element_state!(
         :model_mismatch,
         "portable coupled-line preparation changed",
     )
+    substep_count_id = "$prefix.accepted_substep_count"
+    substep_duration_id = "$prefix.accepted_substep_duration"
+    has_substeps = haskey(fields, substep_count_id)
+    has_substeps == haskey(fields, substep_duration_id) || _portable_emt_fail(
+        :missing_state_field,
+        "portable coupled-line fractional substep clock is incomplete",
+    )
+    substeps = has_substeps ? _portable_emt_nonnegative_integer(fields, substep_count_id, :scheduler) : 0
+    duration = has_substeps ? _portable_emt_scalar(fields, substep_duration_id, :scheduler, "s", Float64) : 0.0
+    steps = _portable_emt_nonnegative_integer(fields, "$prefix.accepted_step_count", :scheduler)
+    accepted_time = _portable_emt_scalar(fields, "$prefix.accepted_time", :scheduler, "s", Float64)
+    timestep_s = state.preparation.settings.timestep_s
+    expected_time = _coupled_line_runtime_clock(steps, timestep_s, duration)
+    _coupled_line_substep_clock_valid(substeps, duration, timestep_s) &&
+        isfinite(expected_time) && isfinite(accepted_time) &&
+        abs(accepted_time - expected_time) <= 64eps(Float64) * max(expected_time, timestep_s) ||
+        _portable_emt_fail(:invalid_state_value, "portable coupled-line accepted clock disagrees with its steps")
+
     _restore_portable_emt_array!(state.rational_state, fields, "$prefix.rational_state", :continuous, "1", ["state"])
     _restore_portable_emt_array!(state.previous_incident_wave, fields, "$prefix.previous_incident_wave", :history, "V", ["port"])
     _restore_portable_emt_array!(state.incident_wave, fields, "$prefix.incident_wave", :algebraic, "V", ["port"])
@@ -312,8 +342,10 @@ function _restore_portable_emt_element_state!(
     state.minimum_cumulative_supplied_energy_j = _portable_emt_scalar(fields, "$prefix.minimum_cumulative_supplied_energy", :output, "J", Float64)
     state.maximum_kcl_residual_a = _portable_emt_scalar(fields, "$prefix.maximum_kcl_residual", :output, "A", Float64)
     state.maximum_state_magnitude = _portable_emt_scalar(fields, "$prefix.maximum_state_magnitude", :output, "1", Float64)
-    state.accepted_time_s = _portable_emt_scalar(fields, "$prefix.accepted_time", :scheduler, "s", Float64)
-    state.accepted_step_count = _portable_emt_nonnegative_integer(fields, "$prefix.accepted_step_count", :scheduler)
+    state.accepted_time_s = accepted_time
+    state.accepted_step_count = steps
+    state.accepted_substep_count = substeps
+    state.accepted_substep_duration_s = duration
     state.initialization_kind = Symbol(_portable_emt_scalar(fields, "$prefix.initialization_kind", :discrete, "1", String))
     state.initialization_frequency_hz = _portable_emt_scalar(fields, "$prefix.initialization_frequency", :checkpoint, "Hz", Float64)
     fill!(state.state_workspace, 0.0)

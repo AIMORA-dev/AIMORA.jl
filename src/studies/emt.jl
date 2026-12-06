@@ -5,6 +5,7 @@ using Serialization
 using Unicode
 using ..PortableSnapshots
 using ..Sources: AnalyticSourceSignal
+import ..CoupledLineRuntime: _coupled_line_runtime_clock, _coupled_line_substep_clock_valid
 import ..Lines
 
 include(joinpath(@__DIR__, "emt", "source_signal_program.jl"))
