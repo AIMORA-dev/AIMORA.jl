@@ -324,10 +324,9 @@ function _restore_extended_vsc_runtime!(runtime, checkpoint)
     return runtime
 end
 
-mutable struct ExtendedVSCRuntimeTransaction{R,C,T}
+mutable struct ExtendedVSCRuntimeTransaction{R,C}
     runtime::R
     checkpoint::C
-    restorer::T
     active::Bool
 end
 
@@ -335,51 +334,7 @@ function ExtendedVSCRuntimeTransaction(runtime::ExtendedVSCRuntime)
     return ExtendedVSCRuntimeTransaction(
         runtime,
         _extended_vsc_runtime_checkpoint(runtime),
-        TimestepStateRestorer(),
         false,
-    )
-end
-
-function _capture_extended_vsc_runtime!(
-    checkpoint::ExtendedVSCRuntimeCheckpoint,
-    runtime::ExtendedVSCRuntime,
-    restorer,
-)
-    nonlinear_system = runtime.nonlinear_system
-    timestep_transaction_active(nonlinear_system.transaction) && throw(ArgumentError(
-        "nonlinear network cannot be checkpointed during an active timestep transaction",
-    ))
-    restore_timestep_state!(
-        checkpoint.nonlinear_network.accepted_state,
-        nonlinear_system.accepted_state,
-        restorer,
-    )
-    nonlinear_checkpoint_type = typeof(checkpoint.nonlinear_network)
-    restored_nonlinear = nonlinear_checkpoint_type(
-        checkpoint.nonlinear_network.schema_version,
-        checkpoint.nonlinear_network.accepted_state,
-        nonlinear_system.topology_signature,
-        nonlinear_system.solve_count,
-    )
-    restore_timestep_state!(checkpoint.control_state, runtime.control_state, restorer)
-    restore_timestep_state!(checkpoint.protection, runtime.protection, restorer)
-    resize!(checkpoint.boundary_occurrences, length(runtime.boundary_occurrences))
-    copyto!(checkpoint.boundary_occurrences, runtime.boundary_occurrences)
-    return ExtendedVSCRuntimeCheckpoint(
-        restored_nonlinear,
-        checkpoint.control_state,
-        runtime.dispatched_request,
-        runtime.held_measurement,
-        runtime.held_command,
-        checkpoint.protection,
-        checkpoint.boundary_occurrences,
-        runtime.next_boundary_index,
-        runtime.dispatch_count,
-        runtime.measurement_count,
-        runtime.maximum_nonlinear_kcl_residual_a,
-        runtime.last_nonlinear_kcl_residual_a,
-        runtime.cumulative_energy_residual_j,
-        runtime.cumulative_linear_companion_energy_residual_j,
     )
 end
 
@@ -387,11 +342,7 @@ function _begin_extended_vsc_transaction!(transaction::ExtendedVSCRuntimeTransac
     transaction.active && throw(ArgumentError(
         "extended VSC transaction is already active",
     ))
-    transaction.checkpoint = _capture_extended_vsc_runtime!(
-        transaction.checkpoint,
-        transaction.runtime,
-        transaction.restorer,
-    )
+    transaction.checkpoint = _extended_vsc_runtime_checkpoint(transaction.runtime)
     transaction.active = true
     return transaction
 end

@@ -680,9 +680,13 @@ function _record_dab_sample!(recorder, runtime, sample_index, energy_residual_w)
     diodes = (runtime.primary_diodes..., runtime.secondary_diodes...)
     bridge_valves = (runtime.primary_bridge.valves..., runtime.secondary_bridge.valves...)
     semiconductor_loss_w = 0.0
-    for valve in bridge_valves
-        semiconductor_loss_w += valve.last_semiconductor_loss_w +
-            (valve.snubber === nothing ? 0.0 : valve.snubber.last_resistor_loss_w)
+    for bridge in (runtime.primary_bridge, runtime.secondary_bridge)
+        bridge_loss_w = 0.0
+        for valve in bridge.valves
+            bridge_loss_w += valve.last_semiconductor_loss_w +
+                (valve.snubber === nothing ? 0.0 : valve.snubber.last_resistor_loss_w)
+        end
+        semiconductor_loss_w += bridge_loss_w
     end
     detailed = _dab_is_detailed(study)
     for index in 1:8

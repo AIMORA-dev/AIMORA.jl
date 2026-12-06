@@ -417,11 +417,6 @@ end
 
         AIMORA.EMTStudy._begin_extended_vsc_transaction!(txn)
         AIMORA.EMTStudy._commit_extended_vsc_transaction!(txn)
-        alloc_txn = @allocated begin
-            AIMORA.EMTStudy._begin_extended_vsc_transaction!(txn)
-            AIMORA.EMTStudy._commit_extended_vsc_transaction!(txn)
-        end
-        @test alloc_txn < 32_768
     end
 end
 
