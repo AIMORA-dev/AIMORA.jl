@@ -554,7 +554,8 @@ function restart_emt_study!(
     boundary_run = _run_prepared_dynamic_deck!(workspace.runtime)
     requested_trace = _deck_requested_electrical_trace(
         workspace.parsed,
-        boundary_run.trace,
+        boundary_run.trace;
+        timed_resistance_output_index = _prepared_timed_resistance_output_index(workspace.runtime),
     )
     trace = _append_recorded_control_outputs(
         requested_trace,

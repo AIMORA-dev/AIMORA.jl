@@ -619,21 +619,43 @@ function _saturated_transformer_initial_state_config(
         table_starts,
     ))
     phasors = steady_state_initial_sample.node_voltage_phasors
-    for index in transformer_indices
-        state = _piecewise_nonlinear_inductor_characteristic_state(
-            declared_currents[index],
-            declared_fluxes[index],
-            table_starts[index],
-            table_ends[index],
-            characteristic_currents,
-            characteristic_fluxes;
-            flux_tolerance_wb=
-                64.0 * eps(max(abs(declared_fluxes[index]), 1.0)),
-        )
-        branch_voltage = real(
-            _node_voltage_phasor(phasors, from_nodes[index]) -
-            _node_voltage_phasor(phasors, to_nodes[index]),
-        )
+    transformer_phasors = [
+        _node_voltage_phasor(phasors, from_nodes[index]) -
+        _node_voltage_phasor(phasors, to_nodes[index])
+        for index in transformer_indices
+    ]
+    omega = 2pi * get(steady_state_initial_sample, :saturated_transformer_frequency_hz, 0.0)
+    harmonic_startup =
+        get(steady_state_initial_sample, :source, nothing) === :bpa_fixed_source_startup_voltage_phasors &&
+        get(steady_state_initial_sample, :node_voltage_condition_count, 0) == 0 &&
+        isfinite(omega) && omega > 0.0 &&
+        all(zip(transformer_indices, transformer_phasors)) do (index, phasor)
+            first_segment = table_starts[index]
+            rate = gslope[first_segment] / delta2
+            cchar[first_segment] == 0.0 && rate > 0.0 &&
+                declared_fluxes[index] > 0.0 &&
+                isapprox(rate, declared_currents[index] / declared_fluxes[index]; rtol=64eps(Float64)) &&
+                abs(phasor) * hypot(inv(omega), delta2) < characteristic_fluxes[first_segment]
+        end
+    for (index, phasor) in zip(transformer_indices, transformer_phasors)
+        state = if harmonic_startup
+            # The oriented peak voltage phasor sets the signed physical flux.
+            segment = table_starts[index]
+            flux = imag(phasor) / omega
+            (flux_wb=flux, current_a=flux * gslope[segment] / delta2, segment=segment)
+        else
+            _piecewise_nonlinear_inductor_characteristic_state(
+                declared_currents[index],
+                declared_fluxes[index],
+                table_starts[index],
+                table_ends[index],
+                characteristic_currents,
+                characteristic_fluxes;
+                flux_tolerance_wb=
+                    64.0 * eps(max(abs(declared_fluxes[index]), 1.0)),
+            )
+        end
+        branch_voltage = real(phasor)
         stored_flux = state.flux_wb - delta2 * branch_voltage
         table_index = state.segment
         stored_fluxes[index] = stored_flux

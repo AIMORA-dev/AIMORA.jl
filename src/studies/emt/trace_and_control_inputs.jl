@@ -1773,22 +1773,31 @@ function evaluate_emt_study!(
         end
         workspace.accepted_step = 0
     end
+    field_angle_sources = [
+        row.node for row in DeckParser.deck_over5a_source_rows(parsed)
+        if DeckParser._named_direct_machine_field_angle_source(parsed, row)
+    ]
+    universal_transfer = length(parsed.universal_machine_section_rows) == 1 &&
+        only(parsed.universal_machine_section_rows).detailed_machine_input
     for step_index in (workspace.accepted_step + 1):through_step
         if source_type == 59 && step_index > 1 && control_runtime !== nothing &&
-           length(parsed.universal_machine_section_rows) == 1 &&
-           only(parsed.universal_machine_section_rows).detailed_machine_input &&
            context.control_system_runtime !== nothing && context.source_function_runtime !== nothing
-            # Type 60 uses the machine transfer published at the preceding accepted tick.
+            # The network consumes the named control value from the preceding accepted step.
             network_control = context.control_system_runtime
-            plan = context.source_function_runtime.plan
-            for row in eachindex(plan.source_iform_values)
-                plan.source_iform_values[row] == 60 && plan.source_node_values[row] < 0 || continue
-                slot = Int(plan.source_sfreq_values[row])
-                name = network_control.signal_slot_names[slot]
-                any(transfer -> transfer.signal_name == name &&
-                                DeckParser._type60_machine_transfer_supported(transfer),
-                    control_runtime.transfer_rows) || continue
+            for name in field_angle_sources
                 network_control.state.values[name] = control_runtime.state.values[name]
+            end
+            if universal_transfer
+                plan = context.source_function_runtime.plan
+                for row in eachindex(plan.source_iform_values)
+                    plan.source_iform_values[row] == 60 && plan.source_node_values[row] < 0 || continue
+                    slot = Int(plan.source_sfreq_values[row])
+                    name = network_control.signal_slot_names[slot]
+                    any(transfer -> transfer.signal_name == name &&
+                                    DeckParser._type60_machine_transfer_supported(transfer),
+                        control_runtime.transfer_rows) || continue
+                    network_control.state.values[name] = control_runtime.state.values[name]
+                end
             end
         end
         _advance_source_function_network!(context)
@@ -1994,6 +2003,54 @@ function prepare_deck_synchronous_machine_horizon(parsed::DeckParser.DeckParseRe
     return workspace
 end
 
+function _synchronous_machine_group_initial_currents(
+    parsed::DeckParser.DeckParseResult,
+    members,
+    voltage_phasors,
+    current_phasors,
+    direct_wye::Bool,
+)
+    equal_share = current_phasors ./ length(members)
+    length(members) == 1 && return [equal_share]
+    definitions = DeckParser.deck_synchronous_machine_model_parameter_rows(parsed)
+    weights = [
+        only(row for row in definitions if row.machine_index == member &&
+                                           row.parameter_kind == :definition).positional_values[5:6]
+        for member in members
+    ]
+    all(weight -> all(ismissing, weight), weights) &&
+        return fill(equal_share, length(members))
+    all(weight -> all(value -> !ismissing(value) && isfinite(value) && value > 0, weight),
+        weights) || throw(ArgumentError(
+        "parallel synchronous-machine participation requires finite positive P and Q weights for every part",
+    ))
+    all(==(first(weights)), weights) && return fill(equal_share, length(members))
+
+    phase_rotation = (1.0, cispi(-2 / 3), cispi(2 / 3))
+    balanced(phasors) = all(isapprox.(phasors, first(phasors) .* phase_rotation;
+                                    atol=1e-10, rtol=1e-10))
+    direct_wye && all(>(0), abs.(voltage_phasors)) &&
+        balanced(voltage_phasors) && balanced(current_phasors) || throw(ArgumentError(
+        "unequal parallel synchronous-machine participation requires an energized balanced direct Type 59 wye group",
+    ))
+
+    # In the terminal-voltage frame, in-phase and quadrature currents determine
+    # active and reactive power independently. Normalize each component.
+    active_weights = Float64[weight[1] for weight in weights]
+    reactive_weights = Float64[weight[2] for weight in weights]
+    active_weights ./= maximum(active_weights)
+    reactive_weights ./= maximum(reactive_weights)
+    active_weights ./= sum(active_weights)
+    reactive_weights ./= sum(reactive_weights)
+    voltage_frame = voltage_phasors ./ abs.(voltage_phasors)
+    aligned_current = current_phasors .* conj.(voltage_frame)
+    return [
+        voltage_frame .* complex.(active .* real.(aligned_current),
+                                  reactive .* imag.(aligned_current))
+        for (active, reactive) in zip(active_weights, reactive_weights)
+    ]
+end
+
 function run_deck_synchronous_machine_fleet_horizon(
     parsed::DeckParser.DeckParseResult;
     time_step_s::Real=deck_fixed_step_horizon(parsed).dt_s,
@@ -2090,17 +2147,19 @@ function run_deck_synchronous_machine_fleet_horizon(
         context.system.node_count,
     )
 
-    source_group_counts = Dict(
-        group => count(==(group), source_group_indices)
-        for group in unique(source_group_indices)
-    )
+    initial_current_phasors = Vector{Vector{ComplexF64}}(undef, machine_count)
     for group in unique(source_group_indices)
         members = findall(==(group), source_group_indices)
         reference_nodes = terminal_node_indices[:, first(members)]
-        all(member -> terminal_node_indices[:, member] == reference_nodes, members) ||
-            throw(ArgumentError(
-                "parallel synchronous-machine parts must inherit one terminal source",
-            ))
+        all(member -> terminal_node_indices[:, member] == reference_nodes, members) || throw(
+            ArgumentError("parallel synchronous-machine parts must inherit one terminal source"),
+        )
+        direct_wye = isempty(parsed.universal_machine_section_rows) &&
+            all(member -> source_types[member] == 59 && !delta_connections[member], members)
+        initial_current_phasors[members] = _synchronous_machine_group_initial_currents(
+            parsed, members, network_initial_sample.node_voltage_phasors[reference_nodes],
+            network_initial_sample.node_current_phasors[reference_nodes], direct_wye,
+        )
     end
     initializations = [
         _deck_synchronous_machine_initial_state(
@@ -2108,10 +2167,7 @@ function run_deck_synchronous_machine_fleet_horizon(
             context,
             network_initial_sample;
             machine_index,
-            phase_current_phasors =
-                network_initial_sample.node_current_phasors[
-                    terminal_node_indices[:, machine_index]
-                ] ./ source_group_counts[source_group_indices[machine_index]],
+            phase_current_phasors = initial_current_phasors[machine_index],
         )
         for machine_index in 1:machine_count
     ]

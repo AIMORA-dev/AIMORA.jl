@@ -767,6 +767,7 @@ function _deck_nonlinear_current_config(
     parsed::DeckParser.DeckParseResult,
     saturated_transformer_current_config;
     delta2::Real,
+    allow_prearmed_switching_resistor::Bool=false,
 )
     deck_configs = NamedTuple[]
     saturated_transformer_config_index = 0
@@ -791,7 +792,9 @@ function _deck_nonlinear_current_config(
     if !isempty(DeckParser.deck_switching_nonlinear_resistor_rows(parsed))
         push!(
             deck_configs,
-            deck_switching_nonlinear_resistor_current_config(parsed; delta2 = delta2),
+            _deck_switching_nonlinear_resistor_current_config(
+                parsed; delta2, allow_prearmed = allow_prearmed_switching_resistor,
+            ),
         )
     end
     if !isempty(DeckParser.deck_piecewise_nonlinear_inductor_rows(parsed))
@@ -835,7 +838,7 @@ end
 
 const _REPORTED_NONLINEAR_BRANCH_TYPES = (921, 922, 923, 94, -96, -97)
 
-function _nonlinear_branch_report(run, config::NamedTuple)
+function _nonlinear_branch_report(run, config::NamedTuple; recorded_initial_sample::Bool=false)
     types = Int.(get(config, :nonlinear_types, Int[]))
     indices = findall(type -> type in _REPORTED_NONLINEAR_BRANCH_TYPES, types)
     count = length(types)
@@ -845,14 +848,31 @@ function _nonlinear_branch_report(run, config::NamedTuple)
     from_nodes = Int.(get(config, :nonlinear_from_nodes, Int[]))
     to_nodes = abs.(Int.(get(config, :nonlinear_to_nodes, Int[])))
     node_mapping = Int.(get(config, :deck_to_runtime_node_indices, Int[]))
-    steps = length(run.over16_updates)
+    initial_column = findfirst(iszero, run.trace.time_s)
+    seeded_gapless_initial_row =
+        recorded_initial_sample && initial_column !== nothing &&
+        all(==(921), types) &&
+        all(==(config.fltinf), config.initial_stored_voltage_values)
+    initial_rows = Int(seeded_gapless_initial_row)
+    steps = length(run.over16_updates) + initial_rows
     times = zeros(Float64, steps)
     voltages = zeros(Float64, length(indices), steps)
     currents = zeros(Float64, length(indices), steps)
     fluxes = fill(NaN, length(indices), steps)
     segments = zeros(Int, length(indices), steps)
     hysteretic_harmonic_startup = get(config, :hysteretic_harmonic_startup, false)
-    for (step, update) in enumerate(run.over16_updates)
+    if seeded_gapless_initial_row
+        reference_voltage = zeros(Float64, Int(config.nonlinear_required_node_count))
+        reference_voltage[node_mapping] .= view(run.trace.voltage_pu, :, initial_column)
+        for (position, nonlinear_index) in enumerate(indices)
+            voltages[position, 1] = reference_voltage[from_nodes[nonlinear_index]] -
+                                    reference_voltage[to_nodes[nonlinear_index]]
+            currents[position, 1] = config.initial_current_segment_values[nonlinear_index]
+            segments[position, 1] = config.initial_table_index_values[nonlinear_index]
+        end
+    end
+    for (update_index, update) in enumerate(run.over16_updates)
+        step = update_index + initial_rows
         times[step] = Float64(update.t_s)
         result = update.over16_update.nonlinear_current_result
         result === nothing && throw(ArgumentError(
@@ -990,7 +1010,7 @@ function _append_nonlinear_report_outputs(trace::DeckEMTTrace, report)
     )
 end
 
-function _with_nonlinear_reports(run, nonlinear_config::NamedTuple)
+function _with_nonlinear_reports(run, nonlinear_config::NamedTuple; recorded_initial_sample::Bool=false)
     reports = NamedTuple()
     types = Int.(get(nonlinear_config, :nonlinear_types, Int[]))
     if any(==(SWITCHING_NONLINEAR_RESISTOR_TYPE), types)
@@ -1028,10 +1048,15 @@ function _with_nonlinear_reports(run, nonlinear_config::NamedTuple)
         )
     end
     if any(type -> type in _REPORTED_NONLINEAR_BRANCH_TYPES, types)
-        reports = merge(
-            reports,
-            (nonlinear_branch_report = _nonlinear_branch_report(run, nonlinear_config),),
-        )
+        initial_timed_sample = get(run, :fixed_timed_resistance_initial_sample, nothing)
+        nonlinear_branch_report = if initial_timed_sample === nothing
+            _nonlinear_branch_report(run, nonlinear_config; recorded_initial_sample)
+        else
+            timed = reports.triggered_timed_resistance_report
+            merge(timed, (source = :nonlinear_branch_report, nonlinear_types = types,
+                          flux_wb = fill(NaN, size(timed.current_a))))
+        end
+        reports = merge(reports, (; nonlinear_branch_report))
     end
     if !isempty(get(nonlinear_config, :safety_shunt_resistor_names, Symbol[]))
         reports = merge(
@@ -1050,6 +1075,7 @@ function _run_primary_nonlinear_deck(
     dt_s::Float64,
     t_end_s::Float64,
     recorded_step_indices = nothing,
+    fixed_card_startup::Bool = false,
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
     case_random_word::Union{Nothing,Base.RefValue{Int64}} = nothing,
 )
@@ -1077,9 +1103,14 @@ function _run_primary_nonlinear_deck(
         parsed,
         nothing;
         delta2 = dt_s / 2.0,
+        allow_prearmed_switching_resistor = fixed_card_startup,
     )
     nonlinear_current_config === nothing &&
         throw(ArgumentError("primary nonlinear runtime requires parsed nonlinear owners"))
+    if fixed_card_startup
+        nonlinear_current_config =
+            _fixed_piecewise_inductor_harmonic_config(parsed, nonlinear_current_config)
+    end
     if any(
         ==(PSEUDO_NONLINEAR_INDUCTOR_TYPE),
         nonlinear_current_config.nonlinear_types,
@@ -1139,8 +1170,28 @@ function _run_primary_nonlinear_deck(
         context.system.node_count,
         dt_s,
     )
+    timed_initial_sample = fixed_card_startup ?
+        _fixed_timed_resistance_initial_sample(parsed, nonlinear_current_config) : nothing
+    if timed_initial_sample !== nothing
+        nonlinear_current_config = merge(nonlinear_current_config, (stage_timed_resistance = true,))
+        copyto!(context.system.v, timed_initial_sample.node_voltage_values)
+    end
+    switching_initial_sample = fixed_card_startup ?
+        _fixed_switching_resistor_initial_sample(parsed, nonlinear_current_config) : nothing
+    if switching_initial_sample !== nothing
+        nonlinear_current_config = merge(nonlinear_current_config, (
+            initial_current_segment_values = [Float64(switching_initial_sample.segment)],
+        ))
+        copyto!(context.system.v, switching_initial_sample.node_voltage_values)
+    end
     if !includes_inductive_state
-        initial_sample = _deck_runtime_initial_voltage_sample(parsed, :zero)
+        initial_sample = if switching_initial_sample !== nothing
+            switching_initial_sample
+        elseif timed_initial_sample !== nothing
+            timed_initial_sample
+        else
+            _deck_runtime_initial_voltage_sample(parsed, :zero)
+        end
         _apply_steady_state_initial_sample!(context, initial_sample, nothing)
         context.step_index = 1
         context.t_s = min(context.step_index, context.step_count) * context.dt_s
@@ -1180,6 +1231,8 @@ function _run_primary_nonlinear_deck(
         context = context,
         trace = deck_trace(context),
         nonlinear_state = state.nonlinear_inverse,
+        fixed_timed_resistance_initial_sample = timed_initial_sample,
+        fixed_switching_resistor_initial_sample = switching_initial_sample,
         updates = updates,
         over16_updates = updates,
         nonlinear_owner_count = length(nonlinear_current_config.nonlinear_types),
@@ -1190,7 +1243,9 @@ function _run_primary_nonlinear_deck(
             init = 0,
         ),
     )
-    return _with_nonlinear_reports(run, nonlinear_current_config)
+    return _with_nonlinear_reports(
+        run, nonlinear_current_config; recorded_initial_sample = !includes_inductive_state,
+    )
 end
 
 function _ensure_float_vector_length!(values::Vector{Float64}, count::Int)
@@ -1562,6 +1617,14 @@ end
 function (provider::DynamicDeckStepConfigProvider{N,D,I,E,F,P,T,O,L,R})(
     context::EMTStepContext,
 ) where {N,D,I,E,F,P,T,O,L,R}
+    nonlinear_config = provider.nonlinear_current_config
+    if nonlinear_config !== nothing && get(nonlinear_config, :primary_gapless_zinc_oxide, false)
+        # Match the primary dense solve's source stamps and nonlinear operands.
+        return merge(
+            _deck_nonlinear_current_step_config(nonlinear_config, provider.timestep_state, context),
+            (dense_primary_nonlinear_compensation = true,),
+        )
+    end
     return merge(
         _deck_over16_step_config(
             provider.plan,
@@ -1784,10 +1847,17 @@ end
 emt_step_transaction_status(transaction::EMTStepTransaction) =
     timestep_transaction_status(transaction.transaction)
 
+function _prepared_timed_resistance_output_index(runtime::PreparedDynamicDeckRuntime)
+    runtime.step_configs isa DynamicDeckStepConfigProvider || return 0
+    config = runtime.step_configs.nonlinear_current_config
+    return config === nothing ? 0 : get(config, :timed_resistance_output_index, 0)
+end
+
 function _run_prepared_dynamic_deck!(
     runtime::PreparedDynamicDeckRuntime;
     collect_run_diagnostics::Bool=true,
 )
+    record_initial = runtime.context.step_index == 0 && runtime.steady_state_initial_sample !== nothing
     run = run_deck_emt_with_over16_boundary(
         runtime.context,
         runtime.timestep_state;
@@ -1809,8 +1879,11 @@ function _run_prepared_dynamic_deck!(
     nonlinear_config =
         runtime.step_configs isa DynamicDeckStepConfigProvider ?
         runtime.step_configs.nonlinear_current_config : nothing
-    nonlinear_config === nothing && return run
-    return _with_nonlinear_reports(run, nonlinear_config)
+    (nonlinear_config === nothing || get(nonlinear_config, :stage_timed_resistance, false)) && return run
+    return _with_nonlinear_reports(
+        run, nonlinear_config;
+        recorded_initial_sample = record_initial && get(nonlinear_config, :primary_gapless_zinc_oxide, false),
+    )
 end
 
 function _prepare_dynamic_deck_runtime(
@@ -1827,7 +1900,9 @@ function _prepare_dynamic_deck_runtime(
     saturated_transformer_nonlinear_current_enabled::Bool = true,
     coupled_lumped_sequence_history_enabled::Bool = false,
     steady_state_initial_sample_enabled::Bool = false,
+    fixed_card_timed_resistance::Bool = false,
     supplied_initial_sample = nothing,
+    primary_gapless_zinc_oxide::Bool = false,
     time_switch_event_delay_s::Float64 = 0.0,
     current_zero_switching::Bool = false,
     recorded_step_indices = nothing,
@@ -1859,6 +1934,7 @@ function _prepare_dynamic_deck_runtime(
         deck_steady_state_voltage_phasors(
             parsed;
             saturated_transformer_intake = resolved_saturated_transformer_intake,
+            bpa_fixed_source_startup = DeckParser._deck_supports_periodic_sampled_current_wave_group(parsed),
             winding_number = saturated_transformer_winding_number,
         ) :
         nothing
@@ -1889,6 +1965,21 @@ function _prepare_dynamic_deck_runtime(
             saturated_transformer_current_config;
             delta2 = dt_s / 2.0,
         )
+    timed_initial_sample = if fixed_card_timed_resistance
+        sample = _fixed_timed_resistance_initial_sample(parsed, deck_nonlinear_current_config)
+        sample === nothing && throw(ArgumentError("prepared Type 97 requires a supported fixed harmonic inlet"))
+        steady_state_initial_sample = merge(
+            _deck_runtime_initial_voltage_sample(parsed, :zero),
+            (node_voltage_values = sample.node_voltage_values,),
+        )
+        deck_nonlinear_current_config = merge(
+            deck_nonlinear_current_config,
+            (stage_timed_resistance = true, dense_primary_nonlinear_compensation = true),
+        )
+        sample
+    else
+        nothing
+    end
     if consistent_initial_state_enabled
         deck_nonlinear_current_config =
             _saturated_transformer_initial_state_config(
@@ -1925,6 +2016,16 @@ function _prepare_dynamic_deck_runtime(
             (dense_primary_nonlinear_compensation = true,),
         )
     end
+    if primary_gapless_zinc_oxide
+        deck_nonlinear_current_config = merge(
+            deck_nonlinear_current_config,
+            (
+                primary_gapless_zinc_oxide = true,
+                accepted_voltage_values = fill(NaN, length(parsed.node_map)),
+                accepted_voltage_tolerance = 1.0e-12,
+            ),
+        )
+    end
     distributed_transposed_line_config =
         merge_deck_owned_step_configs ?
         _deck_distributed_transposed_line_config(
@@ -1944,8 +2045,9 @@ function _prepare_dynamic_deck_runtime(
             !isempty(plan.branch_current_branch_indices) ||
             !isempty(plan.branch_power_branch_indices)
         )
+    # Fixed Type 97 uses the same finite source stamp as its direct nonlinear path.
     deck_owned_over5a_source_config =
-        merge_deck_owned_step_configs && plan.source_row_count > 0
+        merge_deck_owned_step_configs && !fixed_card_timed_resistance && plan.source_row_count > 0
     deck_owned_over16_source_card_config =
         deck_owned_over5a_source_config && plan.source_card_row_count > 0
     # Resolved statistical commands use the same delayed context stamps in
@@ -1975,6 +2077,7 @@ function _prepare_dynamic_deck_runtime(
         saturated_transformer_augmented_step_context(
             parsed,
             saturated_transformer_current_config;
+            saturated_transformer_intake = resolved_saturated_transformer_intake,
             dt_s = dt_s,
             t_end_s = t_end_s,
             include_coupled_lumped_sequence_history =
@@ -2041,6 +2144,10 @@ function _prepare_dynamic_deck_runtime(
         )
     end
     if steady_state_initial_sample !== nothing
+        if any(element -> element isa SampledCurrentWaveLineGroup, context.system.elements)
+            DeckParser._deck_supports_periodic_sampled_current_wave_group(parsed) ||
+                throw(ArgumentError("sampled current-wave group does not have a supported periodic inlet"))
+        end
         _seed_steady_state_network_state!(
             context,
             steady_state_initial_sample;
@@ -2065,6 +2172,29 @@ function _prepare_dynamic_deck_runtime(
         steady_state_initial_sample === nothing ?
         nothing :
         _steady_state_initial_output_values(context)
+    if timed_initial_sample !== nothing &&
+       only(deck_nonlinear_current_config.nonlinear_output_codes) > 0
+        name = only(_nonlinear_current_output_names(
+            (names = deck_nonlinear_current_config.nonlinear_owner_names,
+             line_numbers = deck_nonlinear_current_config.nonlinear_owner_line_numbers),
+            [1],
+        ))
+        name in context.output_channel_names &&
+            throw(ArgumentError("Type 97 current duplicates output channel $name"))
+        push!(context.output_channel_names, name)
+        context.output_pu = vcat(context.output_pu, zeros(1, size(context.output_pu, 2)))
+        context.output_step_values = vcat(context.output_step_values, zeros(1, 1))
+        push!(context.output_maximum_values, -Inf)
+        push!(context.output_minimum_values, Inf)
+        push!(context.output_maximum_times_s, 0.0)
+        push!(context.output_minimum_times_s, 0.0)
+        push!(steady_state_initial_output_values, timed_initial_sample.conductance * timed_initial_sample.voltage)
+        deck_nonlinear_current_config = merge(
+            deck_nonlinear_current_config,
+            (timed_resistance_output_index = length(context.output_channel_names),
+             timed_resistance_output_node = only(parsed.triggered_timed_resistance_rows).from_node_index),
+        )
+    end
     # The BPA phasor sample supplies the initialized companion histories.
     # Its residual at tick zero is not a transient current source.
     exact_sampled_line_histories = any(
@@ -2073,9 +2203,19 @@ function _prepare_dynamic_deck_runtime(
     ) && all(context.system.elements) do element
         element isa Union{ConductanceBranch,TheveninSource,SampledCurrentWaveLine}
     end
+    semlyen_companions_seeded = any(
+        element -> element isa SemlyenFrequencyDependentLine &&
+            element.discrete_admittance_s !== nothing,
+        context.system.elements,
+    ) && all(
+        element -> element isa Union{TheveninSource,ConductanceBranch} ||
+            (element isa SemlyenFrequencyDependentLine &&
+             element.discrete_admittance_s !== nothing),
+        context.system.elements,
+    )
     steady_state_initial_current_injections =
         network_initial_sample === nothing || _uses_bpa_startup_sample(network_initial_sample) ||
-        exact_sampled_line_histories ||
+        exact_sampled_line_histories || semlyen_companions_seeded ||
         (
             hasproperty(steady_state_initial_sample, :exact_discrete_histories) &&
             steady_state_initial_sample.exact_discrete_histories
@@ -2107,7 +2247,7 @@ function _prepare_dynamic_deck_runtime(
                 !isempty(plan.branch_voltage_branch_indices),
                 !isempty(plan.branch_current_branch_indices),
                 !isempty(plan.branch_power_branch_indices),
-                plan.source_row_count > 0,
+                deck_owned_over5a_source_config,
                 plan.source_card_row_count > 0 ||
                     plan.source_interpolation_row_count > 0,
                 plan.source_tacs_override_count > 0 ||

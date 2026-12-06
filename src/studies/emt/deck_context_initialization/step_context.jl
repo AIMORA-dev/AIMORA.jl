@@ -481,6 +481,7 @@ function record_step!(
     context::EMTStepContext,
     voltage::AbstractVector{Float64};
     update_power_energy::Bool = true,
+    accepted_current_output::Union{Nothing,Tuple{Int,Float64}} = nothing,
 )
     context.step_index <= context.step_count ||
         throw(ArgumentError("fixed-step EMT context is already complete"))
@@ -492,6 +493,10 @@ function record_step!(
         _record_context_outputs!(context.output_step_values, 1, context, voltage)
     elseif _has_scalar_model_output(context.control_system_runtime)
         _record_control_system_network_outputs!(context.output_step_values, 1, context, voltage, 1)
+    end
+    if accepted_current_output !== nothing
+        index, current_a = accepted_current_output
+        output_values[index] = current_a
     end
     _update_context_extrema!(context, voltage, output_values)
     column = _recorded_trace_column!(context, context.step_index)

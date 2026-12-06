@@ -1,3 +1,5 @@
+using ..Nonlinear: ZincOxideFitResult, _zinc_oxide_single_log_least_squares_fit
+
 const DECK_CASE_SEQUENCE_SUMMARY_SCHEMA = "aimora.deck_case_sequence_summary.v1"
 
 """
@@ -79,6 +81,51 @@ struct DeckLineImpulseResponseStudy
     physical_checks_passed::Bool
 end
 
+"""One named peak phasor in the fixed-card TACS AC steady-state report."""
+struct DeckTACSACSteadyStateRow
+    name::Symbol
+    unit::Union{Nothing,Symbol}
+    phasor::ComplexF64
+    magnitude::Float64
+    phase_deg::Float64
+end
+
+struct DeckTACSACSteadyStateReport
+    frequency_hz::Float64
+    rows::Vector{DeckTACSACSteadyStateRow}
+end
+
+"""A SATURATION 77 fit and its explicit Type 92 input card fragment."""
+struct DeckGaplessArresterFitStudy
+    request::DeckParser.DeckGaplessArresterFitRequest
+    fit::ZincOxideFitResult
+    knee_voltage_pu::Float64
+    branch_cards::Vector{String}
+end
+
+function _run_gapless_arrester_fit(request::DeckParser.DeckGaplessArresterFitRequest)
+    fit = _zinc_oxide_single_log_least_squares_fit(
+        request.sample_current_a, request.sample_voltage_v, request.reference_voltage_v,
+    )
+    fit.fit_checks_passed && isfinite(fit.maximum_relative_current_error) || throw(ArgumentError(
+        "SATURATION 77 did not produce a finite positive single-law fit",
+    ))
+    segment = only(fit.segments)
+    coefficient = segment.current_coefficient_a
+    exponent = segment.voltage_exponent
+    knee = (request.minimum_current_a / coefficient)^(1.0 / exponent)
+    isfinite(knee) && knee > 0.0 && exponent > 0.0 || throw(ArgumentError(
+        "SATURATION 77 fit has no finite positive knee or exponent",
+    ))
+    cards = [
+        "92" * rpad(request.from_node, 6) * rpad(request.to_node, 6) * " "^25 * "5555.",
+        @sprintf("%25.15E%25.15E", request.reference_voltage_v, -100.0),
+        @sprintf("%25.15E%25.15E%25.15E", coefficient, exponent, knee),
+        " "^21 * "9999",
+    ]
+    return DeckGaplessArresterFitStudy(request, fit, knee, cards)
+end
+
 struct DeckAuxiliaryStudyRun
     schedules::Vector{DeckFrequencyScanSchedule}
     network_frequency_scans::Vector{DeckNetworkFrequencyScanStudy}
@@ -88,6 +135,26 @@ struct DeckAuxiliaryStudyRun
     handled_requests::Vector{Symbol}
     compatibility_exclusions::Vector{Symbol}
     deferred_requests::Vector{Symbol}
+    tacs_ac_steady_state::Union{Nothing,DeckTACSACSteadyStateReport}
+    arrester_fit::Union{Nothing,DeckGaplessArresterFitStudy}
+    switch_pair_clock_distribution::Union{Nothing,EMTSwitchPairClockDistribution}
+end
+
+DeckAuxiliaryStudyRun(args::Vararg{Any,8}) = DeckAuxiliaryStudyRun(args..., nothing, nothing, nothing)
+DeckAuxiliaryStudyRun(args::Vararg{Any,9}) = DeckAuxiliaryStudyRun(args..., nothing, nothing)
+DeckAuxiliaryStudyRun(args::Vararg{Any,10}) = DeckAuxiliaryStudyRun(args..., nothing)
+
+"""A requested, oriented steady electrical output in peak SI units."""
+struct DeckSteadyElectricalPhasorRow
+    name::Symbol
+    quantity::Symbol
+    unit::Symbol
+    phasor::ComplexF64
+end
+
+struct DeckSteadyElectricalReport
+    frequency_hz::Float64
+    rows::Vector{DeckSteadyElectricalPhasorRow}
 end
 
 struct DeckCaseRun
@@ -101,9 +168,13 @@ struct DeckCaseRun
     initialization_failure::Union{Nothing,EMTInitializationFailure}
     initialization_source_case_index::Union{Nothing,Int}
     ensemble::Union{Nothing,EMTEnsembleResult}
+    statistics_archive::Union{Nothing,EMTStatisticsArchiveReport}
+    steady_electrical::Union{Nothing,DeckSteadyElectricalReport}
 end
 
-DeckCaseRun(args::Vararg{Any,9}) = DeckCaseRun(args..., nothing)
+DeckCaseRun(args::Vararg{Any,9}) = DeckCaseRun(args..., nothing, nothing)
+DeckCaseRun(args::Vararg{Any,10}) = DeckCaseRun(args..., nothing)
+DeckCaseRun(args::Vararg{Any,11}) = DeckCaseRun(args..., nothing)
 
 struct DeckCaseSequenceRun
     source::String
@@ -469,14 +540,95 @@ function _line_frequency_scan_study(group, mode, schedule)
     )
 end
 
+const TACS_AC_BUILTIN_REPORT_ROWS = (
+    (Symbol(""), nothing), (:TIMEX, :s), (:ISTEP, :dimensionless),
+    (:DELTAT, :s), (:FREQHZ, :Hz), (:OMEGAR, :rad_per_s),
+    (:ZERO, :dimensionless), (:PLUS1, :dimensionless), (:MINUS1, :dimensionless),
+    (:UNITY, :dimensionless), (:INFNTY, :dimensionless), (:PI, :dimensionless),
+)
+
+function _deck_tacs_ac_steady_state_report(parsed, handled_requests, deferred_requests)
+    request = findfirst(card -> card.kind === :fixed_card_steady_state_report_request,
+                        parsed.control_cards)
+    request === nothing && return nothing
+    sources = parsed.control_system_source_rows
+    any(sources) do row
+        row.activation_start_time_s < 0.0 &&
+            (row.source_type == 14 ||
+             (row.source_type in (90, 91) && coalesce(row.amplitude, 0.0) == 0.0))
+    end || return nothing
+    push!(deferred_requests, :tacs_ac_steady_state_report)
+    only(parsed.control_cards[request].tokens) == "1" || return nothing
+    all(isempty, (parsed.control_system_function_rows, parsed.control_system_device_rows,
+                  parsed.control_system_switch_rows, parsed.control_system_expression_rows)) ||
+        return nothing
+    all(row -> row.source_type in (11, 14, 24), sources) || return nothing
+    active_cosines = filter(sources) do row
+        row.source_type == 14 && row.activation_start_time_s < 0.0
+    end
+    length(active_cosines) == 1 || return nothing
+    cosine = _deck_control_system_sinusoidal_signal(only(active_cosines))
+    cosine.stop_time_s > 0.0 || return nothing
+
+    # Units are established by the direct, unity-gain named current consumers.
+    names = getfield.(sources, :name)
+    builtin_names = first.(TACS_AC_BUILTIN_REPORT_ROWS)
+    allunique(names) && !any(name -> name in builtin_names, names) || return nothing
+    all(parsed.control_system_output_request_rows) do request
+        all(name -> name in names || name in builtin_names, request.signal_names)
+    end || return nothing
+    injections = parsed.over5a_source_rows
+    length(injections) == length(names) || return nothing
+    all(injections) do row
+        row.layout_kind == :fixed_field && row.iform == 60 &&
+            row.node_value < 0 && row.crest == 1.0 && iszero(row.sfreq)
+    end || return nothing
+    Set(getfield.(injections, :node)) == Set(names) || return nothing
+
+    # Builtins and the other independent source rows have no component at
+    # the active cosine's AC frequency in the fixed-card steady-state table.
+    rows = DeckTACSACSteadyStateRow[
+        DeckTACSACSteadyStateRow(name, unit, 0.0im, 0.0, 0.0)
+        for (name, unit) in TACS_AC_BUILTIN_REPORT_ROWS
+    ]
+    phasor = sinusoidal_control_signal_phasor(cosine)
+    for name in names
+        value = name == cosine.name ? phasor : 0.0im
+        phase_deg = iszero(value) ? 0.0 : rad2deg(angle(value))
+        push!(rows, DeckTACSACSteadyStateRow(name, :A, value, abs(value), phase_deg))
+    end
+    pop!(deferred_requests)
+    push!(handled_requests, :tacs_ac_steady_state_report)
+    return DeckTACSACSteadyStateReport(cosine.frequency_hz, rows)
+end
+
+function _require_supported_semlyen_setup(parsed::DeckParser.DeckParseResult)
+    any(row -> row.request_kind === :semlyen_setup, parsed.study_option_request_rows) &&
+        throw(ArgumentError("SEMLYEN SETUP coefficient generation is unsupported"))
+    return nothing
+end
+
 function run_deck_auxiliary_studies(
     parsed::DeckParser.DeckParseResult;
+    arrester_fit_request::Union{Nothing,DeckParser.DeckGaplessArresterFitRequest}=nothing,
+    switch_clock_schedules::Union{Nothing,AbstractVector{EMTSwitchEventSchedule}}=nothing,
     impulse_response_fit_control::Union{
         Nothing,
         DeckImpulseResponseFitControl,
     }=nothing,
 )
     assert_deck_valid!(parsed)
+    _require_supported_semlyen_setup(parsed)
+    if _clock_pair_statistics_requested(parsed)
+        distribution = _switch_pair_clock_distribution(parsed, switch_clock_schedules)
+        return DeckAuxiliaryStudyRun(
+            DeckFrequencyScanSchedule[], DeckNetworkFrequencyScanStudy[],
+            DeckLineFrequencyScanStudy[], DeckLineImpulseResponseStudy[], nothing,
+            [:switch_pair_clock_statistics], Symbol[], Symbol[], nothing, nothing, distribution,
+        )
+    elseif switch_clock_schedules !== nothing
+        throw(ArgumentError("supplied switch clock schedules require a clock-only STATISTICS case"))
+    end
     rows = DeckParser.deck_study_option_request_rows(parsed)
     simulation_control_rows =
         DeckParser.deck_simulation_control_request_rows(parsed)
@@ -501,6 +653,14 @@ function run_deck_auxiliary_studies(
         run_line_constants_study(parsed)
     else
         nothing
+    end
+
+    if line_constants !== nothing
+        if line_constants.modal_result !== nothing
+            push!(handled_requests, :line_constants_modal_output)
+        elseif line_constants.modal_output_unavailable !== nothing
+            push!(deferred_requests, :line_constants_modal_output)
+        end
     end
 
     line_model_schedules = filter(
@@ -571,6 +731,11 @@ function run_deck_auxiliary_studies(
             compatibility_exclusions,
             :pre_m37_switch_pseudononlinear_card_converter,
         )
+    tacs_ac_steady_state =
+        _deck_tacs_ac_steady_state_report(parsed, handled_requests, deferred_requests)
+    arrester_fit = arrester_fit_request === nothing ? nothing :
+        _run_gapless_arrester_fit(arrester_fit_request)
+    arrester_fit === nothing || push!(handled_requests, :gapless_arrester_fit)
     return DeckAuxiliaryStudyRun(
         schedules,
         network_frequency_scans,
@@ -580,6 +745,8 @@ function run_deck_auxiliary_studies(
         unique(handled_requests),
         unique(compatibility_exclusions),
         unique(deferred_requests),
+        tacs_ac_steady_state,
+        arrester_fit,
     )
 end
 
@@ -590,7 +757,11 @@ function _case_execution_kind(
     has_auxiliary_request = !isempty(
         DeckParser.deck_study_option_request_rows(parsed),
     )
-    if auxiliary.line_constants !== nothing
+    if auxiliary.arrester_fit !== nothing
+        return :gapless_arrester_fit
+    elseif auxiliary.switch_pair_clock_distribution !== nothing
+        return :switch_pair_clock_statistics
+    elseif auxiliary.line_constants !== nothing
         return :line_constants
     elseif !isempty(parsed.elements)
         return has_auxiliary_request ? :emt_with_auxiliary : :emt
@@ -604,11 +775,64 @@ function _case_execution_kind(
     ))
 end
 
+function _deck_scalar_rl_steady_report_branch(parsed, time_horizon)
+    time_horizon === :deck && iszero(DeckParser.deck_fixed_time_horizon_options(parsed).tmax_s) ||
+        return nothing
+    _deck_uses_scalar_reactive_ac_startup(parsed) &&
+        length(parsed.over5a_source_rows) == 1 &&
+        length(parsed.over2_branch_rows) == 1 &&
+        length(parsed.node_map) == 1 &&
+        isempty(parsed.node_initial_condition_rows) &&
+        isempty(DeckParser.deck_fixed_source_constraint_rows(parsed)) || return nothing
+    source = only(parsed.over5a_source_rows)
+    row = only(parsed.over2_branch_rows)
+    source.layout_kind === :fixed_field && source.iform == 14 && source.tstart < 0.0 &&
+        row.layout_kind === :fixed_compact_implied_decimal && row.branch_type == 0 &&
+        row.output_code in (1, 2, 3) || return nothing
+    branch = parsed.elements[findfirst(==(row.name), parsed.element_names)]
+    branch isa SeriesRLBranch && branch.r > 0.0 && branch.l > 0.0 &&
+        (branch.a, branch.b) in ((source.node_value, 0), (0, source.node_value)) ||
+        return nothing
+    return branch
+end
+
+function _deck_scalar_rl_steady_report(parsed, branch, sample)
+    phasors = sample.node_voltage_phasors
+    frequency = sample.steady_state_frequency_hz
+    from = branch.a == 0 ? 0.0 : phasors[branch.a]
+    to = branch.b == 0 ? 0.0 : phasors[branch.b]
+    branch_voltage = from - to
+    branch_current = branch_voltage / complex(branch.r, 2pi * frequency * branch.l)
+    rows = DeckSteadyElectricalPhasorRow[
+        DeckSteadyElectricalPhasorRow(channel.name, :node_voltage, :V, phasors[parsed.node_map[channel.node]])
+        for channel in parsed.over16_output_channels
+    ]
+    append!(rows, [
+        DeckSteadyElectricalPhasorRow(output.name, :branch_voltage, :V, branch_voltage)
+        for output in parsed.over16_branch_voltage_outputs
+    ])
+    append!(rows, [
+        DeckSteadyElectricalPhasorRow(output.name, :branch_current, :A, branch_current)
+        for output in parsed.over16_branch_current_outputs
+    ])
+    return DeckSteadyElectricalReport(frequency, rows)
+end
+
 """
 Execute each case in deck order. A fixed-card ensemble uses its own deck horizon
 and returns its realizations in `DeckCaseRun.ensemble`. Ordinary cases return a
-single `DeckCaseRun.trace`. Ensemble seeding and optional SANDNM table input follow
-`run_deck_emt_ensemble`.
+single `DeckCaseRun.trace`. A supported SATURATION 77 case returns generated cards
+in `DeckCaseRun.auxiliary.arrester_fit.branch_cards` for explicit use in a
+separate EMT case. Ensemble seeding and optional SANDNM table input follow
+`run_deck_emt_ensemble`. SOS and TABULATE use `statistics_archive_directory`
+for complete, explicit-ID SYSTEMATIC archives. TABULATE returns a typed
+`DeckCaseRun.statistics_archive` without executing an EMT case.
+Supported zero-duration scalar R-L cases in the fixed deck horizon also
+return the requested peak SI phasors in `DeckCaseRun.steady_electrical`.
+
+Clock-only STATISTICS takes explicit `switch_clock_schedules` by case index
+and returns the distribution in the auxiliary result. The deck's declared
+unit identifies the supplied-time mode. The caller supplies the commands.
 """
 function run_deck_case_sequence_emt(
     sequence::DeckParser.DeckCaseSequence;
@@ -617,7 +841,10 @@ function run_deck_case_sequence_emt(
     time_horizon::Symbol=:arguments,
     output_schedule::Symbol=:all_steps,
     ensemble_seed::Integer=0,
+    statistics_archive_directory::Union{Nothing,AbstractString}=nothing,
     bpa_sandnm_table::Union{Nothing,NTuple{100,Float32}}=nothing,
+    switch_clock_schedules::AbstractDict{<:Integer,<:AbstractVector{EMTSwitchEventSchedule}}=
+        Dict{Int,Vector{EMTSwitchEventSchedule}}(),
     impulse_response_fit_control::Union{
         Nothing,
         DeckImpulseResponseFitControl,
@@ -643,12 +870,16 @@ function run_deck_case_sequence_emt(
         throw(ArgumentError(
             "case-sequence initialization map contains an unknown case index",
         ))
+    all(case_index -> Int(case_index) in known_case_indices, keys(switch_clock_schedules)) ||
+        throw(ArgumentError("supplied switch clock schedules contain an unknown case index"))
     for (data_case, uses_random) in zip(sequence.cases, random_cases)
         parsed = data_case.parsed
         assert_deck_valid!(parsed)
         auxiliary = run_deck_auxiliary_studies(
             parsed;
+            arrester_fit_request = data_case.arrester_fit_request,
             impulse_response_fit_control,
+            switch_clock_schedules=get(switch_clock_schedules, data_case.case_index, nothing),
         )
         execution_kind = _case_execution_kind(parsed, auxiliary)
         initialization = get(initializations, data_case.case_index, nothing)
@@ -657,8 +888,22 @@ function run_deck_case_sequence_emt(
         initialization_source_case_index = nothing
         trace = nothing
         ensemble = nothing
+        statistics_archive = nothing
+        steady_electrical = nothing
         energizations = DeckParser.deck_output_schedule_options(parsed).energization_count
-        if !iszero(energizations)
+        salvage_id = _statistics_salvage_id(parsed)
+        tabulation_id = data_case.statistics_tabulation_id
+        if tabulation_id !== nothing
+            initialization === nothing || throw(ArgumentError("TABULATE does not execute an EMT initialization"))
+            path = _statistics_archive_path(statistics_archive_directory, tabulation_id)
+            statistics_archive = _read_statistics_archive(path, tabulation_id)
+            execution_kind = :statistics_tabulation
+            push!(auxiliary.handled_requests, :statistics_tabulation)
+        elseif execution_kind === :switch_pair_clock_statistics
+            initialization === nothing || throw(ArgumentError(
+                "case initialization was supplied for clock-only STATISTICS",
+            ))
+        elseif !iszero(energizations)
             execution_kind in (:emt, :emt_with_auxiliary) || throw(ArgumentError(
                 "case $(data_case.case_index) declares energizations without an EMT model",
             ))
@@ -668,6 +913,14 @@ function run_deck_case_sequence_emt(
             if energizations > 0 && _fixed_statistics_sampling_options(parsed) === nothing
                 throw(ArgumentError("positive energization count requires supported fixed STATISTICS sampling"))
             end
+            archive_path = if salvage_id !== nothing
+                _validate_statistics_salvage_scope(parsed, energizations)
+                path = _statistics_archive_path(statistics_archive_directory, salvage_id)
+                ispath(path) && throw(ArgumentError("statistics archive $salvage_id already exists"))
+                path
+            else
+                nothing
+            end
             ensemble = run_deck_emt_ensemble(
                 parsed;
                 seed=ensemble_seed,
@@ -675,17 +928,33 @@ function run_deck_case_sequence_emt(
                 execution_kwargs=(time_horizon=:deck, output_schedule=output_schedule),
             )
             execution_kind = :emt_ensemble
+            if archive_path !== nothing
+                statistics_archive = _write_statistics_archive(archive_path, salvage_id, parsed, ensemble)
+                push!(auxiliary.handled_requests, :statistics_output_salvage)
+            end
+        elseif salvage_id !== nothing
+            throw(ArgumentError("SOS requires a supported negative-NENERG SYSTEMATIC case"))
         elseif execution_kind in (:emt, :emt_with_auxiliary)
             case_random_word = uses_random ? random_word : nothing
             if initialization === nothing
-                trace = _run_deck_emt(
-                    parsed;
-                    dt_s,
-                    t_end_s,
-                    time_horizon,
-                    output_schedule,
-                    case_random_word,
-                )
+                branch = _deck_scalar_rl_steady_report_branch(parsed, time_horizon)
+                if branch === nothing
+                    trace = _run_deck_emt(
+                        parsed;
+                        dt_s,
+                        t_end_s,
+                        time_horizon,
+                        output_schedule,
+                        case_random_word,
+                    )
+                else
+                    workspace = EMTStudyWorkspace(prepare_emt_study(parsed;
+                        dt_s, t_end_s, time_horizon, output_schedule))
+                    trace = evaluate_emt_study!(workspace)
+                    steady_electrical = _deck_scalar_rl_steady_report(
+                        parsed, branch, workspace.runtime.steady_state_initial_sample,
+                    )
+                end
             else
                 initialization_source_case_index =
                     initialization.mapped_from_case_index
@@ -751,6 +1020,8 @@ function run_deck_case_sequence_emt(
                 initialization_failure,
                 initialization_source_case_index,
                 ensemble,
+                statistics_archive,
+                steady_electrical,
             ),
         )
     end
@@ -1049,6 +1320,32 @@ function write_deck_case_sequence_summary(
                 ),
                 "]",
             )
+            tacs_report = data_case.auxiliary.tacs_ac_steady_state
+            if tacs_report !== nothing
+                println(io, "tacs_ac_frequency_hz = ", tacs_report.frequency_hz)
+                println(io, "tacs_ac_rows = [")
+                for row in tacs_report.rows
+                    unit = row.unit === nothing ? "" : String(row.unit)
+                    println(io, "  {name = ", _toml_text(String(row.name)),
+                            ", unit = ", _toml_text(unit),
+                            ", real = ", real(row.phasor), ", imaginary = ", imag(row.phasor),
+                            ", magnitude = ", row.magnitude, ", phase_deg = ", row.phase_deg, "},")
+                end
+                println(io, "]")
+            end
+            electrical_report = data_case.steady_electrical
+            if electrical_report !== nothing
+                println(io, "steady_electrical_frequency_hz = ", electrical_report.frequency_hz)
+                println(io, "steady_electrical_rows = [")
+                for row in electrical_report.rows
+                    println(io, "  {name = ", _toml_text(String(row.name)),
+                            ", quantity = ", _toml_text(String(row.quantity)),
+                            ", unit = ", _toml_text(String(row.unit)),
+                            ", real = ", real(row.phasor), ", imaginary = ", imag(row.phasor),
+                            ", magnitude = ", abs(row.phasor), ", phase_deg = ", rad2deg(angle(row.phasor)), "},")
+                end
+                println(io, "]")
+            end
             if data_case.trace !== nothing
                 println(
                     io,

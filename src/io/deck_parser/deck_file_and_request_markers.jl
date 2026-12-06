@@ -303,6 +303,7 @@ function _parse_deck_records(
     active_section = nothing
     fixed_miscellaneous_control_count = 0
     fixed_saturated_transformer_intake_active = false
+    transformer_unit_override_seen = false
     pending_tacs_dimension_request = nothing
     pending_printout_frequency_change_request = nothing
     pending_zinc_oxide_table = nothing
@@ -321,6 +322,8 @@ function _parse_deck_records(
     pending_cascaded_pi = nothing
     pending_sampled_frequency_line = nothing
     pending_semlyen_line = nothing
+    pending_semlyen_setup = nothing
+    semlyen_case_group_start = 1
     pending_rational_frequency_line = nothing
     semlyen_transform_imaginary_parts = true
     branch_unit_frequencies = nothing
@@ -342,6 +345,16 @@ function _parse_deck_records(
     lmfs_header_line = 0
     for (line_no, line) in deck_logical_records!(result, lines)
         tokens = deck_tokens(line)
+        if pending_semlyen_setup !== nothing
+            pending_semlyen_setup = parse_semlyen_setup_continuation!(
+                result, pending_semlyen_setup, lines[line_no], line_no,
+            )
+            continue
+        elseif deck_phrase_match(tokens, ("semlyen", "setup"))
+            record_card!(result, :semlyen_setup)
+            pending_semlyen_setup = (line_no = line_no, raw = String(lines[line_no]), nodes = String[])
+            continue
+        end
         if scalar_model_line != 0
             if uppercase(strip(line)) == "ENDTACS"
                 parse_scalar_control_model!(result, scalar_model_cards, scalar_model_line)
@@ -372,6 +385,23 @@ function _parse_deck_records(
             branch_unit_frequencies = parse_fixed_branch_unit_request!(
                 result, active_section, line, line_no,
             )
+            continue
+        end
+        if active_section === nothing &&
+           uppercase(fixed_field(fixed_image(line), 1, 32)) == "USER SUPPLIED SWITCH TIMES"
+            unit = fixed_int_or_default!(result, fixed_image(line), line_no, 33, 40,
+                "supplied switch-time unit", 24)
+            if unit !== nothing
+                if unit < 0
+                    add_issue!(result.validation, invalid_value(
+                        "line $line_no", "supplied switch-time unit must be nonnegative",
+                    ))
+                else
+                    record_control_card!(
+                        result, :fixed_supplied_switch_times, [string(iszero(unit) ? 24 : unit)], line_no,
+                    )
+                end
+            end
             continue
         end
         if !isempty(result.control_system_switch_rows)
@@ -763,7 +793,9 @@ function _parse_deck_records(
                 continue
             end
         end
-        if pending_triggered_timed_resistance_table !== nothing
+        # A vintage directive changes later card decoding without ending the Type 97 table.
+        if pending_triggered_timed_resistance_table !== nothing &&
+           !(active_section == :blank_branch && fixed_card_branch_vintage_mode(tokens) !== nothing)
             if triggered_timed_resistance_table_sentinel(line)
                 if pending_triggered_timed_resistance_table.point_count < 1
                     add_issue!(
@@ -1056,10 +1088,18 @@ function _parse_deck_records(
             continue
         end
         branch_unit_override = fixed_branch_unit_override(result, branch_unit_frequencies)
+        transformer_header = active_section == :blank_branch &&
+            fixed_card_saturated_transformer_header_card(tokens)
+        transformer_units_card = transformer_header ||
+            (fixed_saturated_transformer_intake_active &&
+             _fixed_transformer_units_data_card(line, tokens))
+        transformer_unit_override_seen |=
+            active_section == :blank_branch && transformer_units_card && branch_unit_override !== nothing
         hysteretic_inductor_si_header = active_section == :blank_branch &&
             branch_unit_override !== nothing && fixed_branch_vintage_mode == 1 &&
             fixed_int_value(fixed_image(line), 1, 2) == 96
         if active_section == :blank_branch && branch_unit_override !== nothing &&
+           !transformer_units_card &&
            !hysteretic_inductor_si_header &&
            fixed_card_branch_vintage_mode(tokens) === nothing &&
            !study_option_request_card(tokens)
@@ -1075,6 +1115,9 @@ function _parse_deck_records(
             scalar = length(result.over2_branch_rows) == previous_rows + 1 &&
                 last(result.over2_branch_rows).source_kind == :scalar &&
                 last(result.over2_branch_rows).layout_kind != :free_field
+            grounded_rlc_copy = length(result.over2_branch_rows) == previous_rows + 1 &&
+                last(result.over2_branch_rows).layout_kind == :fixed_grounded_scalar_branch_reference &&
+                last(result.elements) isa SeriesRLCBranch
             coupled = length(result.coupled_line_rows) == previous_coupled_rows + 1 &&
                 last(result.coupled_line_rows).line_kind == :mutual_source_equivalent
             phase_pi = length(result.coupled_phase_pi_section_rows) == previous_phase_pi_rows + 1
@@ -1085,7 +1128,7 @@ function _parse_deck_records(
             if distributed && something(fixed_int_value(fixed_image(line), 51, 52), 0) != 0
                 push!(distributed_non_rlc_unit_lines, line_no)
             end
-            if !accepted || !(scalar || coupled || phase_pi || continuation || distributed)
+            if !accepted || !(scalar || grounded_rlc_copy || coupled || phase_pi || continuation || distributed)
                 add_issue!(result.validation, unknown_field(
                     "line $line_no",
                     "\$UNITS is unsupported for this fixed-field branch layout",
@@ -1095,7 +1138,7 @@ function _parse_deck_records(
         end
         if active_section === nothing &&
            fixed_card_miscellaneous_control_candidate(tokens)
-            parse_fixed_card_miscellaneous_control!(result, tokens, line_no)
+            parse_fixed_card_miscellaneous_control!(result, line, tokens, line_no)
             fixed_miscellaneous_control_count += 1
             if fixed_miscellaneous_control_count >= 2
                 active_section = :blank_branch
@@ -1116,7 +1159,9 @@ function _parse_deck_records(
            fixed_miscellaneous_control_count == 2 &&
            isempty(result.elements) &&
            fixed_card_miscellaneous_control_candidate(tokens)
-            if deck_output_schedule_options(result).energization_count < 0
+            if tryparse(Int, fixed_field(fixed_image(line), 1, 8)) == 4444
+                record_fixed_clock_pair_statistics!(result, line, line_no)
+            elseif deck_output_schedule_options(result).energization_count < 0
                 record_fixed_statistics_bins!(result, line, line_no)
                 itest = fixed_int_or_default!(result, fixed_image(line), line_no, 9, 16, "SYSTEMATIC ITEST", 0)
                 if itest in (0, 1)
@@ -1130,7 +1175,7 @@ function _parse_deck_records(
                     something(fixed_float_value(fixed_image(line), 33, 40), 0.0) < 0.0)
                 record_fixed_statistics_sampling!(result, line, line_no)
             else
-                parse_fixed_card_miscellaneous_control!(result, tokens, line_no)
+                parse_fixed_card_miscellaneous_control!(result, line, tokens, line_no)
             end
             fixed_miscellaneous_control_count += 1
             continue
@@ -1317,8 +1362,10 @@ function _parse_deck_records(
             ))
             lmfs_next_card = 4
         end
-        if active_section == :blank_branch && !fixed_saturated_transformer_intake_active &&
-           fixed_card_saturated_transformer_header_card(tokens)
+        if transformer_header && _fixed_transformer_interconnection_card(line, tokens)
+            record_card!(result, :fixed_card_saturated_transformer_interconnection)
+        end
+        if transformer_header && !fixed_saturated_transformer_intake_active
             fixed_saturated_transformer_intake_active = true
             record_card!(result, :fixed_field)
             record_card!(result, :fixed_card_saturated_transformer_intake)
@@ -1341,6 +1388,15 @@ function _parse_deck_records(
                 semlyen_transform_imaginary_parts,
             )
             continue
+        end
+        if active_section == :blank_branch
+            copy_source = semlyen_copy_source(result, line, semlyen_case_group_start)
+            if copy_source !== nothing
+                pending_semlyen_line = parse_semlyen_line_card!(
+                    result, SemlyenLineCopyParseState(copy_source, DeckSemlyenModeRow[]), line, line_no,
+                )
+                continue
+            end
         end
         if active_section == :blank_branch && rational_frequency_line_header_card(line)
             pending_rational_frequency_line = start_rational_frequency_line_parse!(
@@ -1499,6 +1555,7 @@ function _parse_deck_records(
             pending_synchronous_machine_data = nothing
             pending_dc_simulator_source = nothing
             pending_semlyen_line = nothing
+            semlyen_case_group_start = length(result.semlyen_line_groups) + 1
             pending_rational_frequency_line = nothing
             branch_unit_frequencies = nothing
             preceding_steady_state_branch_inputs = steady_state_generated_branch_input_count(result)
@@ -1525,6 +1582,11 @@ function _parse_deck_records(
                 "expected the second DC-simulator source card",
             ),
         )
+    end
+    if pending_semlyen_setup !== nothing
+        add_issue!(result.validation, missing_data(
+            "line $(pending_semlyen_setup.line_no)", "incomplete SEMLYEN SETUP header",
+        ))
     end
     if pending_tacs_dimension_request !== nothing
         add_issue!(
@@ -1657,7 +1719,9 @@ function _parse_deck_records(
             result.validation,
             missing_data(
                 "end of deck",
-                "expected the remaining Semlyen modes and both modal transformation matrices",
+                pending_semlyen_line isa SemlyenLineCopyParseState ?
+                    "expected the remaining Semlyen COPY phase cards" :
+                    "expected the remaining Semlyen modes and both modal transformation matrices",
             ),
         )
     end
@@ -1718,6 +1782,10 @@ function _parse_deck_records(
         ))
     end
     validate_fixed_source_load_flow_rows!(result)
+    if transformer_unit_override_seen ||
+       get(result.card_counts, :fixed_card_saturated_transformer_interconnection, 0) > 0
+        _retain_fixed_transformer_unit_records!(result, lines)
+    end
     if machine_branch_units !== nothing && machine_branch_units.override !== nothing
         add_issue!(result.validation, missing_data(
             "end of deck", "$(machine_branch_units.machine) needs a source-section terminator to verify its \$UNITS basis",
@@ -1741,7 +1809,15 @@ function _parse_deck_records(
         end
     end
     validate_coupled_line_rows!(result)
-    if sample_fixed_statistics && !haskey(result.card_counts, :fixed_statistics_sampling) &&
+    clock_only = get(result.card_counts, :fixed_clock_pair_statistics, 0)
+    supplied_times = get(result.card_counts, :fixed_supplied_switch_times, 0)
+    if clock_only != supplied_times || clock_only > 1
+        add_issue!(result.validation, invalid_value(
+            "fixed STATISTICS", "clock-only statistics requires one USER SUPPLIED SWITCH TIMES card and one ISW=4444 card",
+        ))
+    end
+    if sample_fixed_statistics && iszero(clock_only) &&
+       !haskey(result.card_counts, :fixed_statistics_sampling) &&
        any(row -> uppercase(row.closed_marker * row.marker_text) == "STATISTICS",
            result.over5_switch_rows)
         add_issue!(result.validation, missing_data(
@@ -2072,6 +2148,29 @@ function parse_fixed_statistics_output_request!(result, images::Vector{String}, 
         return
     end
     record_control_card!(result, :fixed_voltage_statistics_request, [string(base); nodes], line_no)
+end
+
+function record_fixed_clock_pair_statistics!(result, line, line_no)
+    image = fixed_image(line)
+    itest = fixed_int_or_default!(result, image, line_no, 9, 16, "STATISTICS ITEST", 0)
+    idist = fixed_int_or_default!(result, image, line_no, 17, 24, "STATISTICS IDIST", 0)
+    increment = fixed_float_or_default!(result, image, line_no, 25, 32, "STATISTICS AINCR", 0.0)
+    maximum = fixed_float_or_default!(result, image, line_no, 33, 40, "STATISTICS XMAXMX", 0.0)
+    sigmax = fixed_float_or_default!(result, image, line_no, 65, 72, "STATISTICS SIGMAX", 0.0)
+    all(!isnothing, (itest, idist, increment, maximum, sigmax)) || return
+    if !(deck_output_schedule_options(result).energization_count > 0 &&
+         itest == 1 && idist == 0 &&
+         all(x -> isfinite(x) && x >= 0, (increment, maximum, sigmax)))
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "clock-only STATISTICS requires positive energizations, ITEST=1, IDIST=0 and nonnegative finite controls",
+        ))
+        return
+    end
+    step = iszero(increment) ? 0.05 : increment
+    cutoff = iszero(sigmax) ? 4.0 : sigmax
+    return record_control_card!(
+        result, :fixed_clock_pair_statistics, string.([step, cutoff]), line_no,
+    )
 end
 
 function record_fixed_statistics_sampling!(result, line, line_no)

@@ -1,3 +1,42 @@
+function parse_semlyen_setup_continuation!(result::DeckParseResult, setup, raw, line_no)
+    image = rpad(raw, 80)
+    if isempty(setup.nodes)
+        # OVER45's BRANCH name card decodes twelve A6 fields from column 9.
+        nodes = [fixed_field(image, first, first + 5) for first in 9:6:75]
+        if fixed_field(image, 1, 6) != "BRANCH" ||
+           !isempty(fixed_field(image, 7, 8)) ||
+           any(isempty, nodes[1:6]) || any(!isempty, nodes[7:end]) ||
+           !isempty(fixed_field(image, 81, length(image)))
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "SEMLYEN SETUP requires one BRANCH card with three terminal pairs",
+            ))
+            return nothing
+        end
+        return merge(setup, (; nodes = nodes[1:6]))
+    end
+
+    # OVER45 format 10100: two five-column integers, six two-column
+    # integers, three six-column integers, then the panel count.
+    fields = (9:13, 14:18, 19:20, 21:22, 23:24, 25:26, 27:28, 29:30,
+              31:36, 37:42, 43:48, 73:75)
+    values = map(fields) do columns
+        text = fixed_field(image, first(columns), last(columns))
+        isempty(text) ? 0 : tryparse(Int, text)
+    end
+    if !isempty(fixed_field(image, 1, 8)) || !isempty(fixed_field(image, 49, 72)) ||
+       !isempty(fixed_field(image, 76, length(image))) || any(isnothing, values) ||
+       values[1] <= 0 || values[2] <= 0
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "SEMLYEN SETUP requires a valid fixed miscellaneous card",
+        ))
+        return nothing
+    end
+    push!(result.study_option_request_rows, DeckStudyOptionRequestRow(
+        setup.line_no, :semlyen_setup, Float64[], Int[values...], setup.nodes, setup.raw,
+    ))
+    return nothing
+end
+
 mutable struct SemlyenModeCardBuilder
     header_line_no::Int
     detail_line_numbers::Vector{Int}
@@ -24,6 +63,11 @@ mutable struct SemlyenLineCardParseState
     voltage_transform_values::Vector{Float64}
     current_transform_values::Vector{Float64}
     transform_line_numbers::Vector{Int}
+end
+
+struct SemlyenLineCopyParseState
+    source::DeckSemlyenLineGroupRow
+    modes::Vector{DeckSemlyenModeRow}
 end
 
 function semlyen_transform_imaginary_parts_marker(tokens)
@@ -74,6 +118,85 @@ function _semlyen_node!(result::DeckParseResult, raw::AbstractString)
     isempty(value) && return (:ground, 0)
     name = Symbol(value)
     return name, node_id!(result, value)
+end
+
+function _semlyen_copy_card(line::AbstractString)
+    _semlyen_field(line, 1, 2) == "-1" || return nothing
+    image = rpad(String(line), 26)
+    isempty(strip(image[27:end])) || return nothing
+    return (
+        from = _semlyen_field(image, 3, 8),
+        to = _semlyen_field(image, 9, 14),
+        reference_from = _semlyen_field(image, 15, 20),
+        reference_to = _semlyen_field(image, 21, 26),
+    )
+end
+
+function semlyen_copy_source(result::DeckParseResult, line::AbstractString, group_start::Int)
+    isempty(result.semlyen_line_groups) && return nothing
+    card = _semlyen_copy_card(line)
+    card === nothing && return nothing
+    if isempty(card.reference_from) || isempty(card.reference_to)
+        return nothing
+    end
+    for index in length(result.semlyen_line_groups):-1:group_start
+        group = result.semlyen_line_groups[index]
+        first_mode = first(group.modes)
+        if first_mode.from_node === Symbol(card.reference_from) &&
+           first_mode.to_node === Symbol(card.reference_to)
+            return group
+        end
+    end
+    return nothing
+end
+
+function parse_semlyen_line_card!(
+    result::DeckParseResult, state::SemlyenLineCopyParseState, line::AbstractString, line_no::Int,
+)
+    group = state.source
+    card = _semlyen_copy_card(line)
+    index = length(state.modes) + 1
+    original = group.modes[index]
+    blank_reference = card !== nothing &&
+        isempty(card.reference_from) && isempty(card.reference_to)
+    matching_reference = card !== nothing &&
+        original.from_node === Symbol(card.reference_from) &&
+        original.to_node === Symbol(card.reference_to)
+    if card === nothing || isempty(card.from) || isempty(card.to) || card.from == card.to ||
+       !(matching_reference || (index > 1 && blank_reference))
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "expected Semlyen COPY terminals for phase $index in reference order",
+        ))
+        return nothing
+    end
+    if index == 1 && (group.phase_count != 3 ||
+       !all(isreal, group.voltage_modal_to_phase) || !all(isreal, group.current_modal_to_phase))
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "Semlyen COPY requires three phases and real transforms",
+        ))
+        return nothing
+    end
+
+    from, from_index = _semlyen_node!(result, card.from)
+    to, to_index = _semlyen_node!(result, card.to)
+    push!(state.modes, DeckSemlyenModeRow(
+        line_no, Int[], from, to, from_index, to_index, index, deepcopy(original.parameters),
+    ))
+    record_card!(result, :fixed_field)
+    record_card!(result, :semlyen_line_copy_reference)
+    length(state.modes) == group.phase_count || return state
+
+    push!(result.semlyen_line_groups, DeckSemlyenLineGroupRow(
+        Symbol("semlyen_line_", length(result.semlyen_line_groups) + 1),
+        group.phase_count,
+        state.modes,
+        copy(group.voltage_modal_to_phase),
+        copy(group.current_modal_to_phase),
+        copy(group.transform_line_numbers),
+        group.imaginary_transform_parts_supplied,
+    ))
+    record_card!(result, :semlyen_frequency_dependent_line_group)
+    return nothing
 end
 
 function _semlyen_mode_builder!(result::DeckParseResult, line, line_no::Int, phase_count::Int)
@@ -320,7 +443,11 @@ function parse_semlyen_line_card!(
     end
 end
 
-function deck_semlyen_line_elements(result::DeckParseResult, timestep_s::Real)
+function deck_semlyen_line_elements(
+    result::DeckParseResult,
+    timestep_s::Real;
+    discrete_companion::Bool=false,
+)
     return SemlyenFrequencyDependentLine[
         semlyen_frequency_dependent_line(
             getfield.(group.modes, :from_node_index),
@@ -328,7 +455,15 @@ function deck_semlyen_line_elements(result::DeckParseResult, timestep_s::Real)
             getfield.(group.modes, :parameters),
             group.voltage_modal_to_phase,
             group.current_modal_to_phase,
-            timestep_s,
+            timestep_s;
+            discrete_companion = discrete_companion &&
+                all(isreal, group.voltage_modal_to_phase) &&
+                all(isreal, group.current_modal_to_phase) &&
+                all(group.modes) do mode
+                    mode.from_node_index > 0 && mode.to_node_index > 0 &&
+                        all(term -> !term.conjugate_pair, mode.parameters.propagation_terms) &&
+                        all(term -> !term.conjugate_pair, mode.parameters.admittance_terms)
+                end,
         )
         for group in result.semlyen_line_groups
     ]

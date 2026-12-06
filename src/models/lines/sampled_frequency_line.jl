@@ -491,10 +491,15 @@ function sampled_current_wave_line(
     a::Integer, b::Integer, fit, startup::SampledLinePiStartup,
 )
     state = sampled_frequency_dependent_line(a, b, fit.coefficients; loss_factor=0.0)
+    _reserve_sampled_line_tail_input!(state)
+    return SampledCurrentWaveLine(state, startup, fit.continuous_tails)
+end
+
+function _reserve_sampled_line_tail_input!(state::SampledFrequencyDependentLine)
     # The tail uses the last finite panel and the preceding wave.
     push!(state.from_wave_history, 0.0)
     push!(state.to_wave_history, 0.0)
-    return SampledCurrentWaveLine(state, startup, fit.continuous_tails)
+    return state
 end
 
 function _sampled_line_history_value(history::AbstractVector{Float64}, newest::Int, lag::Int)
@@ -672,10 +677,6 @@ function initialize_sampled_line_steady_state!(
     pi_prehistory::Bool,
 )
     line = current_line.state
-    line.update_count == 0 || throw(ArgumentError("sampled line startup requires fresh state"))
-    coefficients = line.coefficients
-    omega = 2.0 * pi * frequency_hz
-    step_angle = omega * coefficients.timestep_s
     if pi_prehistory
         series_admittance, shunt_admittance = _sampled_line_pi_admittances(current_line.pi_startup, frequency_hz)
         series_current = series_admittance * (from_voltage - to_voltage)
@@ -686,6 +687,32 @@ function initialize_sampled_line_steady_state!(
             current_line, frequency_hz,
         ) * [from_voltage, to_voltage]
     end
+    admittance_fit, propagation_fit = current_line.continuous_tails
+    _seed_sampled_current_wave_history!(
+        line, from_voltage, to_voltage, from_current, to_current, frequency_hz;
+        admittance_fit = pi_prehistory ? admittance_fit : nothing,
+        propagation_fit = pi_prehistory ? propagation_fit : nothing,
+    )
+    _update_sampled_line_terminals!(
+        line, real(from_voltage), real(to_voltage); current_waves=true,
+    )
+    return current_line
+end
+
+function _seed_sampled_current_wave_history!(
+    line::SampledFrequencyDependentLine,
+    from_voltage::ComplexF64,
+    to_voltage::ComplexF64,
+    from_current::ComplexF64,
+    to_current::ComplexF64,
+    frequency_hz::Float64;
+    admittance_fit=nothing,
+    propagation_fit=nothing,
+)
+    line.update_count == 0 || throw(ArgumentError("sampled line startup requires fresh state"))
+    coefficients = line.coefficients
+    omega = 2.0 * pi * frequency_hz
+    step_angle = omega * coefficients.timestep_s
     base_admittance = inv(coefficients.characteristic_impedance_ohm)
     wave_from = base_admittance * to_voltage + to_current
     wave_to = base_admittance * from_voltage + from_current
@@ -700,8 +727,7 @@ function initialize_sampled_line_steady_state!(
         iszero(start) && return 0.0
         return (amplitude / complex(rate, omega)) * cis(-omega * start)
     end
-    admittance_fit, propagation_fit = current_line.continuous_tails
-    if pi_prehistory
+    if admittance_fit !== nothing
         admittance_history = continuous_tail_response(admittance_fit)
         propagation_history = continuous_tail_response(propagation_fit)
     else
@@ -722,10 +748,7 @@ function initialize_sampled_line_steady_state!(
     conductance = line_surge_admittance(line)
     line.history_current_from = real(from_current - conductance * from_voltage)
     line.history_current_to = real(to_current - conductance * to_voltage)
-    _update_sampled_line_terminals!(
-        line, real(from_voltage), real(to_voltage); current_waves=true,
-    )
-    return current_line
+    return nothing
 end
 
 function _sampled_line_harmonic_weighting(
@@ -765,11 +788,14 @@ mutation order: the current solve uses the preceding history source, then the
 current wave slot and both weighting recurrences are updated for the next
 timestep. Phasors use peak-value cosine convention.
 """
-function sampled_line_steady_state_terminal_admittance(
-    current_line::SampledCurrentWaveLine,
+sampled_line_steady_state_terminal_admittance(
+    line::SampledCurrentWaveLine, frequency_hz::Real,
+) = _sampled_current_wave_terminal_admittance(line.state, frequency_hz)
+
+function _sampled_current_wave_terminal_admittance(
+    line::SampledFrequencyDependentLine,
     frequency_hz::Real,
 )
-    line = current_line.state
     frequency = Float64(frequency_hz)
     isfinite(frequency) && frequency >= 0.0 || throw(ArgumentError(
         "sampled-line steady-state frequency must be finite and nonnegative",
@@ -1007,6 +1033,17 @@ mutable struct SampledFrequencyDependentLineGroup <: EMTElement
     update_count::Int
 end
 
+# The fixed sampled-line group stores modal traveling currents in amperes.
+# The separate owner preserves the typed group's legacy wave/state contract.
+struct SampledCurrentWaveLineGroup <: EMTElement
+    state::SampledFrequencyDependentLineGroup
+
+    function SampledCurrentWaveLineGroup(state::SampledFrequencyDependentLineGroup)
+        foreach(_reserve_sampled_line_tail_input!, state.modal_lines)
+        return new(state)
+    end
+end
+
 function sampled_frequency_dependent_line_group(
     from_nodes::AbstractVector{<:Integer},
     to_nodes::AbstractVector{<:Integer},
@@ -1082,13 +1119,17 @@ function sampled_frequency_dependent_line_group(
     )
 end
 
-function sampled_line_steady_state_terminal_admittance(
-    line::SampledFrequencyDependentLineGroup,
-    frequency_hz::Real,
-)
+sampled_line_steady_state_terminal_admittance(
+    line::SampledFrequencyDependentLineGroup, frequency_hz::Real,
+) = _sampled_group_terminal_admittance(line, frequency_hz, sampled_line_steady_state_terminal_admittance)
+
+sampled_line_steady_state_terminal_admittance(
+    line::SampledCurrentWaveLineGroup, frequency_hz::Real,
+) = _sampled_group_terminal_admittance(line.state, frequency_hz, _sampled_current_wave_terminal_admittance)
+
+function _sampled_group_terminal_admittance(line, frequency_hz, modal_admittance)
     modal_terminal_admittances = [
-        sampled_line_steady_state_terminal_admittance(modal_line, frequency_hz)
-        for modal_line in line.modal_lines
+        modal_admittance(modal_line, frequency_hz) for modal_line in line.modal_lines
     ]
     modal_self = Diagonal([
         admittance[1, 1] for admittance in modal_terminal_admittances
@@ -1149,7 +1190,8 @@ end
 function update!(
     line::SampledFrequencyDependentLineGroup,
     voltages::AbstractVector{Float64},
-    timestep_s::Float64,
+    timestep_s::Float64;
+    current_waves::Bool=false,
 )
     for phase in eachindex(line.from_nodes)
         from_node = line.from_nodes[phase]
@@ -1164,7 +1206,8 @@ function update!(
         update!(
             modal_line,
             (line.modal_voltage_from[mode], line.modal_voltage_to[mode]),
-            timestep_s,
+            timestep_s;
+            current_waves,
         )
         line.modal_current_from[mode] = modal_line.terminal_current_from
         line.modal_current_to[mode] = modal_line.terminal_current_to
@@ -1216,4 +1259,64 @@ function trace_output_values!(
         channel += 4
     end
     return channel
+end
+
+function initialize_sampled_line_steady_state!(
+    current_group::SampledCurrentWaveLineGroup,
+    node_voltage_phasors::AbstractVector{ComplexF64},
+    frequency_hz::Float64,
+)
+    group = current_group.state
+    group.update_count == 0 || throw(ArgumentError("sampled line startup requires fresh group state"))
+    from = group.phase_to_modal * node_voltage_phasors[group.from_nodes]
+    to = group.phase_to_modal * node_voltage_phasors[group.to_nodes]
+    for (mode, line) in enumerate(group.modal_lines)
+        from_current, to_current = _sampled_current_wave_terminal_admittance(
+            line, frequency_hz,
+        ) * [from[mode], to[mode]]
+        _seed_sampled_current_wave_history!(
+            line, from[mode], to[mode], from_current, to_current, frequency_hz,
+        )
+    end
+    # Consume the accepted t=0 sample, including the normal modal-to-phase
+    # projection and staging of the first positive-time history currents.
+    update!(current_group, real.(node_voltage_phasors), first(group.modal_lines).coefficients.timestep_s)
+    return current_group
+end
+
+line_terminal_voltages(line::SampledCurrentWaveLineGroup) =
+    line_terminal_voltages(line.state)
+line_terminal_currents(line::SampledCurrentWaveLineGroup) =
+    line_terminal_currents(line.state)
+line_history_currents(line::SampledCurrentWaveLineGroup) =
+    line_history_currents(line.state)
+
+function stamp!(
+    y::AbstractMatrix{Float64}, rhs::AbstractVector{Float64},
+    line::SampledCurrentWaveLineGroup, time_s::Float64, timestep_s::Float64,
+)
+    return stamp!(y, rhs, line.state, time_s, timestep_s)
+end
+
+function update!(
+    line::SampledCurrentWaveLineGroup,
+    voltages::AbstractVector{Float64}, timestep_s::Float64,
+)
+    return update!(line.state, voltages, timestep_s; current_waves=true)
+end
+
+trace_output_channel_count(line::SampledCurrentWaveLineGroup) =
+    trace_output_channel_count(line.state)
+
+function trace_output_channel_names!(
+    names::Vector{Symbol}, element_name::Symbol, line::SampledCurrentWaveLineGroup,
+)
+    return trace_output_channel_names!(names, element_name, line.state)
+end
+
+function trace_output_values!(
+    output::AbstractMatrix{Float64}, first_channel::Int, sample::Int,
+    line::SampledCurrentWaveLineGroup, voltage::AbstractVector{Float64},
+)
+    return trace_output_values!(output, first_channel, sample, line.state, voltage)
 end

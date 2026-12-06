@@ -406,7 +406,11 @@ function _stamp_sampled_frequency_line_steady_state_admittance!(
     options = DeckParser.deck_fixed_time_horizon_options(parsed)
     default_frequency_hz = _deck_steady_state_frequency_hz(parsed)
     for line in DeckParser.deck_sampled_frequency_line_elements(parsed, options.dt_s)
-        nodes = if line isa SampledFrequencyDependentLineGroup
+        nodes = if line isa SampledCurrentWaveLineGroup
+            DeckParser._deck_supports_periodic_sampled_current_wave_group(parsed) ||
+                throw(ArgumentError("sampled current-wave group does not have a supported periodic inlet"))
+            vcat(line.state.from_nodes, line.state.to_nodes)
+        elseif line isa SampledFrequencyDependentLineGroup
             vcat(line.from_nodes, line.to_nodes)
         elseif line isa SampledCurrentWaveLine
             [line.state.a, line.state.b]
@@ -680,6 +684,7 @@ function deck_steady_state_voltage_phasors(
     node_map = Dict{Symbol,Int}(parsed.node_map)
     frequency_partition = DeckParser.deck_steady_state_frequency_partition(parsed)
     branch_assembly = nothing
+    interconnection_branches = ()
     transformer_frequency_hz = _deck_steady_state_frequency_hz(parsed)
     if saturated_transformer_intake !== nothing
         arrays = saturated_transformer_nonlinear_arrays(saturated_transformer_intake)
@@ -703,6 +708,9 @@ function deck_steady_state_voltage_phasors(
             physical_node_map,
             branch_assembly,
         )
+        interconnection_branches = _saturated_transformer_interconnection_branches!(
+            node_map, branch_assembly, saturated_transformer_intake, 2pi * transformer_frequency_hz,
+        )
     end
     node_count = maximum(values(node_map); init = 0)
     transformer_admittance = saturated_transformer_intake === nothing ? nothing :
@@ -721,6 +729,11 @@ function deck_steady_state_voltage_phasors(
         bpa_fixed_source_startup,
         bpa_control_startup,
     )
+    for branch in interconnection_branches
+        _stamp_complex_phase_admittance!(
+            admittance, branch.a, branch.b, _coupled_inductive_steady_state_admittance(branch),
+        )
+    end
     fixed_node_phasors = bpa_fixed_source_startup ?
         _stamp_bpa_fixed_startup_sources!(admittance, rhs, parsed, frequency_partition) :
         nothing
@@ -741,6 +754,7 @@ function deck_steady_state_voltage_phasors(
             :bpa_fixed_source_startup_voltage_phasors : :deck_steady_state_voltage_phasors,
         outcome = :steady_state_initial_voltage_sample,
         steady_state_frequency_hz = _deck_steady_state_frequency_hz(parsed),
+        saturated_transformer_frequency_hz = transformer_frequency_hz,
         node_steady_state_frequencies_hz = copy(frequency_partition.node_frequencies_hz),
         node_frequency_source_row_indices =
             copy(frequency_partition.node_source_row_indices),
@@ -1625,6 +1639,42 @@ function _deck_runtime_saturated_transformer_intake(
 )
     get(parsed.card_counts, :fixed_card_saturated_transformer_intake, 0) > 0 ||
         return nothing
+    records = filter(card -> card.kind === :fixed_transformer_unit_record, parsed.control_cards)
+    if !isempty(records)
+        replay = fill("", maximum(card.line_no for card in records))
+        for card in records
+            replay[card.line_no] = only(card.tokens)
+        end
+        intake = DeckParser.parse_saturated_transformer_intake_lines(replay; source=parsed.source)
+        assert_valid!(intake.validation)
+        allocation_frequency = DeckParser._fixed_transformer_winding_allocation_frequency(parsed, intake)
+        arrays = saturated_transformer_nonlinear_arrays(intake)
+        physical_node_map = _saturated_transformer_physical_node_map(parsed, arrays)
+        frequency_partition = DeckParser.deck_steady_state_frequency_partition(parsed)
+        operating_frequency = _steady_state_terminal_frequency_hz(
+            frequency_partition,
+            _saturated_transformer_frequency_node_indices(
+                physical_node_map, arrays, length(frequency_partition.node_frequencies_hz),
+            ),
+            _deck_steady_state_frequency_hz(parsed),
+        )
+        reactance_scale = operating_frequency / allocation_frequency
+        # Resolve explicit winding values before COPY inherits them. Runtime
+        # arrays carry ω_operating × (X_allocation / ω_allocation), with one rounding.
+        windings = [
+            DeckParser.DeckSaturatedTransformerWindingRow(
+                row.transformer_name, row.line_no, row.winding_number, row.from_node,
+                row.to_node, row.resistance,
+                ismissing(row.inductance) ? missing : row.inductance * reactance_scale,
+                row.turns, row.inherited_parameters,
+            )
+            for row in intake.windings
+        ]
+        return DeckParser.DeckSaturatedTransformerIntake(
+            intake.source, intake.transformers, intake.breakpoints, windings,
+            intake.copies, intake.card_counts, intake.validation, intake.interconnection,
+        )
+    end
     source_path = DeckParser.deck_source_path(parsed)
     source_path === nothing && return nothing
     isfile(source_path) || return nothing

@@ -58,6 +58,7 @@ include(joinpath(@__DIR__, "emt", "control_device_execution", "deck_control_outp
 include(joinpath(@__DIR__, "emt", "control_device_execution", "study_execution.jl"))
 include(joinpath(@__DIR__, "emt", "control_device_execution", "report_extraction.jl"))
 include(joinpath(@__DIR__, "emt", "ensemble_execution.jl"))
+include(joinpath(@__DIR__, "emt", "statistics_archive.jl"))
 include(joinpath(@__DIR__, "emt", "checkpoint_io.jl"))
 include(joinpath(@__DIR__, "emt", "portable_workspace_snapshot.jl"))
 include(joinpath(@__DIR__, "emt", "portable_nodal_element_snapshot.jl"))

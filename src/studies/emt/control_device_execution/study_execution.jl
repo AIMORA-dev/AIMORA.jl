@@ -293,6 +293,13 @@ function _deck_bpa_initial_sample(
         return merge(sample, (exact_discrete_histories = true,))
     end
     time_horizon == :deck && initial_voltage_source == :none || return nothing
+    if DeckParser._deck_supports_periodic_sampled_current_wave_group(parsed) ||
+       (saturated_transformer_intake isa DeckParser.DeckSaturatedTransformerIntake &&
+        saturated_transformer_intake.interconnection !== nothing)
+        return _deck_fixed_source_initial_voltage_sample(
+            parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
+        )
+    end
     if length(parsed.sampled_frequency_line_rows) == 1 &&
        any(row -> DeckParser._deck_sampled_line_pi_startup(
             parsed, parsed.coupled_line_rows[row.branch_row_index],
@@ -441,6 +448,23 @@ function _deck_uses_primary_mixed_nonlinear_runtime(
     return isempty(source_rows) || all(row -> abs(row.iform) in (11, 14), source_rows)
 end
 
+function _deck_uses_primary_gapless_zinc_oxide_runtime(parsed::DeckParser.DeckParseResult)
+    zinc_oxide = DeckParser.deck_zinc_oxide_nonlinear_rows(parsed)
+    initialization = DeckParser.deck_zinc_oxide_initialization_rows(parsed)
+    return length(zinc_oxide) == 1 && length(initialization) == 1 &&
+           only(zinc_oxide).source_kind != :copy_reference &&
+           only(initialization).gap_voltage <= 0.0 &&
+           isempty(DeckParser.deck_piecewise_nonlinear_inductor_rows(parsed)) &&
+           isempty(DeckParser.deck_nonlinear_resistance_rows(parsed)) &&
+           isempty(DeckParser.deck_triggered_timed_resistance_rows(parsed)) &&
+           isempty(DeckParser.deck_switching_nonlinear_resistor_rows(parsed)) &&
+           isempty(DeckParser.deck_hysteretic_inductor_rows(parsed)) &&
+           isempty(DeckParser.deck_arrester_nonlinear_rows(parsed)) &&
+           all(element -> element isa Union{ConductanceBranch,TheveninSource,CurrentInjection},
+               parsed.elements) &&
+           _deck_uses_primary_mixed_nonlinear_runtime(parsed)
+end
+
 function _deck_emt_execution_result(
     trace::DeckEMTTrace,
     parsed::DeckParser.DeckParseResult,
@@ -490,8 +514,12 @@ function _run_deck_emt(
     synchronous_machine_output_runtime_enabled::Bool = false,
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
 ) where {C}
+    _require_supported_semlyen_setup(parsed)
+    _reject_clock_pair_emt(parsed)
     time_horizon in (:arguments, :deck) ||
         throw(ArgumentError("unsupported EMT time horizon $time_horizon"))
+    saturated_transformer_branch_runtime_enabled |=
+        get(parsed.card_counts, :fixed_card_saturated_transformer_interconnection, 0) > 0
     if time_horizon != :deck && any(
         row -> row.layout_kind === :statistical_current_margin_opening, parsed.over5_switch_rows,
     )
@@ -501,6 +529,28 @@ function _run_deck_emt(
         throw(ArgumentError("unsupported EMT output schedule $output_schedule"))
     recorded_step_indices !== nothing && output_schedule != :all_steps &&
         throw(ArgumentError("recorded_step_indices and a deck output schedule cannot both be supplied"))
+    universal_machine_definitions = [
+        row for row in DeckParser.deck_universal_machine_definition_rows(parsed)
+        if row.card_index == 1 && row.machine_type in 1:12
+    ]
+    universal_machine_outputs =
+        DeckParser.deck_universal_machine_output_summary_rows(parsed)
+    universal_machine_horizon_requested =
+        time_horizon == :deck &&
+        length(universal_machine_outputs) == 1 &&
+        initial_voltage_source == :none &&
+        !synchronous_machine_output_runtime_enabled &&
+        isempty(series_rlc_alterations) &&
+        source_signal_provider isa IdentitySourceSignalProvider
+    if universal_machine_horizon_requested &&
+       length(universal_machine_definitions) > 1 &&
+       only(universal_machine_outputs).machine_count == length(universal_machine_definitions) &&
+       all(row -> row.machine_type == 4, universal_machine_definitions)
+        DeckParser.assert_deck_valid!(parsed)
+        throw(ArgumentError(
+            "the ordinary deck horizon does not support a coupled Type-4 induction-machine fleet",
+        ))
+    end
     if !isempty(DeckParser.deck_fixed_source_constraint_rows(parsed))
         parsed = apply_deck_fixed_source_load_flow(parsed).deck
     end
@@ -519,19 +569,19 @@ function _run_deck_emt(
             schedule = output_schedule,
         ) :
         recorded_step_indices
-    universal_machine_definitions = [
-        row for row in DeckParser.deck_universal_machine_definition_rows(parsed)
-        if row.card_index == 1 && row.machine_type in 1:12
-    ]
-    universal_machine_outputs =
-        DeckParser.deck_universal_machine_output_summary_rows(parsed)
-    if time_horizon == :deck && length(universal_machine_definitions) == 1 &&
-       length(universal_machine_outputs) == 1 &&
-       only(universal_machine_outputs).machine_count == 1 &&
-       initial_voltage_source == :none &&
-       !synchronous_machine_output_runtime_enabled &&
-       isempty(series_rlc_alterations) &&
-       source_signal_provider isa IdentitySourceSignalProvider
+    if _deck_has_prearmed_switching_resistor(parsed) &&
+       !(time_horizon == :deck && initial_voltage_source == :none &&
+         !saturated_transformer_branch_runtime_enabled &&
+         !coupled_lumped_sequence_history_enabled &&
+         !synchronous_machine_output_runtime_enabled &&
+         isempty(series_rlc_alterations) &&
+         source_signal_provider isa IdentitySourceSignalProvider &&
+         _deck_uses_primary_mixed_nonlinear_runtime(parsed))
+        throw(ArgumentError("prearmed Type 99 requires the ordinary fixed-card nonlinear runtime"))
+    end
+    if universal_machine_horizon_requested &&
+       length(universal_machine_definitions) == 1 &&
+       only(universal_machine_outputs).machine_count == 1
         case_random_word === nothing ||
             throw(ArgumentError("TACS RAN requires a timestep-owned control expression runtime"))
         machine_horizon = run_deck_universal_machine_horizon(
@@ -710,6 +760,7 @@ function _run_deck_emt(
             dt_s = runtime_dt_s,
             t_end_s = runtime_t_end_s,
             recorded_step_indices = runtime_recorded_step_indices,
+            fixed_card_startup = time_horizon == :deck,
             source_signal_provider = source_signal_provider,
             case_random_word,
         )
@@ -872,20 +923,26 @@ function prepare_emt_study(
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
     external_current_injection_provider = nothing,
 )
+    _require_supported_semlyen_setup(parsed)
     if initial_voltage_sample !== nothing &&
        any(element -> element isa HistoricalMartiLine && _marti_uses_real_projection(element),
            parsed.elements)
         throw(ArgumentError("historical JMARTI real-projection replay requires fixed cold startup"))
     end
+    _deck_has_prearmed_switching_resistor(parsed) &&
+        throw(ArgumentError("prepared EMT does not support prearmed Type 99"))
     parsed = deepcopy(parsed)
     time_horizon in (:arguments, :deck) ||
         throw(ArgumentError("unsupported EMT time horizon $time_horizon"))
+    saturated_transformer_branch_runtime_enabled |=
+        get(parsed.card_counts, :fixed_card_saturated_transformer_interconnection, 0) > 0
     declared_statistical_opening = any(
         row -> row.layout_kind === :statistical_current_margin_opening, parsed.over5_switch_rows,
     )
     if declared_statistical_opening && time_horizon != :deck
         throw(ArgumentError("declared STATISTICS opening requires the fixed deck horizon"))
     end
+    _reject_clock_pair_emt(parsed)
     output_schedule in (:all_steps, :print, :plot, :print_and_plot) ||
         throw(ArgumentError("unsupported EMT output schedule $output_schedule"))
     recorded_step_indices !== nothing && output_schedule != :all_steps &&
@@ -938,6 +995,22 @@ function prepare_emt_study(
             parsed, time_horizon, initial_voltage_source, saturated_transformer_intake,
         )
     end
+    primary_gapless_zinc_oxide =
+        initial_voltage_source == :none && initial_voltage_sample === nothing &&
+        saturated_transformer_intake === nothing && !coupled_lumped_sequence_history_enabled &&
+        source_signal_provider isa IdentitySourceSignalProvider &&
+        external_current_injection_provider === nothing && isempty(series_rlc_alterations) &&
+        _deck_uses_primary_gapless_zinc_oxide_runtime(parsed)
+    if primary_gapless_zinc_oxide
+        initial_voltage_sample = _deck_runtime_initial_voltage_sample(parsed, :zero)
+    end
+    fixed_card_timed_resistance =
+        time_horizon === :deck && initial_voltage_source === :none &&
+        initial_voltage_sample === nothing && _deck_has_fixed_timed_resistance_inlet(parsed) &&
+        _deck_uses_primary_mixed_nonlinear_runtime(parsed) &&
+        !saturated_transformer_branch_runtime_enabled && !coupled_lumped_sequence_history_enabled &&
+        source_signal_provider isa IdentitySourceSignalProvider &&
+        external_current_injection_provider === nothing && isempty(series_rlc_alterations)
     dynamic_network_runtime =
         distributed_transposed_line_runtime_enabled &&
         (
@@ -948,6 +1021,7 @@ function prepare_emt_study(
         saturated_transformer_dynamic_runtime ||
         fixed_voltage_source_runtime ||
         _deck_uses_dynamic_nonlinear_runtime(parsed) ||
+        fixed_card_timed_resistance ||
         _deck_uses_control_system_feedback_runtime(parsed) ||
         (runtime_t_end_s > 0.0 && !isempty(parsed.coupled_phase_pi_section_rows)) ||
         any(
@@ -981,6 +1055,8 @@ function prepare_emt_study(
         steady_state_initial_sample_enabled =
             initial_voltage_source == :steady_state || infer_energized_inlet,
         supplied_initial_sample = initial_voltage_sample,
+        primary_gapless_zinc_oxide,
+        fixed_card_timed_resistance,
         saturated_transformer_intake = saturated_transformer_intake,
         saturated_transformer_nonlinear_current_enabled =
             saturated_transformer_intake !== nothing,
@@ -994,7 +1070,7 @@ function prepare_emt_study(
             _deck_uses_current_zero_switching(parsed),
         recorded_step_indices = runtime_recorded_step_indices,
         series_rlc_alterations = series_rlc_alterations,
-        store_step_updates = _deck_uses_dynamic_nonlinear_runtime(parsed) ||
+        store_step_updates = primary_gapless_zinc_oxide || _deck_uses_dynamic_nonlinear_runtime(parsed) ||
             hasproperty(initial_voltage_sample, :piecewise_inductor_dc_startup),
         source_signal_provider = source_signal_provider,
         over16_step_configs = external_current_injection_provider,
@@ -1628,8 +1704,14 @@ function evaluate_emt_study!(workspace::EMTStudyWorkspace)
     workspace.ready = false
     boundary_run = _run_prepared_dynamic_deck!(workspace.runtime)
     requested_trace =
-        _deck_requested_electrical_trace(workspace.parsed, boundary_run.trace)
+        _deck_requested_electrical_trace(
+            workspace.parsed, boundary_run.trace;
+            timed_resistance_output_index = _prepared_timed_resistance_output_index(workspace.runtime),
+        )
     if _deck_uses_dynamic_nonlinear_runtime(workspace.parsed) ||
+       (workspace.runtime.step_configs isa DynamicDeckStepConfigProvider &&
+        workspace.runtime.step_configs.nonlinear_current_config !== nothing &&
+        get(workspace.runtime.step_configs.nonlinear_current_config, :primary_gapless_zinc_oxide, false)) ||
        hasproperty(workspace.runtime.steady_state_initial_sample, :piecewise_inductor_dc_startup)
         requested_trace = _append_deck_nonlinear_outputs(
             requested_trace,

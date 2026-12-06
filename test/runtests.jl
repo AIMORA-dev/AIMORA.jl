@@ -256,6 +256,43 @@ if AIMORA.solver_available()
             :branch_fixed_1,
         ]
 
+        mixed_units = AIMORA.DeckParser.parse_deck_lines(
+            vcat(
+                fixed_control,
+                [
+                    "\$UNITS,60,0",
+                    " 0SEND                       3.0   4.0 100.0",
+                    "\$UNITS,30,120",
+                    " 0TWIN        SEND",
+                    "\$UNITS,60,0",
+                    " 0BACK        SEND",
+                ],
+                fixed_terminators,
+            );
+            source = "grounded-scalar-reference-allocation-units",
+        )
+        @test AIMORA.ValidationCore.is_valid(mixed_units.validation)
+        original, rebased, restored = mixed_units.over2_branch_rows
+        @test rebased.reference_name == restored.reference_name == original.name
+        @test (rebased.raw_resistance, rebased.raw_inductance, rebased.raw_capacitance) ==
+              (3.0, 4.0, 100.0)
+        @test rebased.resistance == 3.0
+        @test rebased.inductance ≈ 4.0 / (2π * 30)
+        @test rebased.capacitance ≈ 100e-6 / (2π * 120)
+        @test restored.inductance ≈ 4.0 / (2π * 60)
+        @test restored.capacitance ≈ 100e-6
+
+        unsupported_copy = AIMORA.DeckParser.parse_deck_lines(
+            vcat(
+                fixed_control,
+                ["  BUSAS2                  1.0E+6", "\$UNITS,30,120", "  BUSBS2      BUSAS2"],
+                fixed_terminators,
+            );
+            source = "unsupported-grounded-reference-allocation-units",
+        )
+        @test any(issue -> occursin("unsupported for this fixed-field branch COPY target",
+                                     issue.message), unsupported_copy.validation.issues)
+
         missing_reference = AIMORA.DeckParser.parse_deck_lines(
             vcat(
                 fixed_control,

@@ -223,8 +223,46 @@ function _write_case(
     println(io, "PHYSICAL_CHECKS_PASSED ", result.physical_checks_passed)
 end
 
+function _over41_report_round(value::Float64)
+    iszero(value) && return value
+    # The legacy exponent assignment truncates toward zero. The decimal
+    # spacing is stored in single precision before the nearest-step calculation.
+    exponent = trunc(Int, log10(abs(value))) - 5
+    spacing = Float64(Float32(10.0^exponent))
+    spacing > 0.0 && isfinite(spacing) || throw(ArgumentError(
+        "transformer impedance is outside the OVER41 precision comparison range",
+    ))
+    return copysign(spacing * floor(abs(value) / spacing + 0.5), value)
+end
+
+function _reverse_short_circuit_impedance(matrix, supply, shorted)
+    transfer = matrix[supply, shorted]
+    termination = matrix[shorted, shorted]
+    iszero(termination) && throw(ArgumentError(
+        "transformer precision comparison has zero shorted-winding self impedance",
+    ))
+    return matrix[supply, supply] - transfer^2 / termination
+end
+
+function _write_short_circuit_precision_comparison(io, result::TransformerShortCircuitResult)
+    original = result.impedance_matrix_ohm
+    rounded = map(original) do impedance
+        complex(_over41_report_round(real(impedance)), _over41_report_round(imag(impedance)))
+    end
+    _write_matrix(io, "OVER41_ROUNDED_IMPEDANCE_MATRIX_OHM", rounded)
+    println(io, "REVERSE_SHORT_CIRCUIT_IMPEDANCE_OHM ORIGINAL_R ORIGINAL_X ROUNDED_R ROUNDED_X")
+    for supply in axes(original, 1), shorted in (supply + 1):size(original, 2)
+        before = _reverse_short_circuit_impedance(original, supply, shorted)
+        after = _reverse_short_circuit_impedance(rounded, supply, shorted)
+        @printf(io, "%3d %3d %.17g %.17g %.17g %.17g\n",
+            supply, shorted, real(before), imag(before), real(after), imag(after))
+    end
+end
+
+"""`precision_comparison=true` adds the OVER41 rounding comparison for short-circuit cases."""
 function transformer_parameter_report_text(
-    study::TransformerParameterStudyResult,
+    study::TransformerParameterStudyResult;
+    precision_comparison::Bool = false,
 )
     return sprint() do io
         println(io, "AIMORA TRANSFORMER PARAMETER STUDY")
@@ -232,6 +270,9 @@ function transformer_parameter_report_text(
         println(io, "CASE_COUNT ", length(study.case_results))
         for (index, result) in enumerate(study.case_results)
             _write_case(io, index, result)
+            if precision_comparison && result isa TransformerShortCircuitResult
+                _write_short_circuit_precision_comparison(io, result)
+            end
         end
         println(io)
         println(io, "GENERATED_BRANCH_COUNT ", study.generated_branch_count)
@@ -241,12 +282,13 @@ end
 
 function write_transformer_parameter_report(
     path::AbstractString,
-    study::TransformerParameterStudyResult,
+    study::TransformerParameterStudyResult;
+    precision_comparison::Bool = false,
 )
     study.physical_checks_passed ||
         throw(ArgumentError("transformer parameter study physical checks did not pass"))
     mkpath(dirname(path))
-    write(path, transformer_parameter_report_text(study))
+    write(path, transformer_parameter_report_text(study; precision_comparison))
     return abspath(path)
 end
 
