@@ -4,11 +4,13 @@ export AbstractAIMORASolverBackend,
        activate_solver!,
        active_solver_backend,
        advance_converter_system!,
+       advance_facts_lcc_system!,
        backend_metadata,
        advance_partitioned_emt!,
        execute_study!,
        execute_partitioned_emt!,
        execute_converter_system!,
+       execute_facts_lcc_system!,
        materialize_emt_breaker_poles,
        materialize_measurement_branches,
        prepare_protection_task_pipeline,
@@ -18,6 +20,7 @@ export AbstractAIMORASolverBackend,
        prepare_line_fit,
        prepare_partitioned_emt,
        prepare_converter_system,
+       prepare_facts_lcc_system,
        prepare_study,
        require_solver,
        restore_partitioned_emt_checkpoint!,
@@ -445,3 +448,74 @@ function execute_converter_system!(prepared)
         :extended_converter_systems,
     ) : execute_converter_system!(backend, prepared)
 end
+
+prepare_facts_lcc_system(::AbstractAIMORASolverBackend, study) =
+    _solver_unavailable_result(
+        :prepare_facts_lcc_system,
+        :facts_lcc_hvdc_systems;
+        message = "The active backend does not implement FACTS/LCC system preparation.",
+    )
+
+prepare_facts_lcc_system(
+    ::AbstractAIMORASolverBackend,
+    study,
+    initialization_policy,
+) = _solver_unavailable_result(
+    :prepare_facts_lcc_system,
+    :facts_lcc_hvdc_systems;
+    message = "The active backend does not implement explicit FACTS/LCC initialization.",
+)
+
+advance_facts_lcc_system!(
+    ::AbstractAIMORASolverBackend,
+    prepared,
+    accepted_step_count::Integer=1,
+) = _solver_unavailable_result(
+    :advance_facts_lcc_system,
+    :facts_lcc_hvdc_systems;
+    message = "The active backend does not implement bounded FACTS/LCC advancement.",
+)
+
+execute_facts_lcc_system!(::AbstractAIMORASolverBackend, prepared) =
+    _solver_unavailable_result(
+        :execute_facts_lcc_system,
+        :facts_lcc_hvdc_systems;
+        message = "The active backend does not implement FACTS/LCC execution.",
+    )
+
+function prepare_facts_lcc_system(study)
+    backend = active_solver_backend()
+    return backend === nothing ?
+           _solver_unavailable_result(
+        :prepare_facts_lcc_system,
+        :facts_lcc_hvdc_systems,
+    ) : prepare_facts_lcc_system(backend, study)
+end
+
+function prepare_facts_lcc_system(study, initialization_policy)
+    backend = active_solver_backend()
+    return backend === nothing ?
+           _solver_unavailable_result(
+        :prepare_facts_lcc_system,
+        :facts_lcc_hvdc_systems,
+    ) : prepare_facts_lcc_system(backend, study, initialization_policy)
+end
+
+function advance_facts_lcc_system!(prepared, accepted_step_count::Integer=1)
+    backend = active_solver_backend()
+    return backend === nothing ?
+           _solver_unavailable_result(
+        :advance_facts_lcc_system,
+        :facts_lcc_hvdc_systems,
+    ) : advance_facts_lcc_system!(backend, prepared, accepted_step_count)
+end
+
+function execute_facts_lcc_system!(prepared)
+    backend = active_solver_backend()
+    return backend === nothing ?
+           _solver_unavailable_result(
+        :execute_facts_lcc_system,
+        :facts_lcc_hvdc_systems,
+    ) : execute_facts_lcc_system!(backend, prepared)
+end
+

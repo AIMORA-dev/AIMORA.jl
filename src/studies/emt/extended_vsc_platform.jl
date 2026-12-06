@@ -1023,6 +1023,27 @@ function _apply_extended_vsc_boundaries!(integrator, time_s)
     return runtime
 end
 
+_extended_vsc_is_source_boundary(name::Symbol) = name in (
+    :fault_begins, :fault_clears, :dc_sag_begins, :dc_sag_clears,
+    :island_begins, :grid_reconnects,
+)
+
+function _extended_vsc_source_boundary_at(runtime, endpoint_time_s)
+    for index in runtime.next_boundary_index:length(runtime.boundary_plan)
+        name, boundary_time_s, _ = runtime.boundary_plan[index]
+        boundary_time_s > endpoint_time_s && break
+        boundary_time_s == endpoint_time_s &&
+            _extended_vsc_is_source_boundary(name) && return true
+    end
+    return false
+end
+
+function _extended_vsc_source_boundary_changed(occurrences, previous_count::Int)
+    return any(occurrences[previous_count + 1:end]) do occurrence
+        _extended_vsc_is_source_boundary(occurrence.name)
+    end
+end
+
 function _next_extended_vsc_boundary(runtime, current_time_s, endpoint_time_s)
     runtime.next_boundary_index <= length(runtime.boundary_plan) || return Inf
     boundary_time = runtime.boundary_plan[runtime.next_boundary_index][2]
