@@ -25,6 +25,7 @@ import ..NonlinearNetwork: accept_nonlinear_device_state!,
                            nonlinear_device_formulation,
                            nonlinear_device_provenance,
                            nonlinear_terminal_nodes,
+                           prepare_nonlinear_device_event_substep!,
                            prepare_nonlinear_device_step!
 using LinearAlgebra
 using SHA

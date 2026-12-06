@@ -4,6 +4,7 @@ using LinearAlgebra: dot
 using TOML
 
 import ..Branches:
+    backward_euler_companion_supported,
     trace_output_channel_count,
     trace_output_channel_names!,
     trace_output_is_public,
@@ -27,6 +28,8 @@ mutable struct CoupledFrequencyDependentLine <: EMTElement
     runtime_state::CoupledLineRuntimeState
     voltage_workspace_v::Vector{Float64}
 end
+
+backward_euler_companion_supported(::CoupledFrequencyDependentLine) = true
 
 mutable struct CoupledDelayedFrequencyDependentLine <: EMTElement
     from_nodes::Vector{Int}
@@ -152,10 +155,70 @@ function _coupled_line_runtime_timestep_matches(
     return nothing
 end
 
+function _stamp_coupled_line_runtime_step!(admittance, rhs, line, step)
+    state = line.runtime_state
+    history = step.history_to_terminal_current *
+        (step.history_state_output * state.rational_state +
+            step.history_incident_output * state.previous_incident_wave)
+    for column in eachindex(line.port_nodes), row in eachindex(line.port_nodes)
+        stamp_admittance_entry!(admittance, line.port_nodes[row], 0,
+            line.port_nodes[column], 0, step.companion_admittance_s[row, column])
+    end
+    for port in eachindex(line.port_nodes)
+        stamp_history_current!(rhs, line.port_nodes[port], 0, history[port])
+    end
+    return nothing
+end
+
+function _update_coupled_line_runtime_step!(line, voltage, step)
+    @inbounds for port in eachindex(line.port_nodes)
+        node = line.port_nodes[port]
+        line.voltage_workspace_v[port] = node == 0 ? 0.0 : voltage[node]
+    end
+    accept_coupled_line_runtime_step!(line.runtime_state, line.voltage_workspace_v, step)
+    return nothing
+end
+
 function stamp!(
     admittance::AbstractMatrix{Float64},
     right_hand_side::AbstractVector{Float64},
-    line::CoupledPhaseDomainLine,
+    line::CoupledFrequencyDependentLine,
+    _time_s::Float64,
+    timestep_s::Float64,
+)
+    nominal = line.runtime_state.preparation.settings.timestep_s
+    isfinite(timestep_s) && timestep_s > 0.0 ||
+        throw(ArgumentError("coupled line timestep must be finite and positive"))
+    if abs(timestep_s - nominal) > 64.0 * eps(Float64) * max(abs(timestep_s), nominal)
+        step = coupled_line_runtime_step(line.runtime_state.preparation, timestep_s)
+        return _stamp_coupled_line_runtime_step!(admittance, right_hand_side, line, step)
+    end
+    preparation = line.runtime_state.preparation
+    for column in eachindex(line.port_nodes), row in eachindex(line.port_nodes)
+        stamp_admittance_entry!(
+            admittance,
+            line.port_nodes[row],
+            0,
+            line.port_nodes[column],
+            0,
+            preparation.companion_admittance_s[row, column],
+        )
+    end
+    for port in eachindex(line.port_nodes)
+        stamp_history_current!(
+            right_hand_side,
+            line.port_nodes[port],
+            0,
+            line.runtime_state.history_current_a[port],
+        )
+    end
+    return nothing
+end
+
+function stamp!(
+    admittance::AbstractMatrix{Float64},
+    right_hand_side::AbstractVector{Float64},
+    line::CoupledDelayedFrequencyDependentLine,
     _time_s::Float64,
     timestep_s::Float64,
 )
@@ -182,18 +245,60 @@ function stamp!(
     return nothing
 end
 
+function stamp!(
+    admittance,
+    rhs,
+    line::CoupledFrequencyDependentLine,
+    _time_s::Float64,
+    timestep_s::Float64,
+    ::Val{Branches.BackwardEulerCompanion},
+)
+    nominal = line.runtime_state.preparation.settings.timestep_s
+    duration = abs(timestep_s - nominal) <= 64.0 * eps(Float64) *
+        max(abs(timestep_s), nominal) ? nominal : timestep_s
+    step = coupled_line_runtime_step(
+        line.runtime_state.preparation,
+        duration;
+        backward_euler=true,
+    )
+    return _stamp_coupled_line_runtime_step!(admittance, rhs, line, step)
+end
+
 function update!(
     line::CoupledFrequencyDependentLine,
     voltage::AbstractVector{Float64},
     timestep_s::Float64,
 )
-    _coupled_line_runtime_timestep_matches(line, timestep_s)
+    nominal = line.runtime_state.preparation.settings.timestep_s
+    isfinite(timestep_s) && timestep_s > 0.0 ||
+        throw(ArgumentError("coupled line timestep must be finite and positive"))
+    if abs(timestep_s - nominal) > 64.0 * eps(Float64) * max(abs(timestep_s), nominal)
+        step = coupled_line_runtime_step(line.runtime_state.preparation, timestep_s)
+        return _update_coupled_line_runtime_step!(line, voltage, step)
+    end
     @inbounds for port in eachindex(line.port_nodes)
         node = line.port_nodes[port]
         line.voltage_workspace_v[port] = node == 0 ? 0.0 : voltage[node]
     end
-    accept_coupled_line_runtime_step!(line.runtime_state,line.voltage_workspace_v)
+    accept_coupled_line_runtime_step!(line.runtime_state, line.voltage_workspace_v)
     return nothing
+end
+
+function update!(
+    line::CoupledFrequencyDependentLine,
+    voltage,
+    timestep_s::Float64,
+    ::Val{Branches.BackwardEulerCompanion},
+)
+    nominal = line.runtime_state.preparation.settings.timestep_s
+    duration = abs(timestep_s - nominal) <= 64.0 * eps(Float64) *
+        max(abs(timestep_s), nominal) ? nominal : timestep_s
+    step = coupled_line_runtime_step(
+        line.runtime_state.preparation,
+        duration;
+        backward_euler=true,
+    )
+    return _update_coupled_line_runtime_step!(line, voltage, step)
 end
 
 function update!(
@@ -203,7 +308,7 @@ function update!(
 )
     _coupled_line_runtime_timestep_matches(line, timestep_s)
     samples = [node == 0 ? 0.0 : voltage[node] for node in line.port_nodes]
-    accept_coupled_line_runtime_step!(line.runtime_state,samples)
+    accept_coupled_line_runtime_step!(line.runtime_state, samples)
     line.voltage_workspace_v .= samples
     return nothing
 end

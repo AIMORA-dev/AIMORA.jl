@@ -810,16 +810,22 @@ function _apply_power_semiconductor_gate_event!(
         accepted_side=:localized_boundary,
     )
     device.semiconductor_dissipated_energy_j += event_energy_j
+    fidelity.companion_energy_residual_j -= event_energy_j
     return device
 end
 
 function apply_power_semiconductor_gate_transition!(
     device::PowerSemiconductorSwitch,
     time_s::Real,
+    ; defer_conduction::Bool=false,
 )
     driver = device.gate_driver
     driver === nothing && throw(ArgumentError("a diode junction has no gate transition"))
     driver.pending_state === nothing && return false
+    defer_conduction && !(power_semiconductor_kind(device) in (:igbt, :mosfet)) &&
+        throw(ArgumentError(
+            "deferred gate conduction requires a self-commutated bridge switch",
+        ))
     transition_time = Float64(time_s)
     tolerance = 16 * eps(max(1.0, abs(transition_time)))
     transition_time + tolerance >= driver.pending_transition_time_s || throw(ArgumentError(
@@ -835,7 +841,9 @@ function apply_power_semiconductor_gate_transition!(
     else
         driver.last_turn_off_time_s = transition_time
     end
-    _apply_power_semiconductor_gate_state!(device, transition_time)
+    if !defer_conduction
+        _apply_power_semiconductor_gate_state!(device, transition_time)
+    end
     return true
 end
 
@@ -1074,6 +1082,22 @@ const _POWER_SEMICONDUCTOR_RECOVERY_ZERO_EVENT = NonlinearDeviceEventSurface(
     candidate_time=power_semiconductor_recovery_zero_time,
 )
 
+function NonlinearNetwork.nonlinear_device_event_value_tolerance(
+    surface::NonlinearDeviceEventSurface,
+    device::PowerSemiconductorSwitch,
+    policy_value_tolerance::Real,
+)
+    tolerance = invoke(
+        NonlinearNetwork.nonlinear_device_event_value_tolerance,
+        Tuple{NonlinearDeviceEventSurface,Any,Real},
+        surface,
+        device,
+        policy_value_tolerance,
+    )
+    return surface === _POWER_SEMICONDUCTOR_RECOVERY_ZERO_EVENT ?
+        min(tolerance, 8192eps(Float64)) : tolerance
+end
+
 const _POWER_SEMICONDUCTOR_GATE_TRANSITION_EVENT = NonlinearDeviceEventSurface(
     :gate_transition,
     power_semiconductor_gate_transition_residual,
@@ -1083,6 +1107,24 @@ const _POWER_SEMICONDUCTOR_GATE_TRANSITION_EVENT = NonlinearDeviceEventSurface(
     topology_invalidating=true,
     candidate_time=power_semiconductor_gate_transition_time,
     scheduled_only=true,
+)
+
+const _POWER_SEMICONDUCTOR_FORWARD_EXTINCTION_EVENT = NonlinearDeviceEventSurface(
+    :forward_holding_extinction,
+    (device, _time_s) -> power_semiconductor_forward_extinction_residual(device),
+    (device, time_s) -> apply_power_semiconductor_forward_extinction!(device, time_s);
+    direction=:falling,
+    priority=5,
+    topology_invalidating=true,
+)
+
+const _POWER_SEMICONDUCTOR_FORWARD_TURN_ON_EVENT = NonlinearDeviceEventSurface(
+    :forward_turn_on,
+    (device, _time_s) -> power_semiconductor_forward_turn_on_residual(device),
+    (device, time_s) -> apply_power_semiconductor_forward_turn_on!(device, time_s);
+    direction=:rising,
+    priority=6,
+    topology_invalidating=true,
 )
 
 const _POWER_SEMICONDUCTOR_TAIL_CUTOFF_EVENT = NonlinearDeviceEventSurface(
@@ -1100,11 +1142,23 @@ function nonlinear_device_event_surfaces(device::PowerSemiconductorSwitch)
     fidelity === nothing && return ()
     gate_event = power_semiconductor_gate_transition_time(device) === nothing ? () :
         (_POWER_SEMICONDUCTOR_GATE_TRANSITION_EVENT,)
+    extinction_event = device.event_localization_enabled && device.closed &&
+        !(device isa PowerSemiconductorSwitch{MetalOxideSemiconductorFieldEffectTransistorJunction}) ?
+        (_POWER_SEMICONDUCTOR_FORWARD_EXTINCTION_EVENT,) : ()
+    turn_on_event = device.event_localization_enabled && !device.closed &&
+        power_semiconductor_forward_turn_on_residual(device) !== nothing ?
+        (_POWER_SEMICONDUCTOR_FORWARD_TURN_ON_EVENT,) : ()
     recovery_event = fidelity.recovered_charge === nothing ? () :
         (_POWER_SEMICONDUCTOR_RECOVERY_ZERO_EVENT,)
     tail_event = fidelity.turn_off_tail === nothing ? () :
         (_POWER_SEMICONDUCTOR_TAIL_CUTOFF_EVENT,)
-    return (gate_event..., recovery_event..., tail_event...)
+    return (
+        gate_event...,
+        extinction_event...,
+        turn_on_event...,
+        recovery_event...,
+        tail_event...,
+    )
 end
 
 function apply_power_semiconductor_forward_turn_on!(
@@ -1692,6 +1746,17 @@ function _power_semiconductor_channel_current_jacobian(
     return device.off_conductance * voltage_v, device.off_conductance
 end
 
+@inline function _power_semiconductor_tail_duration(
+    tail::TurnOffTailFidelity,
+    time_s::Float64,
+    step_s::Float64,
+)
+    direct = max(0.0, time_s - tail.turn_off_time_s)
+    accum = tail.last_duration_s + step_s
+    tol = 64.0 * eps(max(abs(time_s), abs(tail.turn_off_time_s), 1.0))
+    return abs(accum - direct) <= tol ? accum : direct
+end
+
 function _power_semiconductor_dynamic_current_jacobian(
     fidelity::PowerSemiconductorExtendedFidelity,
     voltage_v::Float64,
@@ -1724,7 +1789,7 @@ function _power_semiconductor_dynamic_current_jacobian(
     end
     tail = fidelity.turn_off_tail
     if tail !== nothing && tail.active
-        duration_s = max(0.0, time_s - tail.turn_off_time_s)
+        duration_s = _power_semiconductor_tail_duration(tail, time_s, step_s)
         tail_current = tail.initial_current_a * exp(-duration_s / tail.decay_time_s)
         tail_current > tail.cutoff_current_a && (current_a += tail_current)
     end
@@ -1970,7 +2035,7 @@ function _accept_power_semiconductor_state!(
     tail = fidelity.turn_off_tail
     tail_was_active = tail !== nothing && tail.active
     evaluated_tail_current_a = if tail_was_active
-        duration_s = max(0.0, time_s - tail.turn_off_time_s)
+        duration_s = _power_semiconductor_tail_duration(tail, time_s, step_s)
         tail.initial_current_a * exp(-duration_s / tail.decay_time_s)
     else
         0.0
@@ -2080,7 +2145,7 @@ function _accept_power_semiconductor_state!(
         recovery.stored_charge_c = max(0.0, accepted_charge_c)
     end
     if tail !== nothing && tail.active
-        duration_s = max(0.0, time_s - tail.turn_off_time_s)
+        duration_s = _power_semiconductor_tail_duration(tail, time_s, step_s)
         if evaluated_tail_current_a <= tail.cutoff_current_a
             tail.active = false
             tail.current_a = 0.0
@@ -2437,6 +2502,112 @@ function initialize_power_semiconductor_junction_state!(
     return device
 end
 
+function _power_semiconductor_boundary_channel_companion(
+    device::PowerSemiconductorSwitch,
+    voltage_v::Float64,
+)
+    if device.closed
+        direction = device isa PowerSemiconductorSwitch{TriacJunction} ?
+            Float64(device.conduction_direction) : 1.0
+        conductance = device.on_conductance
+        history_current = -conductance * direction * device.forward_voltage_drop_v
+        channel_current = conductance * (voltage_v - direction * device.forward_voltage_drop_v)
+        return conductance, history_current, channel_current
+    elseif device.reverse_diode_conducting
+        diode = something(device.antiparallel_diode)
+        conductance = diode.on_conductance_s
+        history_current = conductance * diode.forward_voltage_v
+        channel_current = conductance * (voltage_v + diode.forward_voltage_v)
+        return conductance, history_current, channel_current
+    end
+    fidelity = device.extended_fidelity
+    recovery = fidelity === nothing ? nothing : fidelity.recovered_charge
+    if recovery !== nothing && recovery.stored_charge_c > 0.0 && voltage_v < 0.0
+        conductance = device.on_conductance
+        return conductance, 0.0, conductance * voltage_v
+    end
+    conductance = device.off_conductance
+    return conductance, 0.0, conductance * voltage_v
+end
+
+"""Reconstruct instantaneous semiconductor boundary dependents after a left-boundary chart change."""
+function reconstruct_power_semiconductor_boundary_state!(
+    device::PowerSemiconductorSwitch,
+    boundary_time_s::Real,
+    terminal_voltage_v::Real,
+)
+    boundary_time = Float64(boundary_time_s)
+    voltage_v = Float64(terminal_voltage_v)
+    all(isfinite, (boundary_time, voltage_v)) || throw(ArgumentError(
+        "semiconductor boundary time and terminal voltage must be finite",
+    ))
+    fidelity = device.extended_fidelity
+    if fidelity !== nothing
+        recovery = fidelity.recovered_charge
+        if recovery !== nothing && recovery.recovery_active
+            recovery.last_recovery_duration_s = max(0.0, boundary_time - recovery.recovery_start_time_s)
+        end
+        tail = fidelity.turn_off_tail
+        if tail !== nothing
+            if tail.active
+                elapsed = max(0.0, boundary_time - tail.turn_off_time_s)
+                tail.last_duration_s = elapsed
+                tail.current_a = tail.initial_current_a * exp(-elapsed / tail.decay_time_s)
+            else
+                tail.current_a = 0.0
+            end
+        end
+    end
+    conductance, history_current, channel_current =
+        _power_semiconductor_boundary_channel_companion(device, voltage_v)
+    device.last_evaluation_time_s = boundary_time
+    device.last_conductance = conductance
+    device.last_history_current_a = history_current
+    displacement_current = 0.0
+    tail_current = 0.0
+    if fidelity !== nothing
+        junction = fidelity.junction_charge
+        if junction !== nothing
+            displacement_current = junction.last_displacement_current_a
+            charge_c, capacitance_f = _power_semiconductor_junction_charge_capacitance(
+                junction,
+                voltage_v,
+            )
+            junction.previous_voltage_v = voltage_v
+            junction.previous_charge_c = charge_c
+            junction.last_capacitance_f = capacitance_f
+            junction.last_charge_c = charge_c
+            junction.last_displacement_current_a = displacement_current
+        end
+        tail = fidelity.turn_off_tail
+        tail_current = tail === nothing || !tail.active ? 0.0 : tail.current_a
+    end
+    snubber = device.snubber
+    snubber_current = if snubber === nothing
+        0.0
+    else
+        current = (voltage_v - snubber.capacitor_voltage_v) / snubber.resistance_ohm
+        snubber.previous_current_a = current
+        snubber.last_branch_voltage_v = voltage_v
+        snubber.last_current_a = current
+        snubber.last_resistor_loss_w = snubber.resistance_ohm * current^2
+        current
+    end
+    terminal_current = channel_current + displacement_current + tail_current + snubber_current
+    device.last_voltage = voltage_v
+    device.last_current = terminal_current
+    device.last_forward_current_a = device.closed ? channel_current : 0.0
+    device.last_reverse_diode_current_a = device.reverse_diode_conducting ? -channel_current : 0.0
+    device.last_snubber_current_a = snubber_current
+    device.last_semiconductor_loss_w = max(0.0, voltage_v * (channel_current + tail_current))
+    device.previous_semiconductor_loss_w = device.last_semiconductor_loss_w
+    if fidelity !== nothing
+        fidelity.previous_terminal_voltage_v = voltage_v
+        fidelity.previous_terminal_current_a = terminal_current
+    end
+    return device
+end
+
 function _activate_power_semiconductor_tail!(
     device::PowerSemiconductorSwitch,
     time_s::Float64,
@@ -2445,7 +2616,10 @@ function _activate_power_semiconductor_tail!(
     fidelity === nothing && return device
     tail = fidelity.turn_off_tail
     tail === nothing && return device
-    initial_current = max(0.0, device.last_forward_current_a)
+    elapsed = tail.active ? max(0.0, time_s - tail.turn_off_time_s) : 0.0
+    surviving_current = tail.active ?
+        tail.initial_current_a * exp(-elapsed / tail.decay_time_s) : 0.0
+    initial_current = surviving_current + max(0.0, device.last_forward_current_a)
     if initial_current > tail.cutoff_current_a
         tail.active = true
         tail.current_a = initial_current
@@ -2636,4 +2810,53 @@ function trace_output_values!(
         output[first_channel + offset - 1, sample] = values[offset]
     end
     return first_channel + length(values)
+end
+
+function NonlinearNetwork.nonlinear_device_event_capacitance(
+    device::PowerSemiconductorSwitch,
+)
+    fidelity = device.extended_fidelity
+    fidelity === nothing && return nothing
+    junction = fidelity.junction_charge
+    junction === nothing && return nothing
+    return (device.a, device.b, junction.last_capacitance_f)
+end
+
+NonlinearNetwork.nonlinear_device_event_current(device::PowerSemiconductorSwitch) =
+    device.last_current
+
+function NonlinearNetwork.rebase_nonlinear_device_event_derivative!(
+    device::PowerSemiconductorSwitch,
+    current_increment_a::Float64,
+)
+    fidelity = device.extended_fidelity
+    fidelity === nothing && throw(ArgumentError(
+        "semiconductor event derivative rebase requires extended fidelity",
+    ))
+    junction = fidelity.junction_charge
+    junction === nothing && throw(ArgumentError(
+        "semiconductor event derivative rebase requires junction charge",
+    ))
+    isfinite(current_increment_a) || throw(ArgumentError(
+        "semiconductor event derivative increment must be finite",
+    ))
+    displacement = junction.last_displacement_current_a + current_increment_a
+    terminal = device.last_current + current_increment_a
+    previous = fidelity.previous_terminal_current_a + current_increment_a
+    all(isfinite, (displacement, terminal, previous)) || throw(ArgumentError(
+        "event derivative rebase overflowed physical history",
+    ))
+    junction.last_displacement_current_a = displacement
+    device.last_current = terminal
+    fidelity.previous_terminal_current_a = previous
+    return nothing
+end
+
+function NonlinearNetwork.refresh_nonlinear_device_event_dependents!(
+    device::PowerSemiconductorSwitch,
+    time_s::Float64,
+)
+    device.extended_fidelity === nothing && return nothing
+    reconstruct_power_semiconductor_boundary_state!(device, time_s, device.last_voltage)
+    return nothing
 end
