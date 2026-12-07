@@ -145,6 +145,18 @@ function parse_line_constants_frequency_card!(
         "line_constants_conductance",
         0.0,
     )
+    if !iszero(earth_resistivity) && line_constants_metric_units(result)
+        if !isempty(result.line_constants_frequency_cards) ||
+           !iszero(distance) || !iszero(punch_request) ||
+           any(!iszero, alternate_flags) || !iszero(frequency_decade_count) ||
+           !iszero(line_model_punch_request) || !iszero(modal_output_flag) ||
+           !iszero(transform_output_flag)
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "METRIC LINE CONSTANTS supports single-frequency matrix studies without distance, punch or modal controls",
+            ))
+        end
+        conductance *= LINE_MILE_LENGTH_M / 1000
+    end
     if conductance == 0.0
         conductance = 3.22e-9
     end
@@ -372,9 +384,9 @@ function parse_saturated_transformer_winding_line!(
     from_node_text = fixed_field(image, 3, 8)
     isempty(from_node_text) && return false
     to_node_text = fixed_field(image, 9, 14)
-    resistance = fixed_float_value(image, 27, 32)
-    inductance = fixed_float_value(image, 33, 38)
-    turns = fixed_float_value(image, 39, 44)
+    resistance = _tryparse_fixed_float(fixed_field(image, 27, 32), 2)
+    inductance = _tryparse_fixed_float(fixed_field(image, 33, 38), 2)
+    turns = _tryparse_fixed_float(fixed_field(image, 39, 44), 2)
     inherited = resistance === nothing && inductance === nothing && turns === nothing
     stored_resistance = inherited ? missing : something(resistance, 0.0)
     stored_inductance = inherited ? missing : something(inductance, 0.0)
@@ -398,6 +410,12 @@ function parse_saturated_transformer_winding_line!(
     return true
 end
 
+function _fixed_transformer_interconnection_card(line, tokens)
+    fixed_card_saturated_transformer_header_card(tokens) || return false
+    image = fixed_image(line)
+    return fixed_field(image, 15, 20) == "THREE" && fixed_field(image, 21, 26) == "PHASE"
+end
+
 function parse_saturated_transformer_intake_lines(lines; source::AbstractString="deck")
     source_text = String(source)
     validation = validation_result(source=source_text)
@@ -408,6 +426,7 @@ function parse_saturated_transformer_intake_lines(lines; source::AbstractString=
     card_counts = Dict{Symbol,Int}()
     active_name = nothing
     reading_breakpoints = false
+    interconnection = nothing
 
     for (line_no, raw_line) in enumerate(lines)
         line = strip_deck_line(raw_line)
@@ -415,6 +434,25 @@ function parse_saturated_transformer_intake_lines(lines; source::AbstractString=
         tokens = deck_tokens(line)
         isempty(tokens) && continue
         first_token = normalized_deck_token(tokens[1])
+
+        if _fixed_transformer_interconnection_card(line, tokens)
+            image = fixed_image(line)
+            link_node = fixed_field(image, 27, 32)
+            coupling = _tryparse_fixed_float(fixed_field(image, 33, 38), 2)
+            if interconnection !== nothing || !isempty(transformers) || isempty(link_node) ||
+               coupling === nothing || !isfinite(coupling) || coupling <= 0.0
+                add_issue!(validation, invalid_value(
+                    "line $line_no",
+                    "expected one TRANSFORMER THREE PHASE request with a link name and positive coupling before its windings",
+                ))
+            else
+                interconnection = DeckSaturatedTransformerInterconnection(
+                    saturated_transformer_symbol(link_node), coupling, line_no,
+                )
+                record_saturated_transformer_card!(card_counts, :saturated_transformer_interconnection)
+            end
+            continue
+        end
 
         if first_token == "transformer"
             header_current = length(tokens) >= 2 ? tryparse_deck_float(tokens[2]) : nothing
@@ -485,6 +523,7 @@ function parse_saturated_transformer_intake_lines(lines; source::AbstractString=
         copies,
         card_counts,
         validation,
+        interconnection,
     )
 end
 
@@ -530,6 +569,64 @@ function parse_saturated_transformer_branch_section_intake_file(path::AbstractSt
         readlines(path);
         source = String(path),
     )
+end
+
+function _fixed_transformer_units_data_card(line, tokens)
+    if length(tokens) in (1, 2) && all(
+        token -> tryparse_deck_float(token) !== nothing, tokens,
+    )
+        return true
+    end
+    image = fixed_image(line)
+    return fixed_int_value(image, 1, 2) in (1, 2) &&
+        !isempty(fixed_field(image, 3, 8))
+end
+
+function _fixed_transformer_winding_allocation_frequency(result, intake)
+    headers = intake.transformers
+    windings = intake.windings
+    isempty(headers) && throw(ArgumentError("missing fixed-card transformer header"))
+    frequency, capacitance_frequency =
+        fixed_branch_unit_frequencies(result, first(headers).line_no)
+    initial_capacitance_frequency = deck_fixed_time_horizon_options(result).c_frequency_hz
+    frequency > 0.0 && capacitance_frequency == initial_capacitance_frequency ||
+        throw(ArgumentError("transformer \$UNITS requires positive reactance frequency and unchanged capacitance units"))
+    for row in Iterators.flatten((headers, intake.breakpoints, windings))
+        fixed_branch_unit_frequencies(result, row.line_no) == (frequency, capacitance_frequency) ||
+            throw(ArgumentError("line $(row.line_no): mixed \$UNITS within a fixed transformer winding block"))
+    end
+    for header in headers
+        indices = [row.winding_number for row in windings if row.transformer_name == header.name]
+        sort!(indices) == [1, 2] ||
+            throw(ArgumentError("line $(header.line_no): transformer \$UNITS requires a two-winding block"))
+    end
+    return frequency
+end
+
+function _retain_fixed_transformer_unit_records!(result::DeckParseResult, lines)
+    selected = saturated_transformer_branch_section_lines(lines)
+    retained = DeckControlCard[]
+    replay = fill("", length(selected))
+    for (line_no, raw_line) in enumerate(selected)
+        line = strip_deck_line(raw_line)
+        isempty(line) && continue
+        tokens = deck_tokens(line)
+        if fixed_card_saturated_transformer_header_card(tokens) ||
+           _fixed_transformer_units_data_card(line, tokens)
+            replay[line_no] = raw_line
+            push!(retained, DeckControlCard(:fixed_transformer_unit_record, "", line_no, [raw_line]))
+        end
+    end
+    intake = parse_saturated_transformer_intake_lines(replay; source=result.source)
+    append!(result.validation.issues, intake.validation.issues)
+    try
+        _fixed_transformer_winding_allocation_frequency(result, intake)
+        append!(result.control_cards, retained)
+    catch error
+        error isa ArgumentError || rethrow()
+        add_issue!(result.validation, unknown_field("transformer winding allocation", error.msg))
+    end
+    return result
 end
 
 function parse_saturated_transformer_branch_section_shunt_capacitance_rows(
@@ -764,6 +861,8 @@ function single_terminal_capacitance_row(image::AbstractString,
     )
     compact[1] === nothing && compact[2] === nothing && compact[3] !== nothing ||
         return false
+    # OVER42 punches gapless Type 92 with blank R and L and a 5555 marker.
+    fixed_field(image, 1, 2) == "92" && compact[3] == 5555.0 && return false
     return true
 end
 
@@ -794,7 +893,8 @@ function parse_fixed_grounded_scalar_branch_reference_row!(
     from_node::AbstractString,
     to_node::AbstractString,
     reference_node::AbstractString,
-    initial_issues::Int,
+    initial_issues::Int;
+    unit_frequencies::Union{Nothing,Tuple{Float64,Float64}}=nothing,
 )::Bool
     reference_index =
         fixed_branch_reference_by_existing_node_pair(result, reference_node, "0")
@@ -819,6 +919,13 @@ function parse_fixed_grounded_scalar_branch_reference_row!(
         result.elements[reference_index] isa CapacitorBranch ?
         :fixed_single_terminal_capacitance_reference :
         :fixed_grounded_scalar_branch_reference
+    if unit_frequencies === nothing && result.elements[reference_index] isa SeriesRLCBranch
+        allocation_basis = fixed_branch_unit_frequencies(result, line_no)
+        reference_basis = fixed_branch_unit_frequencies(result, result.element_line_numbers[reference_index])
+        if allocation_basis != reference_basis
+            unit_frequencies = allocation_basis
+        end
+    end
     return parse_bpa_fixed_branch_copy_reference!(
         result,
         image,
@@ -830,6 +937,7 @@ function parse_fixed_grounded_scalar_branch_reference_row!(
         reference_kind,
         initial_issues;
         branch_layout_kind = reference_kind,
+        unit_frequencies,
     )
 end
 
@@ -1468,8 +1576,14 @@ function parse_zinc_oxide_initialization_row!(
     nonlinear_row_index::Int,
 )::Bool
     initial_issues = length(result.validation.issues)
-    values = zinc_oxide_three_value_row!(result, line, line_no, "initialization")
-    values === nothing && return true
+    values = zinc_oxide_table_values(line)
+    if values === nothing || !(2 <= length(values) <= 3)
+        add_issue!(result.validation, invalid_value(
+            "line $line_no", "expected zinc-oxide reference voltage, flashover voltage, and optional initial voltage",
+        ))
+        return true
+    end
+    initial_voltage = length(values) == 3 ? values[3] : 0.0
     push!(
         result.zinc_oxide_initialization_rows,
         DeckZincOxideInitializationRow(
@@ -1477,7 +1591,7 @@ function parse_zinc_oxide_initialization_row!(
             line_no,
             values[1],
             values[2],
-            values[3],
+            initial_voltage,
             String(line),
         ),
     )
@@ -1549,15 +1663,26 @@ function push_triggered_timed_resistance_row!(
     to_node::AbstractString,
     initial_issues::Int;
     inline_name::Union{Nothing,AbstractString}=nothing,
+    branch_vintage_mode::Int=0,
     reference_kind::Symbol=:none,
     reference_index::Int=0,
 )::Bool
+    # BPA reads two E6.0 fields in default vintage and two E12.0
+    # fields in wide vintage. Keep unmarked wide cards already accepted
+    # by the ordinary parser when the first wide field is valid.
+    compact_header = branch_vintage_mode == 0 &&
+        isempty(fixed_field(image, 39, 50)) &&
+        fixed_float_value(image, 27, 38) === nothing &&
+        fixed_float_value(image, 27, 32) !== nothing &&
+        fixed_float_value(image, 33, 38) !== nothing
+    voltage_end = compact_header ? 32 : 38
+    arm_end = compact_header ? 38 : 50
     trigger_voltage_v = fixed_float_or_default!(
-        result, image, line_no, 27, 38,
+        result, image, line_no, 27, voltage_end,
         "triggered_timed_resistance_trigger_voltage_v", 0.0,
     )
     arm_time_s = fixed_float_or_default!(
-        result, image, line_no, 39, 50,
+        result, image, line_no, voltage_end + 1, arm_end,
         "triggered_timed_resistance_arm_time_s", 0.0,
     )
     output_code = fixed_int_or_default!(
@@ -1762,10 +1887,11 @@ function push_switching_nonlinear_resistor_row!(
         return true
     end
     segment_count = Float64(raw_segment_count) == 0.0 ? 1 : trunc(Int, raw_segment_count)
-    segment_count >= 1 && Float64(raw_segment_count) == segment_count || begin
+    (segment_count == -1 || segment_count >= 1) &&
+        Float64(raw_segment_count) == segment_count || begin
         add_issue!(result.validation, invalid_value(
             "line $line_no",
-            "switching nonlinear resistor activation segment count must be a positive integer",
+            "switching nonlinear resistor activation segment count must be a positive integer or -1 for prearm",
         ))
         return true
     end
@@ -1890,7 +2016,7 @@ function finish_switching_nonlinear_resistor_table!(
         point -> point.resistor_row_index == row_index,
         result.switching_nonlinear_resistor_point_rows,
     )
-    row.activation_segment_count <= point_count || begin
+    abs(row.activation_segment_count) <= point_count || begin
         add_issue!(result.validation, invalid_value(
             "line $(row.line_no)",
             "switching nonlinear resistor activation segment exceeds its V-I table",

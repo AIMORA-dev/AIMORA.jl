@@ -91,6 +91,12 @@ function step_with_over16_boundary!(
         get(solver_over16_kwargs, :frequency_dependent_line_config, nothing)
     nonlinear_current_config =
         get(solver_over16_kwargs, :nonlinear_current_config, nothing)
+    timed_output_index = nonlinear_current_config === nothing ? 0 :
+        get(nonlinear_current_config, :timed_resistance_output_index, 0)
+    timed_consumed_conductance = timed_output_index == 0 ? 0.0 :
+        _fixed_timed_resistance_consumed_conductance(
+            nonlinear_current_config, over16_state.nonlinear_inverse,
+        )
     nonlinear_current_compensation_enabled =
         nonlinear_current_config !== nothing &&
         get(nonlinear_current_config, :enabled, true)
@@ -558,7 +564,10 @@ function step_with_over16_boundary!(
         end
         # The harmonic Type 96 pass consumes this tick's accepted voltage
         # and writes the companion for the following nodal solve.
-        if !hysteretic_harmonic_startup
+        # The fixed-card Type 97 segment is staged for the next assembly.
+        # This tick's voltage was solved using the prior committed segment.
+        if !hysteretic_harmonic_startup &&
+           !get(nonlinear_current_config, :stage_timed_resistance, false)
             voltage = _apply_dense_primary_nonlinear_solution!(
                 context,
                 nonlinear_current_config,
@@ -622,7 +631,10 @@ function step_with_over16_boundary!(
     if hybrid_substep
         _update_deck_power_energy_state!(context, voltage)
     else
-        record_step!(context, voltage)
+        accepted_current_output = timed_output_index == 0 ? nothing :
+            (timed_output_index,
+             timed_consumed_conductance * voltage[nonlinear_current_config.timed_resistance_output_node])
+        record_step!(context, voltage; accepted_current_output)
     end
     collect_step_diagnostics || return nothing
     return (

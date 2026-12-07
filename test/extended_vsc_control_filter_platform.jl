@@ -422,6 +422,39 @@ end
             AIMORA.EMTStudy._commit_extended_vsc_transaction!(txn)
         end
         @test alloc_txn < 32_768
+        @test (@allocated AIMORA.EMTStudy._extended_vsc_transaction_restorer!(txn)) == 0
+
+        # Concurrent instance isolation and forced same-slot atomic cache safety across rollbacks
+        integrators = [AIMORA.EMTStudy.configure_extended_vsc(vsc_params) for _ in 1:6]
+        txns = [ig.transaction for ig in integrators]
+        restorers = [AIMORA.EMTStudy._extended_vsc_transaction_restorer!(tx) for tx in txns]
+        @test length(unique(objectid.(restorers))) == length(txns)
+
+        # Force colliding atomic-slot updates across distinct transactions and verify strict identity binding
+        shared_slot = AIMORA.EMTStudy._EXTENDED_VSC_RESTORER_SLOTS[1]
+        for _ in 1:64
+            for (idx, tx) in enumerate(txns)
+                AIMORA.EMTStudy._extended_vsc_transaction_restorer_slow!(tx, shared_slot)
+                @test AIMORA.EMTStudy._extended_vsc_transaction_restorer!(tx) === restorers[idx]
+            end
+        end
+
+        baseline_id_ints = [ig.runtime.control_state.direct_current_integral_v for ig in integrators]
+        @sync for (idx, ig) in enumerate(integrators)
+            Threads.@spawn begin
+                local_tx = ig.transaction
+                local_rt = ig.runtime
+                expected_restorer = restorers[idx]
+                for step in 1:25
+                    @test AIMORA.EMTStudy._extended_vsc_transaction_restorer!(local_tx) === expected_restorer
+                    AIMORA.EMTStudy._begin_extended_vsc_transaction!(local_tx)
+                    local_rt.control_state.direct_current_integral_v += 10.0 * idx + step
+                    yield()
+                    AIMORA.EMTStudy._restore_extended_vsc_transaction!(local_tx)
+                    @test local_rt.control_state.direct_current_integral_v == baseline_id_ints[idx]
+                end
+            end
+        end
     end
 end
 

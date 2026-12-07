@@ -1204,6 +1204,12 @@ function parse_fixed_card_coupled_line_row!(
     end
     sampled_frequency_data_requested = descriptor.kind == :distributed_transmission_line &&
         something(fixed_int_value(image, 53, 54), 0) < 0
+    if sampled_frequency_data_requested && descriptor.phase_index == 3 &&
+       fixed_int_value(image, 53, 54) == -1 && fixed_int_value(image, 55, 56) == 3
+        push!(result.control_cards, DeckControlCard(
+            :sampled_line_three_phase_current_waves, "", line_no, String[],
+        ))
+    end
     if sampled_frequency_data_requested && descriptor.phase_index == 1 &&
        isempty(reference_from) && isempty(reference_to) && fixed_int_value(image, 51, 52) == 1
         push!(result.control_cards, DeckControlCard(
@@ -1392,6 +1398,7 @@ function parse_bpa_fixed_branch_copy_reference!(
     ;
     output_code::Union{Nothing,Int}=nothing,
     branch_layout_kind::Symbol=:fixed_copy_reference,
+    unit_frequencies::Union{Nothing,Tuple{Float64,Float64}}=nothing,
 )::Bool
     name = bpa_fixed_owner_name(result, "branch")
     from_index = node_id!(result, from_node)
@@ -1401,6 +1408,32 @@ function parse_bpa_fixed_branch_copy_reference!(
         from_index,
         to_index,
     )
+    reference_name = result.element_names[reference_index]
+    reference_line = result.element_line_numbers[reference_index]
+    row_index = findlast(row -> row.name == reference_name && row.line_no == reference_line,
+                         result.over2_branch_rows)
+    row = row_index === nothing ? nothing : result.over2_branch_rows[row_index]
+    if unit_frequencies !== nothing
+        if branch_type != 0 || !(element isa SeriesRLCBranch) || row === nothing ||
+           row.branch_type != 0 || row.source_kind != :scalar || row.layout_kind == :free_field ||
+           min(row.raw_resistance, row.raw_inductance, row.raw_capacitance) <= 0.0
+            add_issue!(result.validation, unknown_field(
+                "line $line_no",
+                "\$UNITS is unsupported for this fixed-field branch COPY target",
+            ))
+            return true
+        end
+        inductance = fixed_card_branch_timestep_inductance(row.raw_inductance, first(unit_frequencies))
+        capacitance = fixed_card_branch_timestep_capacitance(row.raw_capacitance, last(unit_frequencies))
+        if !(isfinite(inductance) && inductance > 0.0 && isfinite(capacitance) && capacitance > 0.0)
+            add_issue!(result.validation, invalid_value(
+                "line $line_no",
+                "OVER2 scalar branch COPY requires finite positive SI inductance and capacitance",
+            ))
+            return true
+        end
+        element = SeriesRLCBranch(from_index, to_index, row.raw_resistance, inductance, capacitance)
+    end
     if element === nothing
         record_fixed_blocker!(result, :bpa_fixed_branch_blocked,
                               :bpa_fixed_branch_blocked_copy_reference)
@@ -1426,15 +1459,9 @@ function parse_bpa_fixed_branch_copy_reference!(
             record_bpa_branch_output_requests_by_code!(result, line_no, name, output_code)
         end
         if length(result.validation.issues) == initial_issues
-            reference_name = result.element_names[reference_index]
-            reference_line_no = result.element_line_numbers[reference_index]
-            reference_row_index = findlast(result.over2_branch_rows) do row
-                row.name == reference_name && row.line_no == reference_line_no
-            end
-            reference_row_index === nothing && throw(ArgumentError(
+            row === nothing && throw(ArgumentError(
                 "accepted OVER2 COPY reference is missing its typed branch row",
             ))
-            reference_row = result.over2_branch_rows[reference_row_index]
             push_over2_branch_row!(
                 result,
                 length(result.elements),
@@ -1445,9 +1472,9 @@ function parse_bpa_fixed_branch_copy_reference!(
                 reference_kind,
                 result.element_names[reference_index],
                 result.element_line_numbers[reference_index],
-                reference_row.raw_resistance,
-                reference_row.raw_inductance,
-                reference_row.raw_capacitance,
+                row.raw_resistance,
+                row.raw_inductance,
+                row.raw_capacitance,
                 resolved_output_code,
             )
         end
@@ -3204,7 +3231,8 @@ function parse_bpa_fixed_branch_card!(
             from_node,
             to_node,
             aux_1,
-            initial_issues,
+            initial_issues;
+            unit_frequencies,
         )
     end
     if uppercase(aux_1) == "BRANCH"
@@ -3571,6 +3599,7 @@ function parse_bpa_fixed_branch_card!(
                 to_node,
                 initial_issues;
                 inline_name = inline_name,
+                branch_vintage_mode,
                 reference_kind = copy_reference_kind,
                 reference_index = reference_index,
             )
@@ -3583,6 +3612,7 @@ function parse_bpa_fixed_branch_card!(
             to_node,
             initial_issues;
             inline_name = inline_name,
+            branch_vintage_mode,
         )
     end
     if itype == 99
@@ -3776,6 +3806,27 @@ function _type60_machine_transfer_supported(transfer)
     )
 end
 
+function _named_direct_machine_field_angle_source(result, row)
+    row.layout_kind == :fixed_field && row.iform == 60 &&
+        row.node_value < 0 && iszero(row.sfreq) || return false
+    isempty(result.universal_machine_section_rows) || return false
+    terminals = result.synchronous_machine_terminal_voltage_rows
+    length(terminals) == 3 && all(terminal -> terminal.source_type == 59, terminals) ||
+        return false
+    definitions = filter(model -> model.parameter_kind == :definition,
+                         result.synchronous_machine_model_parameter_rows)
+    length(definitions) == 1 || return false
+    definition = only(definitions)
+    length(definition.positional_values) >= 3 &&
+        definition.positional_values[3] === 0.0 || return false
+    any(control -> control.source_type == 92 && control.name == row.node,
+        result.control_system_source_rows) || return false
+    return any(transfer -> transfer.machine_index == definition.machine_index &&
+                           transfer.coupling_kind == :machine_state_output &&
+                           transfer.variable_index == 13 && transfer.signal_name == row.node,
+               result.synchronous_machine_control_interface_rows)
+end
+
 function _direct_machine_product_source(result::DeckParseResult, device::DeckControlSystemDeviceRow)
     device.device_type == 67 && isempty(result.universal_machine_section_rows) &&
         length(result.synchronous_machine_terminal_voltage_rows) == 3 &&
@@ -3817,6 +3868,7 @@ function validate_over5a_controlled_source_rows!(result::DeckParseResult)
                     any(control -> control.source_type in (11, 14, 23, 24, 90, 91, 93) && control.name == row.node,
                         result.control_system_source_rows) ||
                     any(control -> control.name == row.node, result.control_system_expression_rows) ||
+                    _named_direct_machine_field_angle_source(result, row) ||
                     any(control -> control.name == row.node && (
                             control.device_type in 50:66 ||
                             (control.device_type == 67 && length(control.parameter_values) == 3 &&

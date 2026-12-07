@@ -324,20 +324,74 @@ function _restore_extended_vsc_runtime!(runtime, checkpoint)
     return runtime
 end
 
-mutable struct ExtendedVSCRuntimeTransaction{R,C,T}
+mutable struct ExtendedVSCRuntimeTransaction{R,C}
     runtime::R
     checkpoint::C
-    restorer::T
     active::Bool
 end
 
+mutable struct _ExtendedVSCRestorerCacheEntry
+    const transaction_ref::WeakRef
+    const restorer::TimestepStateRestorer
+end
+
+mutable struct _AtomicExtendedVSCRestorerSlot
+    @atomic entry::Union{Nothing,_ExtendedVSCRestorerCacheEntry}
+end
+
+const _EXTENDED_VSC_RESTORER_SLOT_COUNT = 64
+const _EXTENDED_VSC_RESTORER_SLOTS = [
+    _AtomicExtendedVSCRestorerSlot(nothing)
+    for _ in 1:_EXTENDED_VSC_RESTORER_SLOT_COUNT
+]
+const _EXTENDED_VSC_RESTORER_LOCK = ReentrantLock()
+const _EXTENDED_VSC_TRANSACTION_RESTORERS =
+    WeakKeyDict{ExtendedVSCRuntimeTransaction,TimestepStateRestorer}()
+
+@inline function _extended_vsc_restorer_slot_index(
+    transaction::ExtendedVSCRuntimeTransaction,
+)::Int
+    mixed = objectid(transaction) * 0x9e3779b97f4a7c15
+    return Int((mixed >> 58) & 0x3f) + 1
+end
+
+@noinline function _extended_vsc_transaction_restorer_slow!(
+    transaction::ExtendedVSCRuntimeTransaction,
+    slot::_AtomicExtendedVSCRestorerSlot,
+)::TimestepStateRestorer
+    return lock(_EXTENDED_VSC_RESTORER_LOCK) do
+        restorer = get!(
+            TimestepStateRestorer,
+            _EXTENDED_VSC_TRANSACTION_RESTORERS,
+            transaction,
+        )
+        @atomic :release slot.entry =
+            _ExtendedVSCRestorerCacheEntry(WeakRef(transaction), restorer)
+        return restorer
+    end
+end
+
+@inline function _extended_vsc_transaction_restorer!(
+    transaction::ExtendedVSCRuntimeTransaction,
+)::TimestepStateRestorer
+    slot = @inbounds _EXTENDED_VSC_RESTORER_SLOTS[
+        _extended_vsc_restorer_slot_index(transaction),
+    ]
+    cached = @atomic :acquire slot.entry
+    if cached !== nothing && cached.transaction_ref.value === transaction
+        return cached.restorer
+    end
+    return _extended_vsc_transaction_restorer_slow!(transaction, slot)
+end
+
 function ExtendedVSCRuntimeTransaction(runtime::ExtendedVSCRuntime)
-    return ExtendedVSCRuntimeTransaction(
+    transaction = ExtendedVSCRuntimeTransaction(
         runtime,
         _extended_vsc_runtime_checkpoint(runtime),
-        TimestepStateRestorer(),
         false,
     )
+    _extended_vsc_transaction_restorer!(transaction)
+    return transaction
 end
 
 function _capture_extended_vsc_runtime!(
@@ -390,7 +444,7 @@ function _begin_extended_vsc_transaction!(transaction::ExtendedVSCRuntimeTransac
     transaction.checkpoint = _capture_extended_vsc_runtime!(
         transaction.checkpoint,
         transaction.runtime,
-        transaction.restorer,
+        _extended_vsc_transaction_restorer!(transaction),
     )
     transaction.active = true
     return transaction

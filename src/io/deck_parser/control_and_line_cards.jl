@@ -38,8 +38,9 @@ function miscellaneous_control_bool(values::AbstractVector, index::Int)
     return miscellaneous_control_int(values, index) != 0
 end
 
-function parse_fixed_card_miscellaneous_control!(result::DeckParseResult, tokens,
-                                                 line_no::Int)
+function parse_fixed_card_miscellaneous_control!(
+    result::DeckParseResult, line::AbstractString, tokens, line_no::Int,
+)
     record_control_card!(result, :fixed_card_miscellaneous_control, tokens, line_no)
     values = [tryparse_deck_float(String(token)) for token in tokens]
     if get(result.card_counts, :fixed_card_miscellaneous_control, 0) == 1
@@ -77,6 +78,14 @@ function parse_fixed_card_miscellaneous_control!(result::DeckParseResult, tokens
             ),
         )
         record_card!(result, :fixed_card_output_network_control)
+        if length(result.output_schedule_control_rows) == 1
+            mode = fixed_int_value(fixed_image(line), 25, 32)
+            if mode !== nothing && !iszero(mode)
+                record_control_card!(
+                    result, :fixed_card_steady_state_report_request, [string(mode)], line_no,
+                )
+            end
+        end
     end
     return result
 end
@@ -1416,14 +1425,89 @@ function parse_synchronous_machine_model_parameter!(
     line_no::Int,
     parameter_kind::Symbol,
 )::Bool
-    values = synchronous_machine_numeric_values!(
-        result,
-        tokens,
-        line_no,
-        "synchronous_machine_$(String(parameter_kind))",
-    )
-    values === nothing && return true
-    positional_values = synchronous_machine_model_positional_values(line, parameter_kind)
+    if parameter_kind == :model_option
+        # The direct SMDAT option card starts with ten unused columns.
+        image = fixed_image(line)
+        positional_values = Union{Missing,Float64}[]
+        for (index, field) in enumerate(("AD1", "AD2", "AQ1", "AQ2", "QAA", "QAB", "QAC"))
+            first_col, last_col = 10 * index + 1, 10 * index + 10
+            if isempty(fixed_field(image, first_col, last_col))
+                push!(positional_values, missing)
+                continue
+            end
+            value = fixed_float_or_default!(
+                result, image, line_no, first_col, last_col, field, 0.0;
+                implied_decimal_places = 6,
+            )
+            value === nothing && return true
+            push!(positional_values, value)
+        end
+        values = collect(skipmissing(positional_values))
+    elseif state.input_family == :universal_machine_section &&
+           parameter_kind in (:electrical_reactance, :electrical_time_constant) &&
+           length(rstrip(line)) <= 80 &&
+           any(token -> tryparse_deck_float(token) === nothing, tokens)
+        # A full E10.6 field can touch its neighbor without a separator.
+        image = fixed_image(line)
+        field_count = parameter_kind == :electrical_reactance ? 8 : 7
+        positional_values = Union{Missing,Float64}[]
+        for index in 1:field_count
+            first_col, last_col = 10 * index - 9, 10 * index
+            if isempty(fixed_field(image, first_col, last_col))
+                push!(positional_values, missing)
+                continue
+            end
+            value = fixed_float_or_default!(
+                result, image, line_no, first_col, last_col, String(parameter_kind), 0.0;
+                implied_decimal_places = 6,
+            )
+            value === nothing && return true
+            push!(positional_values, value)
+        end
+        values = collect(skipmissing(positional_values))
+        if field_count == 7 && !isempty(fixed_field(image, 71, 80))
+            selector = fixed_int_or_default!(result, image, line_no, 71, 80, "NETRUM", 0)
+            selector === nothing && return true
+            if !iszero(selector)
+                add_issue!(result.validation, invalid_value(
+                    "line $line_no", "packed detailed machine cards require NETRUM=0",
+                ))
+                return true
+            end
+        end
+    else
+        values = synchronous_machine_numeric_values!(
+            result,
+            tokens,
+            line_no,
+            "synchronous_machine_$(String(parameter_kind))",
+        )
+        values === nothing && return true
+        positional_values = synchronous_machine_model_positional_values(line, parameter_kind)
+    end
+    if parameter_kind == :definition && state.input_family == :universal_machine_section &&
+       iszero(coalesce(first(positional_values), 0.0))
+        image = fixed_image(line)
+        if !isempty(fixed_field(image, 17, 30))
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "alternate rotor mass count requires blank columns 17–30",
+            ))
+            return true
+        end
+        alternate_count = fixed_float_or_default!(
+            result, image, line_no, 11, 16, "alternate rotor mass count", 0.0,
+        )
+        alternate_count === nothing && return true
+        if !(isinteger(alternate_count) && 0 < alternate_count < typemax(Int))
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "alternate rotor mass count must be a positive integer",
+            ))
+            return true
+        end
+        positional_values[1] = alternate_count
+        # The F6.0 count occupies the first part of the participation field.
+        positional_values[5] = missing
+    end
     push!(
         result.synchronous_machine_model_parameter_rows,
         DeckSynchronousMachineModelParameterRow(
@@ -1436,7 +1520,9 @@ function parse_synchronous_machine_model_parameter!(
         ),
     )
     if parameter_kind == :definition && !isempty(values)
-        expected_mass_count = round(Int, values[1])
+        declared_count = state.input_family == :universal_machine_section ?
+            coalesce(first(positional_values), values[1]) : values[1]
+        expected_mass_count = round(Int, declared_count)
         if expected_mass_count <= 0
             add_issue!(
                 result.validation,
@@ -1466,44 +1552,36 @@ function parse_synchronous_machine_mass!(
     result::DeckParseResult,
     state::SynchronousMachineDataParseState,
     line::AbstractString,
-    tokens,
     line_no::Int,
 )::Bool
     image = fixed_image(line)
     node_name = nothing
+    mass_index = fixed_int_or_default!(result, image, line_no, 1, 2, "rotor mass index", 0)
+    mass_index === nothing && return true
+    values = Float64[]
+    isempty(fixed_field(image, 1, 2)) || push!(values, mass_index)
     if state.input_family == :universal_machine_section
         node_name = universal_machine_fixed_node_symbol(image, 71, 76)
-        primary_index = fixed_int_or_default!(result, image, line_no, 1, 2, "rotor mass index", 0)
         alternate_index = fixed_int_or_default!(result, image, line_no, 3, 8, "alternate rotor mass index", 0)
-        (primary_index === nothing || alternate_index === nothing) && return true
-        mass_index = iszero(primary_index) ? alternate_index : primary_index
-        values = Float64[]
-        isempty(fixed_field(image, 1, 2)) || push!(values, primary_index)
+        alternate_index === nothing && return true
+        iszero(mass_index) && (mass_index = alternate_index)
         isempty(fixed_field(image, 3, 8)) || push!(values, alternate_index)
-        mass_values = Float64[]
-        fields = (
-            "torque fraction", "inertia", "speed deviation damping",
-            "mutual damping", "shaft stiffness", "absolute speed damping",
+    end
+    mass_values = Float64[]
+    fields = (
+        "torque fraction", "inertia", "speed deviation damping",
+        "mutual damping", "shaft stiffness", "absolute speed damping",
+    )
+    for (index, field) in enumerate(fields)
+        first_col = 10 * index + 1
+        last_col = first_col + 9
+        value = fixed_float_or_default!(
+            result, image, line_no, first_col, last_col, field, 0.0;
+            implied_decimal_places = 6,
         )
-        for (index, field) in enumerate(fields)
-            first_col = 10 * index + 1
-            last_col = first_col + 9
-            value = fixed_float_or_default!(
-                result, image, line_no, first_col, last_col, field, 0.0;
-                implied_decimal_places = 6,
-            )
-            value === nothing && return true
-            push!(mass_values, value)
-            isempty(fixed_field(image, first_col, last_col)) || push!(values, value)
-        end
-    else
-        values = synchronous_machine_numeric_values!(result, tokens, line_no, "synchronous_machine_mass")
-        values === nothing && return true
-        mass_index = round(Int, first(values))
-        mass_values = Float64[
-            something(fixed_float_value(image, 10 * index + 1, 10 * index + 10), 0.0)
-            for index in 1:6
-        ]
+        value === nothing && return true
+        push!(mass_values, value)
+        isempty(fixed_field(image, first_col, last_col)) || push!(values, value)
     end
     if mass_index <= 0
         add_issue!(
@@ -1846,7 +1924,7 @@ function parse_synchronous_machine_data_card!(
         )
         return false
     elseif state.phase == :mass
-        parse_synchronous_machine_mass!(result, state, line, tokens, line_no)
+        parse_synchronous_machine_mass!(result, state, line, line_no)
         return false
     elseif state.phase == :output
         parse_synchronous_machine_output_request!(result, state, line, tokens, line_no)
@@ -3118,6 +3196,14 @@ function line_constants_option_card_kind(tokens)
     return nothing
 end
 
+function line_constants_metric_units(result::DeckParseResult)
+    for card in Iterators.reverse(result.control_cards)
+        card.kind === :line_constants_metric_units && return true
+        card.kind === :line_constants_english_units && return false
+    end
+    return false
+end
+
 function parse_line_constants_conductor_card!(
     result::DeckParseResult,
     line::AbstractString,
@@ -3126,6 +3212,13 @@ function parse_line_constants_conductor_card!(
 )::Bool
     option_kind = line_constants_option_card_kind(tokens)
     if option_kind !== nothing
+        if option_kind in (:line_constants_metric_units, :line_constants_english_units) &&
+           !isempty(result.line_constants_conductor_cards)
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "LINE CONSTANTS units must precede all conductor rows",
+            ))
+            return true
+        end
         record_control_card!(result, option_kind, tokens, line_no)
         return true
     end
@@ -3276,14 +3369,6 @@ function parse_line_constants_conductor_card!(
         8,
         :skin_effect_type,
     )
-    resistance = line_constants_inherited_float(
-        result,
-        resistance,
-        image,
-        9,
-        16,
-        :resistance_ohm_per_mile,
-    )
     reactance_type = line_constants_inherited_int(
         result,
         reactance_type,
@@ -3291,6 +3376,31 @@ function parse_line_constants_conductor_card!(
         17,
         18,
         :reactance_type,
+    )
+    if line_constants_metric_units(result)
+        if reactance_type != 1 || !(bundle_count in (0, 1)) || !iszero(bundle_spacing)
+            add_issue!(result.validation, invalid_value(
+                "line $line_no", "METRIC LINE CONSTANTS requires unbundled IX1 conductors",
+            ))
+            return true
+        end
+        km_per_mile = LINE_MILE_LENGTH_M / 1000
+        resistance *= km_per_mile
+        # OVER44 references IX1 reactance at one metre on METRIC cards.
+        spacing_shift = 0.024 * 2pi * log(LINE_FOOT_LENGTH_M)
+        reactance_or_gmr = (reactance_or_gmr + spacing_shift) * km_per_mile
+        diameter /= 100 * LINE_INCH_LENGTH_M
+        horizontal /= LINE_FOOT_LENGTH_M
+        tower_height /= LINE_FOOT_LENGTH_M
+        midspan_height /= LINE_FOOT_LENGTH_M
+    end
+    resistance = line_constants_inherited_float(
+        result,
+        resistance,
+        image,
+        9,
+        16,
+        :resistance_ohm_per_mile,
     )
     reactance_or_gmr = line_constants_inherited_float(
         result,
