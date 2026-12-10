@@ -3,19 +3,25 @@ function _stamp_deck_source_steady_state_admittance!(
     rhs::AbstractVector{ComplexF64},
     parsed::DeckParser.DeckParseResult;
     bpa_control_startup::Bool = false,
+    prescribed_source_rows::AbstractVector{Int} = Int[],
+    prescribed_phasors::Dict{Int,ComplexF64} = Dict{Int,ComplexF64}(),
 )
     source_conductance_by_node = Dict{Int,Float64}()
     for element in parsed.elements
         element isa TheveninSource || continue
         source_conductance_by_node[Int(element.node)] = Float64(element.g)
     end
-    for row in DeckParser.deck_over5a_source_rows(parsed)
+    for (row_index, row) in pairs(DeckParser.deck_over5a_source_rows(parsed))
         node_value = Int(row.node_value)
         target_node = abs(node_value)
         active = !bpa_control_startup || DeckParser._active_steady_state_frequency_source(row)
         if node_value < 0
             abs(Int(row.iform)) in (11, 14) || continue
             active && (rhs[target_node] += _deck_source_voltage_phasor(row))
+            continue
+        end
+        if row_index in prescribed_source_rows
+            prescribed_phasors[target_node] = _deck_source_voltage_phasor(row)
             continue
         end
         conductance = get(source_conductance_by_node, target_node, 1.0e12)
@@ -492,6 +498,8 @@ function _deck_steady_state_nodal_equations(
     bpa_control_startup::Bool=false,
     excluded_universal_machine_indices::AbstractVector{<:Integer}=Int[],
     transformer_admittance=nothing,
+    prescribed_source_rows::AbstractVector{Int}=Int[],
+    prescribed_phasors::Dict{Int,ComplexF64}=Dict{Int,ComplexF64}(),
     frequency_partition::DeckParser.DeckSteadyStateFrequencyPartition=
         DeckParser.deck_steady_state_frequency_partition(parsed),
     formulation::AbstractEMTHarmonicFormulation=PhysicalFrequencyFormulation(),
@@ -528,7 +536,9 @@ function _deck_steady_state_nodal_equations(
         )
     _stamp_deck_open_switch_steady_state_admittance!(admittance, parsed)
     bpa_fixed_source_startup ||
-        _stamp_deck_source_steady_state_admittance!(admittance, rhs, parsed; bpa_control_startup)
+        _stamp_deck_source_steady_state_admittance!(
+            admittance, rhs, parsed; bpa_control_startup, prescribed_source_rows, prescribed_phasors,
+        )
     _stamp_named_basic_harmonic_elements!(
         admittance,
         rhs,
@@ -680,6 +690,7 @@ function deck_steady_state_voltage_phasors(
     winding_number::Int = 1,
     bpa_fixed_source_startup::Bool = false,
     bpa_control_startup::Bool = false,
+    type4_machine_index::Union{Nothing,Int} = nothing,
 )
     node_map = Dict{Symbol,Int}(parsed.node_map)
     frequency_partition = DeckParser.deck_steady_state_frequency_partition(parsed)
@@ -721,6 +732,9 @@ function deck_steady_state_voltage_phasors(
             reference_node_index = 0,
             reactance_units = 2.0 * pi * transformer_frequency_hz,
         )
+    prescribed_source_rows = type4_machine_index === nothing ? Int[] :
+        _deck_type4_prescribed_stator_rows(parsed, type4_machine_index, frequency_partition)
+    prescribed_phasors = Dict{Int,ComplexF64}()
     admittance, rhs, switch_representatives = _deck_steady_state_nodal_equations(
         parsed,
         node_count;
@@ -728,6 +742,8 @@ function deck_steady_state_voltage_phasors(
         frequency_partition = frequency_partition,
         bpa_fixed_source_startup,
         bpa_control_startup,
+        prescribed_source_rows,
+        prescribed_phasors,
     )
     for branch in interconnection_branches
         _stamp_complex_phase_admittance!(
@@ -736,7 +752,7 @@ function deck_steady_state_voltage_phasors(
     end
     fixed_node_phasors = bpa_fixed_source_startup ?
         _stamp_bpa_fixed_startup_sources!(admittance, rhs, parsed, frequency_partition) :
-        nothing
+        isempty(prescribed_phasors) ? nothing : prescribed_phasors
     topology_diagnostics = _grouped_steady_state_diagnostics(
         admittance,
         rhs,
