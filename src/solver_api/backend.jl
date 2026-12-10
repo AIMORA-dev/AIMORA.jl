@@ -96,6 +96,9 @@ backend_metadata(::AbstractAIMORASolverBackend) = (
     version = v"0.0.0",
 )
 
+_solver_checkpoint_source_signature(::AbstractAIMORASolverBackend) =
+    throw(ArgumentError("the active backend has no battery checkpoint producer signature"))
+
 function _install_solver_runtime!(::AbstractAIMORASolverBackend)
     throw(ArgumentError(
         "the requested solver backend does not implement AIMORA runtime activation",
