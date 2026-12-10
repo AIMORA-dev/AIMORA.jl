@@ -1,3 +1,5 @@
+using SHA: sha256
+
 abstract type AbstractPowerSemiconductorFidelityComponent end
 
 function _generic_semiconductor_provenance(
@@ -862,6 +864,14 @@ function _deposit_cauer_event_energy!(
     return thermal
 end
 
+const _EXPONENTIAL_TAIL_SUPERPOSITION_SCHEMA = :aimora_exponential_tail_superposition_v1
+const _EXPONENTIAL_TAIL_SUPERPOSITION_SOURCE = "AIMORA exponential turn-off tail superposition"
+const _EXPONENTIAL_TAIL_SUPERPOSITION_SHA256 = bytes2hex(sha256(
+    "v1: a distinct positive forward-current turn-off adds max(I_forward, 0) to " *
+    "I_previous*exp(-(t-t_previous)/tau); no fresh contribution preserves the " *
+    "previous decay clock; decay ends at the declared current cutoff.",
+))
+
 """Hash- and rights-bound identity for one supported AIMORA semiconductor equation schema."""
 struct DeclaredSemiconductorModelIdentity
     schema::Symbol
@@ -881,7 +891,7 @@ struct DeclaredSemiconductorModelIdentity
         redistribution::Symbol,
         provenance::NonlinearParameterProvenance,
     )
-        schema in (:aimora_generic_semiconductor_v1,) || throw(ArgumentError(
+        schema in (:aimora_generic_semiconductor_v1, _EXPONENTIAL_TAIL_SUPERPOSITION_SCHEMA) || throw(ArgumentError(
             "unsupported declared semiconductor equation schema $schema",
         ))
         version == v"1.0.0" || throw(ArgumentError(
@@ -899,6 +909,11 @@ struct DeclaredSemiconductorModelIdentity
         redistribution in (:public, :private, :prohibited) || throw(ArgumentError(
             "declared semiconductor redistribution must be :public, :private, or :prohibited",
         ))
+        if schema === _EXPONENTIAL_TAIL_SUPERPOSITION_SCHEMA
+            source_identity == _EXPONENTIAL_TAIL_SUPERPOSITION_SOURCE &&
+                lowercase(content_sha256) == _EXPONENTIAL_TAIL_SUPERPOSITION_SHA256 ||
+                throw(ArgumentError("exponential tail superposition requires its exact equation identity"))
+        end
         _validate_semiconductor_provenance(provenance, "declared-semiconductor-model")
         return new(
             schema,
@@ -911,6 +926,14 @@ struct DeclaredSemiconductorModelIdentity
         )
     end
 end
+
+"""Declare the AIMORA exponential law that adds independent turn-off tail contributions."""
+exponential_turn_off_tail_superposition(provenance::NonlinearParameterProvenance) =
+    DeclaredSemiconductorModelIdentity(
+        _EXPONENTIAL_TAIL_SUPERPOSITION_SCHEMA, v"1.0.0",
+        _EXPONENTIAL_TAIL_SUPERPOSITION_SOURCE, _EXPONENTIAL_TAIL_SUPERPOSITION_SHA256,
+        "PolyForm-Noncommercial-1.0.0", :public, provenance,
+    )
 
 """
 Inclusive terminal-current validity interval in amperes for an extended switch.
@@ -1139,6 +1162,11 @@ function PowerSemiconductorExtendedFidelity(;
         channel_temperature_law.minimum_temperature_k <= thermal.minimum_temperature_k &&
             thermal.maximum_temperature_k <= channel_temperature_law.maximum_temperature_k ||
             throw(ArgumentError("Cauer temperature domain must fit the declared MOSFET channel law"))
+    end
+    if declared_model !== nothing &&
+       declared_model.schema === _EXPONENTIAL_TAIL_SUPERPOSITION_SCHEMA
+        turn_off_tail !== nothing ||
+            throw(ArgumentError("exponential tail superposition requires a turn-off tail"))
     end
     _validate_semiconductor_provenance(provenance, "extended-semiconductor")
     return PowerSemiconductorExtendedFidelity(

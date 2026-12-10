@@ -908,6 +908,48 @@ if AIMORA.solver_available()
             :coupled_line,
         )
         @test restored.signature_sha256 == captured.signature_sha256
+        @test all(field -> !occursin("accepted_substep", field.identity), captured.fields)
+
+        half_step = preparation.settings.timestep_s / 2
+        event_companion = Val(AIMORA.Branches.TrapezoidalCompanion)
+        @test_throws ArgumentError AIMORA.Lines.update!(
+            coupled_line, [101.0, -48.0, 23.0, -12.0], half_step,
+        )
+        AIMORA.Lines.update!(coupled_line, [101.0, -48.0, 23.0, -12.0], half_step, event_companion)
+        captured, restored = portable_element_owner_roundtrip(
+            coupled_line,
+            coupled_candidate,
+            :coupled_line,
+        )
+        @test restored.signature_sha256 == captured.signature_sha256
+        @test coupled_candidate.runtime_state.accepted_substep_count == 1
+        @test coupled_candidate.runtime_state.accepted_substep_duration_s == half_step
+
+        fields = Dict(field.identity => field for field in captured.fields)
+        clock_ids = sort!(filter(key -> occursin("accepted_substep", key), collect(keys(fields))))
+        @test length(clock_ids) == 2
+        for missing in (clock_ids[1:1], clock_ids)
+            incomplete = copy(fields)
+            foreach(key -> delete!(incomplete, key), missing)
+            @test_throws AIMORA.PortableSnapshots.PortableSnapshotFailure AIMORA.EMTStudy._restore_portable_emt_element_state!(
+                coupled_candidate, incomplete, 1,
+            )
+            after_refusal = AIMORA.PortableSnapshots.PortableSnapshotStateInventory(
+                AIMORA.EMTStudy._portable_emt_element_state_fields(coupled_candidate, 1, :coupled_line),
+            )
+            @test after_refusal.signature_sha256 == captured.signature_sha256
+        end
+
+        voltage = [102.0, -51.0, 25.0, -11.0]
+        AIMORA.Lines.update!(coupled_line, voltage, half_step, event_companion)
+        AIMORA.Lines.update!(coupled_candidate, voltage, half_step, event_companion)
+        @test coupled_candidate.runtime_state.accepted_time_s == 2 * preparation.settings.timestep_s
+        @test AIMORA.CoupledLineRuntime.coupled_line_runtime_snapshot(
+            coupled_candidate.runtime_state,
+        ).deterministic_signature_sha256 ==
+            AIMORA.CoupledLineRuntime.coupled_line_runtime_snapshot(
+                coupled_line.runtime_state,
+            ).deterministic_signature_sha256
 
         sampled_line = AIMORA.Lines.sampled_frequency_dependent_line(
             1,

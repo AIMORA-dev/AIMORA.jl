@@ -5,6 +5,8 @@ using Serialization
 using Unicode
 using ..PortableSnapshots
 using ..Sources: AnalyticSourceSignal
+import ..CoupledLineRuntime: _coupled_line_runtime_clock, _coupled_line_substep_clock_valid
+import ..Lines
 
 include(joinpath(@__DIR__, "emt", "source_signal_program.jl"))
 include(joinpath(@__DIR__, "emt", "types_and_horizons.jl"))
@@ -31,6 +33,7 @@ include(joinpath(@__DIR__, "emt", "nonlinear_context_and_deck_trace.jl"))
 include(joinpath(@__DIR__, "emt", "hybrid_execution.jl"))
 include(joinpath(@__DIR__, "emt", "three_phase_vsc.jl"))
 include(joinpath(@__DIR__, "emt", "extended_vsc_platform.jl"))
+include(joinpath(@__DIR__, "emt", "battery_transient.jl"))
 include(joinpath(@__DIR__, "emt", "average_buck_converter.jl"))
 include(joinpath(@__DIR__, "emt", "average_boost_converter.jl"))
 include(joinpath(@__DIR__, "emt", "average_inverting_buck_boost_converter.jl"))
@@ -49,6 +52,14 @@ include(joinpath(@__DIR__, "emt", "line_commutated_rectifier_converter.jl"))
 include(joinpath(@__DIR__, "emt", "cycloconverter.jl"))
 include(joinpath(@__DIR__, "emt", "converter_applications.jl"))
 include(joinpath(@__DIR__, "emt", "converter_system_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "shunt_compensator_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "series_compensator_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "phase_shifter_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "statcom_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "statcom_periodic_initialization.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "sssc_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "shared_dc_vsc_facts_execution.jl"))
+include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "lcc_hvdc_execution.jl"))
 include(joinpath(@__DIR__, "emt", "terminal_state.jl"))
 include(joinpath(@__DIR__, "emt", "trace_and_control_inputs.jl"))
 include(joinpath(@__DIR__, "emt", "control_expression_execution.jl"))

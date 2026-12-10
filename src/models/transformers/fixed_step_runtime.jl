@@ -1773,11 +1773,12 @@ function _prepare_transformer_network_candidate!(
     return candidate
 end
 
-function prepare_nonlinear_device_step!(
+function _prepare_transformer_nonlinear_step!(
     runtime::TransformerApparatusRuntime,
     time_s::Float64,
     step_s::Float64,
     companion_method::Symbol,
+    event_localized::Bool,
 )
     isfinite(time_s) && isfinite(step_s) && step_s > 0.0 || throw(ArgumentError(
         "transformer candidate time and step must be finite with a positive step",
@@ -1814,8 +1815,8 @@ function prepare_nonlinear_device_step!(
         diagnostics=(requested_method=companion_method,),
     )
     configured_step = runtime.preparation.specification.settings.timestep_s
-    step_tolerance = 64.0 * eps(Float64) * max(step_s, configured_step)
-    step_valid = normalized_companion_method === :trapezoidal ?
+    step_tolerance = 64.0 * eps(Float64) * max(abs(step_s), abs(configured_step), 1.0)
+    step_valid = normalized_companion_method === :trapezoidal && !event_localized ?
         abs(step_s - configured_step) <= step_tolerance :
         step_s <= configured_step + step_tolerance
     step_valid || _transformer_refusal(
@@ -1868,6 +1869,24 @@ function prepare_nonlinear_device_step!(
     runtime.preparation_count += 1
     return nothing
 end
+
+prepare_nonlinear_device_step!(
+    runtime::TransformerApparatusRuntime,
+    time_s::Float64,
+    step_s::Float64,
+    companion_method::Symbol,
+) = _prepare_transformer_nonlinear_step!(
+    runtime, time_s, step_s, companion_method, false,
+)
+
+prepare_nonlinear_device_event_substep!(
+    runtime::TransformerApparatusRuntime,
+    time_s::Float64,
+    step_s::Float64,
+    companion_method::Symbol,
+) = _prepare_transformer_nonlinear_step!(
+    runtime, time_s, step_s, companion_method, true,
+)
 
 function _transformer_terminal_trial!(
     runtime::TransformerApparatusRuntime,

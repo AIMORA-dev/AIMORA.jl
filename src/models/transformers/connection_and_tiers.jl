@@ -32,6 +32,7 @@ export TransformerApparatusTier,
        transformer_apparatus_contract,
        transformer_coil_voltages!,
        transformer_terminal_currents!,
+       transformer_terminal_current_cutset,
        transformer_connection_rank,
        transformer_connection_signature,
        transformer_connection_phase_shift
@@ -568,6 +569,28 @@ function TransformerConnectionTopology(;
 end
 
 transformer_connection_rank(topology::TransformerConnectionTopology) = topology.rank
+
+"""Certify an exact terminal-current cutset of the declared winding graph."""
+function transformer_terminal_current_cutset(
+    topology::TransformerConnectionTopology,
+    terminal_weights::AbstractVector{<:Real},
+)
+    length(terminal_weights) == size(topology.incidence, 1) ||
+        throw(DimensionMismatch("transformer cutset weights must cover every terminal"))
+    weights = Float64.(terminal_weights)
+    all(isfinite, weights) && any(!iszero, weights) || throw(ArgumentError(
+        "transformer cutset weights must be finite and nonzero",
+    ))
+    exact_weights = Rational{BigInt}.(weights)
+    for coil in axes(topology.incidence, 2)
+        current_weight = sum(axes(topology.incidence, 1)) do terminal
+            Rational{BigInt}(topology.incidence[terminal, coil]) * exact_weights[terminal]
+        end
+        iszero(current_weight) || return false
+    end
+    return true
+end
+
 transformer_connection_signature(topology::TransformerConnectionTopology) =
     topology.deterministic_signature_sha256
 transformer_connection_phase_shift(topology::TransformerConnectionTopology) =
