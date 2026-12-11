@@ -1175,13 +1175,18 @@ function _accumulate_vsc_interval_energy!(runtime, initial, final, segment_step;
     return nothing
 end
 
+include("extended_vsc_certified_filter_dispatch.jl")
+
 function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s;
-    scheduled_commutation::Bool=false, private_network_step=nothing)
+    scheduled_commutation::Bool=false, private_network_step=nothing,
+    certified_filter_flow::Bool=false)
     runtime = integrator.runtime
     current_time = start_time_s
     tolerance = runtime.parameters.scheduler_tick_s * 1.0e-9
+    use_certified_filter = certified_filter_flow && private_network_step === nothing
+    use_scheduled_window = scheduled_commutation || use_certified_filter
     while current_time < endpoint_time_s - tolerance
-        if scheduled_commutation
+        if scheduled_commutation && !use_certified_filter
             before = _vsc_conduction_modes(runtime.bridge_topology)
             _resolve_vsc_boundary_conduction!(runtime.bridge_topology, current_time)
             before == _vsc_conduction_modes(runtime.bridge_topology) ||
@@ -1194,14 +1199,42 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
             tolerance_s=tolerance,
         )
         boundary_time = _next_extended_vsc_boundary(runtime, current_time, endpoint_time_s)
-        gate_time = scheduled_commutation ?
+        gate_time = use_scheduled_window ?
             Nonlinear.power_semiconductor_bridge_gate_transition_time(runtime.bridge_topology) :
             nothing
+        if use_certified_filter && isfinite(task_time) &&
+                task_time <= min(endpoint_time_s, boundary_time) && gate_time == prevfloat(task_time)
+            gate_time = task_time
+        end
         segment_endpoint = min(endpoint_time_s, task_time, boundary_time, something(gate_time, Inf))
         segment_step = segment_endpoint - current_time
         segment_step > tolerance || throw(ArgumentError(
             "extended VSC scheduler produced a nonadvancing interval",
         ))
+        if use_certified_filter
+            source_boundary = _extended_vsc_source_boundary_at(runtime, segment_endpoint)
+            elapsed_endpoint = source_boundary ? prevfloat(segment_endpoint) : segment_endpoint
+            _require_extended_vsc_channel_mode!(runtime, current_time)
+            committed = _extended_vsc_filter_affine_flow!(
+                runtime, current_time, elapsed_endpoint; gate_time=something(gate_time, Inf),
+            )
+            committed === nothing && throw(EMTHybridGuardCertificationError(
+                :filter_flow, current_time, elapsed_endpoint,
+                "the requested certified filter span left its admitted constitutive domain",
+            ))
+            before = _vsc_conduction_modes(runtime.bridge_topology)
+            _apply_extended_vsc_boundaries!(integrator, segment_endpoint)
+            run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint)
+            Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
+                runtime.bridge_topology, segment_endpoint,
+            )
+            if source_boundary || before != _vsc_conduction_modes(runtime.bridge_topology)
+                _resolve_extended_vsc_boundary!(runtime, segment_endpoint)
+            end
+            _require_extended_vsc_channel_mode!(runtime, segment_endpoint)
+            current_time = segment_endpoint
+            continue
+        end
         if !scheduled_commutation && private_network_step === nothing
             initial_measurement = _extended_vsc_measurement(runtime, current_time)
             initial_accounting = _extended_vsc_power(
@@ -1642,7 +1675,8 @@ end
 
 """Advance one exact accepted electrical step atomically."""
 function advance_extended_vsc!(integrator::ExtendedVSCIntegrator;
-    scheduled_commutation::Bool=false, private_network_step=nothing)
+    scheduled_commutation::Bool=false, private_network_step=nothing,
+    certified_filter_flow::Bool=false)
     integrator.failed && throw(ArgumentError(
         "extended VSC integrator is terminally failed: $(integrator.last_failure)",
     ))
@@ -1664,7 +1698,7 @@ function advance_extended_vsc!(integrator::ExtendedVSCIntegrator;
             integrator,
             (next_step - 1) * p.timestep_s,
             time_s;
-            scheduled_commutation, private_network_step,
+            scheduled_commutation, private_network_step, certified_filter_flow,
         )
         _record_extended_vsc_sample!(integrator.recorder, integrator.runtime, time_s)
         _commit_extended_vsc_transaction!(integrator.transaction)
