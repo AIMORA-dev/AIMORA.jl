@@ -1175,8 +1175,6 @@ function _accumulate_vsc_interval_energy!(runtime, initial, final, segment_step;
     return nothing
 end
 
-include("extended_vsc_certified_filter_dispatch.jl")
-
 function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s;
     scheduled_commutation::Bool=false, private_network_step=nothing,
     certified_filter_flow::Bool=false)

@@ -168,7 +168,3 @@ function _require_extended_vsc_channel_mode!(runtime, time_s)
     end
     return nothing
 end
-
-include("extended_vsc_affine_projection.jl")
-include("extended_vsc_filter_graded_flow.jl")
-include("extended_vsc_filter_affine_flow.jl")
