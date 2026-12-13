@@ -87,6 +87,10 @@ mutable struct LCCHVDCIntegrator{R,T}
     completed::Bool
     failed::Bool
     last_failure::Union{Nothing,String}
+    initialization_report::Union{
+        Nothing,
+        FACTSLCCSystems.FACTSLCCInitializationReport,
+    }
 end
 
 mutable struct LCCHVDCBalanceAccounting{P,F,V}
@@ -1182,6 +1186,7 @@ function prepare_switching_detailed_lcc_hvdc(
         false,
         false,
         nothing,
+        nothing,
     )
     _record_lcc_hvdc_sample!(integrator.recorder, runtime, 1, 0.0)
     return integrator
@@ -1443,6 +1448,7 @@ function _lcc_hvdc_result(integrator)
         accepted,
         status=accepted ? :ok :
             active_commutation_failure ? :commutation_failure : :incomplete,
+        initialization=integrator.initialization_report,
         events=runtime.events,
         maximum_kcl_residual_a=maximum(recorder.kcl_residual_a),
         relative_charge_residual=maximum(recorder.kcl_residual_a) /

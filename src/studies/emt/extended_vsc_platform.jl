@@ -394,13 +394,39 @@ function ExtendedVSCRuntimeTransaction(runtime::ExtendedVSCRuntime)
     return transaction
 end
 
+const _EXTENDED_VSC_NONLINEAR_NODAL_MODULE = parentmodule(@__MODULE__).NonlinearNodal
+
+if isdefined(_EXTENDED_VSC_NONLINEAR_NODAL_MODULE, :nonlinear_nodal_transaction_active)
+    @inline function _nonlinear_system_transaction_active(
+        nonlinear_system::NonlinearNodalSystem,
+    )
+        return _EXTENDED_VSC_NONLINEAR_NODAL_MODULE.nonlinear_nodal_transaction_active(
+            nonlinear_system,
+        )
+    end
+elseif isdefined(_EXTENDED_VSC_NONLINEAR_NODAL_MODULE, :_step_transaction_active)
+    @inline function _nonlinear_system_transaction_active(
+        nonlinear_system::NonlinearNodalSystem,
+    )
+        return _EXTENDED_VSC_NONLINEAR_NODAL_MODULE._step_transaction_active(
+            nonlinear_system,
+        )
+    end
+else
+    @inline function _nonlinear_system_transaction_active(
+        nonlinear_system::NonlinearNodalSystem,
+    )
+        return timestep_transaction_active(nonlinear_system.transaction)
+    end
+end
+
 function _capture_extended_vsc_runtime!(
     checkpoint::ExtendedVSCRuntimeCheckpoint,
     runtime::ExtendedVSCRuntime,
     restorer,
 )
     nonlinear_system = runtime.nonlinear_system
-    timestep_transaction_active(nonlinear_system.transaction) && throw(ArgumentError(
+    _nonlinear_system_transaction_active(nonlinear_system) && throw(ArgumentError(
         "nonlinear network cannot be checkpointed during an active timestep transaction",
     ))
     restore_timestep_state!(

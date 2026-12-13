@@ -97,6 +97,10 @@ mutable struct SSSCIntegrator{R,S,T,C,P}
     completed::Bool
     failed::Bool
     last_failure::Union{Nothing,String}
+    initialization_report::Union{
+        Nothing,
+        FACTSLCCSystems.FACTSLCCInitializationReport,
+    }
 end
 
 const _VSC_FACTS_DC_GROUND_BLEED_CONDUCTANCE_S = 1.0e-6
@@ -181,16 +185,12 @@ function _extended_vsc_measurement(runtime::SSSCRuntime, time_s)
         phase -> runtime.filter_branches[phase].i_last,
         3,
     )
-    line_current = ntuple(
-        phase -> runtime.load_branches[phase].i_last,
-        3,
-    )
     dc_voltage = linear.v[runtime.dc_positive_node] -
         linear.v[runtime.dc_negative_node]
     return SwitchDetailedVSC.ExtendedVSCMeasurement(
         sending_voltage,
         converter_current,
-        line_current,
+        converter_current,
         converter_voltage,
         0.0,
         dc_voltage,
@@ -795,6 +795,7 @@ function prepare_switching_detailed_sssc(
         false,
         false,
         nothing,
+        nothing,
     )
     task_states = _extended_vsc_task_states(integrator)
     occurrence_count = length(scheduler.occurrences)
@@ -1163,6 +1164,7 @@ function _switching_detailed_sssc_result(integrator)
         state;
         accepted=integrator.completed && !integrator.failed,
         status=integrator.completed && !integrator.failed ? :ok : :incomplete,
+        initialization=integrator.initialization_report,
         events=runtime.events,
         maximum_kcl_residual_a=maximum(recorder.kcl_residual_a),
         relative_charge_residual=runtime.maximum_relative_charge_residual,

@@ -24,6 +24,10 @@ include("models/inverter_assets.jl")
 include("models/transformer_parameters.jl")
 include("models/transformer_apparatus.jl")
 include("models/facts_lcc_hvdc.jl")
+include("models/general_circuits.jl")
+using .GeneralCircuits: analyze_circuit_equations
+export GeneralCircuits, analyze_circuit_equations
+include("core/model_initialization.jl")
 include("models/modern_machines.jl")
 include("models/measurement_chains.jl")
 include("studies/emt/task_platform_contracts.jl")

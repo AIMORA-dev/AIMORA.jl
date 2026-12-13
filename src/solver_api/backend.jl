@@ -28,7 +28,12 @@ export AbstractAIMORASolverBackend,
        snapshot_backend_state,
        solver_available,
        solver_capabilities,
-       solver_status
+       solver_status,
+       discover_model_state_roles,
+       initialize_model,
+       prepare_circuit_study,
+       advance_circuit_study!,
+       execute_circuit_study!
 
 """Public contract implemented by an explicitly loaded AIMORA numerical backend."""
 abstract type AbstractAIMORASolverBackend end
@@ -518,4 +523,90 @@ function execute_facts_lcc_system!(prepared)
         :facts_lcc_hvdc_systems,
     ) : execute_facts_lcc_system!(backend, prepared)
 end
+
+discover_model_state_roles(::AbstractAIMORASolverBackend, target) =
+    _solver_unavailable_result(
+        :discover_model_state_roles,
+        :model_initialization;
+        message = "The active backend does not implement model state-role discovery.",
+    )
+
+initialize_model(
+    ::AbstractAIMORASolverBackend,
+    target,
+    initialization_policy;
+    kwargs...,
+) = _solver_unavailable_result(
+    :initialize_model,
+    :model_initialization;
+    message = "The active backend does not implement general model initialization.",
+)
+
+prepare_circuit_study(::AbstractAIMORASolverBackend, study; kwargs...) =
+    _solver_unavailable_result(
+        :prepare_circuit_study,
+        :general_circuit_simulation;
+        message = "The active backend does not implement general circuit preparation.",
+    )
+
+prepare_circuit_study(::AbstractAIMORASolverBackend, study, initialization_policy; kwargs...) =
+    _solver_unavailable_result(
+        :prepare_circuit_study,
+        :general_circuit_simulation;
+        message = "The active backend does not implement general circuit initialization.",
+    )
+
+advance_circuit_study!(
+    ::AbstractAIMORASolverBackend,
+    prepared,
+    accepted_step_count::Integer=1,
+) = _solver_unavailable_result(
+    :advance_circuit_study,
+    :general_circuit_simulation;
+    message = "The active backend does not implement general circuit advancement.",
+)
+
+execute_circuit_study!(::AbstractAIMORASolverBackend, prepared) =
+    _solver_unavailable_result(
+        :execute_circuit_study,
+        :general_circuit_simulation;
+        message = "The active backend does not implement general circuit execution.",
+    )
+
+function prepare_circuit_study(study; kwargs...)
+    backend = active_solver_backend()
+    return backend === nothing ?
+           _solver_unavailable_result(
+               :prepare_circuit_study,
+               :general_circuit_simulation,
+           ) : prepare_circuit_study(backend, study; kwargs...)
+end
+
+function prepare_circuit_study(study, initialization_policy; kwargs...)
+    backend = active_solver_backend()
+    return backend === nothing ?
+           _solver_unavailable_result(
+               :prepare_circuit_study,
+               :general_circuit_simulation,
+           ) : prepare_circuit_study(backend, study, initialization_policy; kwargs...)
+end
+
+function advance_circuit_study!(prepared, accepted_step_count::Integer=1)
+    backend = active_solver_backend()
+    return backend === nothing ?
+           _solver_unavailable_result(
+               :advance_circuit_study,
+               :general_circuit_simulation,
+           ) : advance_circuit_study!(backend, prepared, accepted_step_count)
+end
+
+function execute_circuit_study!(prepared)
+    backend = active_solver_backend()
+    return backend === nothing ?
+           _solver_unavailable_result(
+               :execute_circuit_study,
+               :general_circuit_simulation,
+           ) : execute_circuit_study!(backend, prepared)
+end
+
 
