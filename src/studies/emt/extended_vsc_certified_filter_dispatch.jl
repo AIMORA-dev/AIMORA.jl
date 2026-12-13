@@ -22,9 +22,7 @@ function _vsc_grid_span_multiplier(source,t,h;connected=true)
     (t<island<=right || t<reconnect<=right) && return nothing
     _extended_vsc_grid_source_connected(source,t)==connected || return nothing
     connected || return 0.
-    faulted=scenario.fault_kind===:three_phase || source.phase in scenario.faulted_phases
-    return faulted && scenario.fault_start_s<=t<scenario.fault_end_s ?
-        scenario.fault_voltage_factor : 1.
+    return _extended_vsc_grid_fault_multiplier(source,t)
 end
 
 function _extended_vsc_capacitive_components(branches, node_count)

@@ -142,9 +142,12 @@ function _extended_vsc_filter_affine_flow!(r,left,right;
     # The all-positive affine invariant uses this RC sign assumption.
     # The graded proof transports the signed physical RC states directly.
     (legacy ? all(v->0<=v<=rail,rc) : all(isfinite,rc)) || return nothing
-    # The source calendar is already segmented. Require connected, unfaulted
-    # harmonic sources and a constant DC value for this admitted chart.
-    all(g->_vsc_grid_span_multiplier(g,left,right-left)==1.0,r.grid_sources) || return nothing
+    # The unsagged voltage and acceleration bounds remain conservative for
+    # a constant attenuation. Refuse disconnected spans and unsplit edges.
+    for source in r.grid_sources
+        factor = _vsc_grid_span_multiplier(source,left,right-left)
+        factor !== nothing && 0.0 <= factor <= 1.0 || return nothing
+    end
     r.dc_source.value(left)==p.dc_source_voltage_v==r.dc_source.value(right) || return nothing
     direct=map(b->b.i_prev,winding)
     abs(sum(direct))<=1e-10 || return nothing
@@ -219,6 +222,12 @@ function _vsc_filter_affine_chart(r,winding,voltage,direct,rc,left,lcl;
                 source[j][b]=crest*scenario.harmonic_voltage_ratios[k-1]*sign*sp
             end
         end
+    end
+    # Scale the entire phase waveform before forming grid currents and work.
+    # Preserve the original interval widths for unaffected phases.
+    for j in eachindex(source)
+        factor = _extended_vsc_grid_fault_multiplier(r.grid_sources[j],left)
+        factor == 1.0 || (source[j] .*= factor)
     end
     push!(initial,Z(1))
     rail=unit(1)

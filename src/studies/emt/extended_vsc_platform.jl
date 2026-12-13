@@ -84,6 +84,13 @@ struct ExtendedVSCGridSource <: Branches.EMTElement
     parameters::SwitchDetailedVSC.ExtendedVSCParameters
 end
 
+function _extended_vsc_grid_fault_multiplier(source::ExtendedVSCGridSource, time_s)
+    scenario = source.parameters.scenario
+    faulted = scenario.fault_kind === :three_phase || source.phase in scenario.faulted_phases
+    return faulted && scenario.fault_start_s <= time_s < scenario.fault_end_s ?
+        scenario.fault_voltage_factor : 1.0
+end
+
 function _extended_vsc_grid_source_voltage(source::ExtendedVSCGridSource, time_s::Float64)
     p = source.parameters
     scenario = p.scenario
@@ -100,9 +107,7 @@ function _extended_vsc_grid_source_voltage(source::ExtendedVSCGridSource, time_s
         sequence_sign = mod(order, 6) == 5 ? -1.0 : 1.0
         voltage += crest * ratio * cos(order * angle - sequence_sign * phase_offset)
     end
-    faulted = scenario.fault_kind === :three_phase || source.phase in scenario.faulted_phases
-    scenario.fault_start_s <= time_s < scenario.fault_end_s && faulted &&
-        (voltage *= scenario.fault_voltage_factor)
+    voltage *= _extended_vsc_grid_fault_multiplier(source, time_s)
     return voltage
 end
 
