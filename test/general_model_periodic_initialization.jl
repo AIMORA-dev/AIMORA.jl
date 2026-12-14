@@ -9,9 +9,13 @@ include("vsc_facts_test_helpers.jl")
     inv_params = AIMORA.Inverter.InverterParams()
     @test AIMORA.select_initialization_strategy(inv_params).selected_strategy ===
         AIMORA.SteadyStateInitialization
-    inv_init = AIMORA.initialize_model(inv_params)
-    @test inv_init.selection.selected_strategy === AIMORA.SteadyStateInitialization
-    @test :id_a in inv_init.state_roles.inventory.differential
+    if AIMORA.solver_available()
+        inv_init = AIMORA.initialize_model(inv_params)
+        @test inv_init.selection.selected_strategy === AIMORA.SteadyStateInitialization
+        @test :id_a in inv_init.state_roles.inventory.differential
+    else
+        @test AIMORA.initialize_model(inv_params) isa AIMORA.SolverUnavailableResult
+    end
 
     sssc_study = _vsc_facts_test_sssc_study(;
         fixed_step_s=5.0e-6,
