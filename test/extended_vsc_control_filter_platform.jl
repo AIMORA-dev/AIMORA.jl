@@ -417,6 +417,113 @@ end
 
         AIMORA.EMTStudy._begin_extended_vsc_transaction!(txn)
         AIMORA.EMTStudy._commit_extended_vsc_transaction!(txn)
+        alloc_txn = @allocated begin
+            AIMORA.EMTStudy._begin_extended_vsc_transaction!(txn)
+            AIMORA.EMTStudy._commit_extended_vsc_transaction!(txn)
+        end
+        @test alloc_txn < 32_768
+        @test (@allocated AIMORA.EMTStudy._extended_vsc_transaction_restorer!(txn)) == 0
+
+        # Concurrent instance isolation and forced same-slot atomic cache safety across rollbacks
+        integrators = [AIMORA.EMTStudy.configure_extended_vsc(vsc_params) for _ in 1:6]
+        txns = [ig.transaction for ig in integrators]
+        restorers = [AIMORA.EMTStudy._extended_vsc_transaction_restorer!(tx) for tx in txns]
+        @test length(unique(objectid.(restorers))) == length(txns)
+
+        # Force colliding atomic-slot updates across distinct transactions and verify strict identity binding
+        shared_slot = AIMORA.EMTStudy._EXTENDED_VSC_RESTORER_SLOTS[1]
+        for _ in 1:64
+            for (idx, tx) in enumerate(txns)
+                AIMORA.EMTStudy._extended_vsc_transaction_restorer_slow!(tx, shared_slot)
+                @test AIMORA.EMTStudy._extended_vsc_transaction_restorer!(tx) === restorers[idx]
+            end
+        end
+
+        baseline_id_ints = [ig.runtime.control_state.direct_current_integral_v for ig in integrators]
+        @sync for (idx, ig) in enumerate(integrators)
+            Threads.@spawn begin
+                local_tx = ig.transaction
+                local_rt = ig.runtime
+                expected_restorer = restorers[idx]
+                for step in 1:25
+                    @test AIMORA.EMTStudy._extended_vsc_transaction_restorer!(local_tx) === expected_restorer
+                    AIMORA.EMTStudy._begin_extended_vsc_transaction!(local_tx)
+                    local_rt.control_state.direct_current_integral_v += 10.0 * idx + step
+                    yield()
+                    AIMORA.EMTStudy._restore_extended_vsc_transaction!(local_tx)
+                    @test local_rt.control_state.direct_current_integral_v == baseline_id_ints[idx]
+                end
+            end
+        end
+        # Active-transaction guard: in-place capture must refuse before mutating destination
+        # across both public nonlinear_system.transaction and solver-owned fast_transaction.
+        guard_integrator = AIMORA.EMTStudy.configure_extended_vsc(vsc_params)
+        guard_rt = guard_integrator.runtime
+        guard_txn = guard_integrator.transaction
+        guard_ns = guard_rt.nonlinear_system
+        guard_restorer = AIMORA.EMTStudy._extended_vsc_transaction_restorer!(guard_txn)
+        guard_cp = AIMORA.EMTStudy._extended_vsc_runtime_checkpoint(guard_rt)
+        expected_cp_v = copy(guard_cp.nonlinear_network.accepted_state.linear_system.v)
+        expected_cp_id_int = guard_cp.control_state.direct_current_integral_v
+        expected_cp_dispatch = guard_cp.dispatch_count
+        expected_cp_occ_len = length(guard_cp.boundary_occurrences)
+
+        # 1. Public nonlinear_system.transaction active -> throw without mutating guard_cp
+        AIMORA.OVER16TimestepIntegration.begin_timestep_transaction!(guard_ns.transaction)
+        try
+            AIMORA.NonlinearNodal.nonlinear_linear_system(guard_ns).v .+= 77.5
+            guard_rt.control_state.direct_current_integral_v += 11.25
+            guard_rt.dispatch_count += 9
+            @test_throws ArgumentError AIMORA.EMTStudy._capture_extended_vsc_runtime!(
+                guard_cp,
+                guard_rt,
+                guard_restorer,
+            )
+            @test_throws ArgumentError AIMORA.EMTStudy._begin_extended_vsc_transaction!(guard_txn)
+            @test !guard_txn.active
+            @test guard_cp.nonlinear_network.accepted_state.linear_system.v == expected_cp_v
+            @test guard_cp.control_state.direct_current_integral_v == expected_cp_id_int
+            @test guard_cp.dispatch_count == expected_cp_dispatch
+            @test length(guard_cp.boundary_occurrences) == expected_cp_occ_len
+        finally
+            AIMORA.OVER16TimestepIntegration.restore_timestep_transaction!(guard_ns.transaction)
+        end
+        @test AIMORA.NonlinearNodal.nonlinear_linear_system(guard_ns).v == expected_cp_v
+
+        # 2. Solver-owned fast_transaction active (distinct from guard_ns.transaction) ->
+        # throw without mutating guard_cp and roll back cleanly.
+        if isdefined(AIMORA.NonlinearNodal, :_step_transaction!)
+            fast_tx = AIMORA.NonlinearNodal._step_transaction!(guard_ns)
+            if fast_tx !== guard_ns.transaction
+                guard_rt.control_state.direct_current_integral_v = expected_cp_id_int
+                guard_rt.dispatch_count = expected_cp_dispatch
+                AIMORA.OVER16TimestepIntegration.begin_timestep_transaction!(fast_tx)
+                try
+                    @test !AIMORA.OVER16TimestepIntegration.timestep_transaction_active(
+                        guard_ns.transaction,
+                    )
+                    AIMORA.NonlinearNodal.nonlinear_linear_system(guard_ns).v .-= 42.25
+                    guard_rt.control_state.direct_current_integral_v -= 6.5
+                    guard_rt.dispatch_count += 5
+                    @test_throws ArgumentError AIMORA.EMTStudy._capture_extended_vsc_runtime!(
+                        guard_cp,
+                        guard_rt,
+                        guard_restorer,
+                    )
+                    @test_throws ArgumentError AIMORA.EMTStudy._begin_extended_vsc_transaction!(
+                        guard_txn,
+                    )
+                    @test !guard_txn.active
+                    @test guard_cp.nonlinear_network.accepted_state.linear_system.v == expected_cp_v
+                    @test guard_cp.control_state.direct_current_integral_v == expected_cp_id_int
+                    @test guard_cp.dispatch_count == expected_cp_dispatch
+                    @test length(guard_cp.boundary_occurrences) == expected_cp_occ_len
+                finally
+                    AIMORA.OVER16TimestepIntegration.restore_timestep_transaction!(fast_tx)
+                end
+                @test AIMORA.NonlinearNodal.nonlinear_linear_system(guard_ns).v == expected_cp_v
+            end
+        end
 
         @testset "extended VSC affine interval cache ownership, aliasing, and dimension safety" begin
             E = AIMORA.EMTStudy
@@ -521,5 +628,4 @@ end
         end
     end
 end
-
 

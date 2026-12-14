@@ -337,11 +337,136 @@ mutable struct ExtendedVSCRuntimeTransaction{R,C}
     active::Bool
 end
 
+mutable struct _ExtendedVSCRestorerCacheEntry
+    const transaction_ref::WeakRef
+    const restorer::TimestepStateRestorer
+end
+
+mutable struct _AtomicExtendedVSCRestorerSlot
+    @atomic entry::Union{Nothing,_ExtendedVSCRestorerCacheEntry}
+end
+
+const _EXTENDED_VSC_RESTORER_SLOT_COUNT = 64
+const _EXTENDED_VSC_RESTORER_SLOTS = [
+    _AtomicExtendedVSCRestorerSlot(nothing)
+    for _ in 1:_EXTENDED_VSC_RESTORER_SLOT_COUNT
+]
+const _EXTENDED_VSC_RESTORER_LOCK = ReentrantLock()
+const _EXTENDED_VSC_TRANSACTION_RESTORERS =
+    WeakKeyDict{ExtendedVSCRuntimeTransaction,TimestepStateRestorer}()
+
+@inline function _extended_vsc_restorer_slot_index(
+    transaction::ExtendedVSCRuntimeTransaction,
+)::Int
+    mixed = objectid(transaction) * 0x9e3779b97f4a7c15
+    return Int((mixed >> 58) & 0x3f) + 1
+end
+
+@noinline function _extended_vsc_transaction_restorer_slow!(
+    transaction::ExtendedVSCRuntimeTransaction,
+    slot::_AtomicExtendedVSCRestorerSlot,
+)::TimestepStateRestorer
+    return lock(_EXTENDED_VSC_RESTORER_LOCK) do
+        restorer = get!(
+            TimestepStateRestorer,
+            _EXTENDED_VSC_TRANSACTION_RESTORERS,
+            transaction,
+        )
+        @atomic :release slot.entry =
+            _ExtendedVSCRestorerCacheEntry(WeakRef(transaction), restorer)
+        return restorer
+    end
+end
+
+@inline function _extended_vsc_transaction_restorer!(
+    transaction::ExtendedVSCRuntimeTransaction,
+)::TimestepStateRestorer
+    slot = @inbounds _EXTENDED_VSC_RESTORER_SLOTS[
+        _extended_vsc_restorer_slot_index(transaction),
+    ]
+    cached = @atomic :acquire slot.entry
+    if cached !== nothing && cached.transaction_ref.value === transaction
+        return cached.restorer
+    end
+    return _extended_vsc_transaction_restorer_slow!(transaction, slot)
+end
+
 function ExtendedVSCRuntimeTransaction(runtime::ExtendedVSCRuntime)
-    return ExtendedVSCRuntimeTransaction(
+    transaction = ExtendedVSCRuntimeTransaction(
         runtime,
         _extended_vsc_runtime_checkpoint(runtime),
         false,
+    )
+    _extended_vsc_transaction_restorer!(transaction)
+    return transaction
+end
+
+const _EXTENDED_VSC_NONLINEAR_NODAL_MODULE = parentmodule(@__MODULE__).NonlinearNodal
+
+if isdefined(_EXTENDED_VSC_NONLINEAR_NODAL_MODULE, :nonlinear_nodal_transaction_active)
+    @inline function _nonlinear_system_transaction_active(
+        nonlinear_system::NonlinearNodalSystem,
+    )
+        return _EXTENDED_VSC_NONLINEAR_NODAL_MODULE.nonlinear_nodal_transaction_active(
+            nonlinear_system,
+        )
+    end
+elseif isdefined(_EXTENDED_VSC_NONLINEAR_NODAL_MODULE, :_step_transaction_active)
+    @inline function _nonlinear_system_transaction_active(
+        nonlinear_system::NonlinearNodalSystem,
+    )
+        return _EXTENDED_VSC_NONLINEAR_NODAL_MODULE._step_transaction_active(
+            nonlinear_system,
+        )
+    end
+else
+    @inline function _nonlinear_system_transaction_active(
+        nonlinear_system::NonlinearNodalSystem,
+    )
+        return timestep_transaction_active(nonlinear_system.transaction)
+    end
+end
+
+function _capture_extended_vsc_runtime!(
+    checkpoint::ExtendedVSCRuntimeCheckpoint,
+    runtime::ExtendedVSCRuntime,
+    restorer,
+)
+    nonlinear_system = runtime.nonlinear_system
+    _nonlinear_system_transaction_active(nonlinear_system) && throw(ArgumentError(
+        "nonlinear network cannot be checkpointed during an active timestep transaction",
+    ))
+    restore_timestep_state!(
+        checkpoint.nonlinear_network.accepted_state,
+        nonlinear_system.accepted_state,
+        restorer,
+    )
+    nonlinear_checkpoint_type = typeof(checkpoint.nonlinear_network)
+    restored_nonlinear = nonlinear_checkpoint_type(
+        checkpoint.nonlinear_network.schema_version,
+        checkpoint.nonlinear_network.accepted_state,
+        nonlinear_system.topology_signature,
+        nonlinear_system.solve_count,
+    )
+    restore_timestep_state!(checkpoint.control_state, runtime.control_state, restorer)
+    restore_timestep_state!(checkpoint.protection, runtime.protection, restorer)
+    resize!(checkpoint.boundary_occurrences, length(runtime.boundary_occurrences))
+    copyto!(checkpoint.boundary_occurrences, runtime.boundary_occurrences)
+    return ExtendedVSCRuntimeCheckpoint(
+        restored_nonlinear,
+        checkpoint.control_state,
+        runtime.dispatched_request,
+        runtime.held_measurement,
+        runtime.held_command,
+        checkpoint.protection,
+        checkpoint.boundary_occurrences,
+        runtime.next_boundary_index,
+        runtime.dispatch_count,
+        runtime.measurement_count,
+        runtime.maximum_nonlinear_kcl_residual_a,
+        runtime.last_nonlinear_kcl_residual_a,
+        runtime.cumulative_energy_residual_j,
+        runtime.cumulative_linear_companion_energy_residual_j,
     )
 end
 
@@ -349,7 +474,11 @@ function _begin_extended_vsc_transaction!(transaction::ExtendedVSCRuntimeTransac
     transaction.active && throw(ArgumentError(
         "extended VSC transaction is already active",
     ))
-    transaction.checkpoint = _extended_vsc_runtime_checkpoint(transaction.runtime)
+    transaction.checkpoint = _capture_extended_vsc_runtime!(
+        transaction.checkpoint,
+        transaction.runtime,
+        _extended_vsc_transaction_restorer!(transaction),
+    )
     transaction.active = true
     return transaction
 end
