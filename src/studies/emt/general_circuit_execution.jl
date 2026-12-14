@@ -1146,6 +1146,13 @@ function prepare_general_circuit(
         subtick_switching_enabled=subtick_switching_enabled,
         ignore_disturbances=ignore_disturbances,
     )
+    if subtick_switching_enabled && !isempty(rt.valves) &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(rt.network)
+        return _event_localized_trapezoidal_unavailable(
+            :prepare_circuit_study,
+            :general_circuit_simulation,
+        )
+    end
     # Solve consistent initial algebraic nodal state at t = start_time_s
     alg_res = solve_nonlinear_algebraic_state!(rt.network, study.start_time_s, study.timestep_s)
     if alg_res.accepted
@@ -1409,17 +1416,30 @@ function _advance_single_general_circuit_step!(integ::GeneralCircuitIntegrator)
                       (v isa Nonlinear.IGBTSwitch && v.antiparallel_diode === nothing)),
                 rt.valves,
             )
-            nl_res = advance_nonlinear_step!(
-                rt.network,
-                t_sub_end,
-                h_sub;
-                require_event_root_value=use_directed_conduction,
-                directed_conduction_events=use_directed_conduction,
-                discontinuity_treatment=use_bdf1 ? :two_backward_euler_half_steps : :none,
-                discontinuity_reason=use_bdf1 ? :topology_change : :none,
-                event_localized_trapezoidal=subtick_split,
-                defer_endpoint_gate_events=true,
-            )
+            nl_res = if subtick_split
+                advance_nonlinear_step!(
+                    rt.network,
+                    t_sub_end,
+                    h_sub;
+                    require_event_root_value=use_directed_conduction,
+                    directed_conduction_events=use_directed_conduction,
+                    discontinuity_treatment=use_bdf1 ? :two_backward_euler_half_steps : :none,
+                    discontinuity_reason=use_bdf1 ? :topology_change : :none,
+                    event_localized_trapezoidal=true,
+                    defer_endpoint_gate_events=true,
+                )
+            else
+                advance_nonlinear_step!(
+                    rt.network,
+                    t_sub_end,
+                    h_sub;
+                    require_event_root_value=use_directed_conduction,
+                    directed_conduction_events=use_directed_conduction,
+                    discontinuity_treatment=use_bdf1 ? :two_backward_euler_half_steps : :none,
+                    discontinuity_reason=use_bdf1 ? :topology_change : :none,
+                    defer_endpoint_gate_events=true,
+                )
+            end
             nl_res.accepted || throw(something(nl_res.failure))
             max_kcl_step = max(max_kcl_step, nl_res.diagnostics.maximum_kcl_residual_a)
             if !isempty(rt.valves)
@@ -1473,6 +1493,14 @@ function advance_general_circuit!(
 )
     nsteps = Int(accepted_step_count)
     nsteps >= 0 || throw(ArgumentError("accepted_step_count must be nonnegative"))
+    if nsteps > 0 && integ.runtime.subtick_switching_enabled &&
+       !isempty(integ.runtime.valves) &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(integ.runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :advance_circuit_study,
+            :general_circuit_simulation,
+        )
+    end
     for _ in 1:nsteps
         _advance_single_general_circuit_step!(integ) || break
     end
@@ -1480,6 +1508,14 @@ function advance_general_circuit!(
 end
 
 function execute_general_circuit!(integ::GeneralCircuitIntegrator)
+    if !integ.completed && integ.runtime.subtick_switching_enabled &&
+       !isempty(integ.runtime.valves) &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(integ.runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :execute_circuit_study,
+            :general_circuit_simulation,
+        )
+    end
     while !integ.completed
         _advance_single_general_circuit_step!(integ) || break
     end

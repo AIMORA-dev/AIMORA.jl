@@ -785,6 +785,25 @@ function _record_statcom_sample!(recorder, runtime, index, energy_residual_w)
     return recorder
 end
 
+function _nonlinear_step_supports_event_localized_trapezoidal(system)
+    m = which(advance_nonlinear_step!, Tuple{typeof(system),Float64,Float64})
+    kws = Base.kwarg_decl(m)
+    return (:event_localized_trapezoidal in kws) ||
+        any(k -> endswith(String(k), "..."), kws)
+end
+
+function _event_localized_trapezoidal_unavailable(
+    operation::Symbol,
+    required_capability::Symbol=:facts_lcc_hvdc_systems,
+)
+    return parentmodule(@__MODULE__).SolverUnavailableResult(
+        operation,
+        required_capability,
+        :active_backend,
+        "The active solver backend does not implement event-localized trapezoidal sub-tick stepping (event_localized_trapezoidal).",
+    )
+end
+
 function prepare_switching_detailed_statcom(
     study::FACTSLCCSystems.SwitchingDetailedSTATCOMStudy;
     periodic_operating_point::Bool=false,
@@ -798,6 +817,13 @@ function prepare_switching_detailed_statcom(
         _statcom_periodic_passive_operating_point(study)
     end
     runtime = _seed_statcom(study; passive_operating_point, subtick_pwm_enabled)
+    if subtick_pwm_enabled &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :prepare_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     periodic_operating_point &&
         _initialize_statcom_periodic_control_operating_point!(
             runtime;
@@ -1327,17 +1353,30 @@ function _statcom_network_window!(
                     current_time,
                 )
             end
-            probe = advance_nonlinear_step!(
-                probe_runtime.network,
-                segment_endpoint,
-                segment_step;
-                require_event_root_value=true,
-                directed_conduction_events=true,
-                discontinuity_treatment=:two_backward_euler_half_steps,
-                discontinuity_reason=:topology_change,
-                event_localized_trapezoidal=subtick_split,
-                defer_endpoint_gate_events=true,
-            )
+            probe = if subtick_split
+                advance_nonlinear_step!(
+                    probe_runtime.network,
+                    segment_endpoint,
+                    segment_step;
+                    require_event_root_value=true,
+                    directed_conduction_events=true,
+                    discontinuity_treatment=:two_backward_euler_half_steps,
+                    discontinuity_reason=:topology_change,
+                    event_localized_trapezoidal=true,
+                    defer_endpoint_gate_events=true,
+                )
+            else
+                advance_nonlinear_step!(
+                    probe_runtime.network,
+                    segment_endpoint,
+                    segment_step;
+                    require_event_root_value=true,
+                    directed_conduction_events=true,
+                    discontinuity_treatment=:two_backward_euler_half_steps,
+                    discontinuity_reason=:topology_change,
+                    defer_endpoint_gate_events=true,
+                )
+            end
             probe.accepted || throw(something(probe.failure))
             [branch.i_last for branch in probe_runtime.filter_branches]
         else
@@ -1373,31 +1412,50 @@ function _statcom_network_window!(
             sampled_task_scheduler_last_run_invalidated_power(integrator.scheduler) ||
             _statcom_topology_transition_counts(runtime) !=
                 previous_topology_transition_counts
-        result = advance_nonlinear_step!(
-            runtime.network,
-            segment_endpoint,
-            segment_step;
-            require_event_root_value=true,
-            directed_conduction_events=true,
-            discontinuity_treatment=topology_changed ?
-                :two_backward_euler_half_steps : :none,
-            discontinuity_reason=topology_changed ? :topology_change : :none,
-            declared_endpoint_jump=endpoint_source_changed,
-            event_localized_trapezoidal=subtick_split,
-            accepted_substep_observer=(system, time_s, substep_s,
-                companion_method, substep_index) -> _observe_statcom_substep!(
-                accounting,
-                runtime,
-                system,
-                time_s,
-                substep_s,
-                companion_method,
-                substep_index,
-            ),
-            accepted_event_observer=(_system, time_s, _events) ->
-                _rebase_statcom_balance_accounting!(accounting, runtime, time_s),
-            defer_endpoint_gate_events=true,
+        substep_obs = (system, time_s, substep_s,
+            companion_method, substep_index) -> _observe_statcom_substep!(
+            accounting,
+            runtime,
+            system,
+            time_s,
+            substep_s,
+            companion_method,
+            substep_index,
         )
+        event_obs = (_system, time_s, _events) ->
+            _rebase_statcom_balance_accounting!(accounting, runtime, time_s)
+        result = if subtick_split
+            advance_nonlinear_step!(
+                runtime.network,
+                segment_endpoint,
+                segment_step;
+                require_event_root_value=true,
+                directed_conduction_events=true,
+                discontinuity_treatment=topology_changed ?
+                    :two_backward_euler_half_steps : :none,
+                discontinuity_reason=topology_changed ? :topology_change : :none,
+                declared_endpoint_jump=endpoint_source_changed,
+                event_localized_trapezoidal=true,
+                accepted_substep_observer=substep_obs,
+                accepted_event_observer=event_obs,
+                defer_endpoint_gate_events=true,
+            )
+        else
+            advance_nonlinear_step!(
+                runtime.network,
+                segment_endpoint,
+                segment_step;
+                require_event_root_value=true,
+                directed_conduction_events=true,
+                discontinuity_treatment=topology_changed ?
+                    :two_backward_euler_half_steps : :none,
+                discontinuity_reason=topology_changed ? :topology_change : :none,
+                declared_endpoint_jump=endpoint_source_changed,
+                accepted_substep_observer=substep_obs,
+                accepted_event_observer=event_obs,
+                defer_endpoint_gate_events=true,
+            )
+        end
         result.accepted || throw(something(result.failure))
         _statcom_check_forward_conduction_chart!(
             runtime,
@@ -1571,6 +1629,13 @@ function advance_switching_detailed_statcom!(
     count <= final_step - integrator.accepted_step_index || throw(ArgumentError(
         "STATCOM advancement exceeds its configured horizon",
     ))
+    if count > 0 && integrator.runtime.subtick_pwm_enabled &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(integrator.runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :advance_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     for _ in 1:count
         _advance_switching_detailed_statcom!(integrator) || throw(ArgumentError(
             "STATCOM stopped before the requested accepted-step boundary",
@@ -1713,6 +1778,13 @@ function _switching_detailed_statcom_result(integrator)
 end
 
 function execute_switching_detailed_statcom!(integrator::STATCOMIntegrator)
+    if !integrator.completed && integrator.runtime.subtick_pwm_enabled &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(integrator.runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :execute_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     while _advance_switching_detailed_statcom!(integrator)
     end
     return _switching_detailed_statcom_result(integrator)

@@ -1110,6 +1110,13 @@ function prepare_switching_detailed_shared_dc_vsc_facts(
     subtick_pwm_enabled::Bool=false,
 )
     runtime = _seed_shared_dc_vsc_facts(study; subtick_pwm_enabled)
+    if subtick_pwm_enabled &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :prepare_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     scheduler_records = map(runtime.units) do unit
         _extended_vsc_scheduler(unit)
     end
@@ -1327,36 +1334,55 @@ function _shared_dc_vsc_facts_network_window!(integrator, start_time_s, endpoint
         topology_changed |= endpoint_source_changed ||
             (any_subtick && runtime.post_event_damping_pending)
         accounting = SharedDCVSCFACTSBalanceAccounting(runtime)
-        result = advance_nonlinear_step!(
-            runtime.network,
-            segment_endpoint,
-            segment_step;
-            require_event_root_value=true,
-            directed_conduction_events=true,
-            discontinuity_treatment=topology_changed ?
-                :two_backward_euler_half_steps : :none,
-            discontinuity_reason=topology_changed ? :topology_change : :none,
-            declared_endpoint_jump=endpoint_source_changed,
-            event_localized_trapezoidal=subtick_split,
-            accepted_substep_observer=(system, time_s, substep_s,
-                companion_method, substep_index) ->
-                _observe_shared_dc_vsc_facts_substep!(
-                    accounting,
-                    runtime,
-                    system,
-                    time_s,
-                    substep_s,
-                    companion_method,
-                    substep_index,
-                ),
-            accepted_event_observer=(_system, time_s, _events) ->
-                _rebase_shared_dc_vsc_facts_balance_accounting!(
-                    accounting,
-                    runtime,
-                    time_s,
-                ),
-            defer_endpoint_gate_events=true,
-        )
+        substep_obs = (system, time_s, substep_s,
+            companion_method, substep_index) ->
+            _observe_shared_dc_vsc_facts_substep!(
+                accounting,
+                runtime,
+                system,
+                time_s,
+                substep_s,
+                companion_method,
+                substep_index,
+            )
+        event_obs = (_system, time_s, _events) ->
+            _rebase_shared_dc_vsc_facts_balance_accounting!(
+                accounting,
+                runtime,
+                time_s,
+            )
+        result = if subtick_split
+            advance_nonlinear_step!(
+                runtime.network,
+                segment_endpoint,
+                segment_step;
+                require_event_root_value=true,
+                directed_conduction_events=true,
+                discontinuity_treatment=topology_changed ?
+                    :two_backward_euler_half_steps : :none,
+                discontinuity_reason=topology_changed ? :topology_change : :none,
+                declared_endpoint_jump=endpoint_source_changed,
+                event_localized_trapezoidal=true,
+                accepted_substep_observer=substep_obs,
+                accepted_event_observer=event_obs,
+                defer_endpoint_gate_events=true,
+            )
+        else
+            advance_nonlinear_step!(
+                runtime.network,
+                segment_endpoint,
+                segment_step;
+                require_event_root_value=true,
+                directed_conduction_events=true,
+                discontinuity_treatment=topology_changed ?
+                    :two_backward_euler_half_steps : :none,
+                discontinuity_reason=topology_changed ? :topology_change : :none,
+                declared_endpoint_jump=endpoint_source_changed,
+                accepted_substep_observer=substep_obs,
+                accepted_event_observer=event_obs,
+                defer_endpoint_gate_events=true,
+            )
+        end
         result.accepted || throw(something(result.failure))
         runtime.post_event_damping_pending =
             result.diagnostics.discontinuity_reason === :localized_event ||
@@ -1496,6 +1522,13 @@ function advance_switching_detailed_shared_dc_vsc_facts!(
     count <= final_step - integrator.accepted_step_index || throw(ArgumentError(
         "shared-DC VSC FACTS advancement exceeds its configured horizon",
     ))
+    if count > 0 && any(u -> u.subtick_pwm_enabled, integrator.runtime.units) &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(integrator.runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :advance_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     for _ in 1:count
         _advance_switching_detailed_shared_dc_vsc_facts!(integrator) ||
             throw(ArgumentError(
@@ -1672,6 +1705,13 @@ end
 function execute_switching_detailed_shared_dc_vsc_facts!(
     integrator::SharedDCVSCFACTSIntegrator,
 )
+    if !integrator.completed && any(u -> u.subtick_pwm_enabled, integrator.runtime.units) &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(integrator.runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :execute_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     while _advance_switching_detailed_shared_dc_vsc_facts!(integrator)
     end
     return _switching_detailed_shared_dc_vsc_facts_result(integrator)
