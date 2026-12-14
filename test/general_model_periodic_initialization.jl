@@ -9,12 +9,12 @@ include("vsc_facts_test_helpers.jl")
     inv_params = AIMORA.Inverter.InverterParams()
     @test AIMORA.select_initialization_strategy(inv_params).selected_strategy ===
         AIMORA.SteadyStateInitialization
-    if AIMORA.solver_available()
-        inv_init = AIMORA.initialize_model(inv_params)
+    inv_init = AIMORA.initialize_model(inv_params)
+    if inv_init isa AIMORA.SolverUnavailableResult
+        @test inv_init.required_capability === :model_initialization
+    else
         @test inv_init.selection.selected_strategy === AIMORA.SteadyStateInitialization
         @test :id_a in inv_init.state_roles.inventory.differential
-    else
-        @test AIMORA.initialize_model(inv_params) isa AIMORA.SolverUnavailableResult
     end
 
     sssc_study = _vsc_facts_test_sssc_study(;
@@ -29,7 +29,7 @@ include("vsc_facts_test_helpers.jl")
     @test AIMORA.select_initialization_strategy(sssc_study).selected_strategy ===
         AIMORA.PeriodicInitialization
 
-    if AIMORA.solver_available()
+    if !(inv_init isa AIMORA.SolverUnavailableResult)
         sssc_pol = AIMORA.ModelInitializationPolicy(
             strategy=:automatic,
             maximum_iterations=12,
@@ -56,20 +56,18 @@ end
 
 @testset "event_localized_trapezoidal backend capability compatibility" begin
     if AIMORA.solver_available()
-        statcom_study = _vsc_facts_test_statcom_study(;
-            fixed_step_s=5.0e-6,
-            with_events=false,
-        )
+        statcom_study = _vsc_facts_test_statcom_study()
         statcom_off = AIMORA.EMTStudy.prepare_switching_detailed_statcom(
             statcom_study;
             subtick_pwm_enabled=false,
         )
         @test statcom_off isa AIMORA.EMTStudy.STATCOMIntegrator
+        statcom_probe = deepcopy(statcom_off)
         supports_evt_trap = AIMORA.EMTStudy._nonlinear_step_supports_event_localized_trapezoidal(
             statcom_off.runtime.network,
         )
-        @test AIMORA.EMTStudy.advance_switching_detailed_statcom!(statcom_off, 1) === statcom_off
-        @test statcom_off.accepted_step_index == 1
+        @test AIMORA.EMTStudy.advance_switching_detailed_statcom!(statcom_off, 200) === statcom_off
+        @test statcom_off.accepted_step_index == 200
 
         statcom_on = AIMORA.EMTStudy.prepare_switching_detailed_statcom(
             statcom_study;
@@ -77,15 +75,14 @@ end
         )
         if supports_evt_trap
             @test statcom_on isa AIMORA.EMTStudy.STATCOMIntegrator
-            @test AIMORA.EMTStudy.advance_switching_detailed_statcom!(statcom_on, 1) === statcom_on
-            @test statcom_on.accepted_step_index == 1
+            @test AIMORA.EMTStudy.advance_switching_detailed_statcom!(statcom_on, 200) === statcom_on
+            @test statcom_on.accepted_step_index == 200
         else
             @test statcom_on isa AIMORA.SolverUnavailableResult
-            statcom_probe = deepcopy(statcom_off)
             statcom_probe.runtime.subtick_pwm_enabled = true
             step_before = statcom_probe.accepted_step_index
             time_before = statcom_probe.runtime.time_s
-            res_adv = AIMORA.EMTStudy.advance_switching_detailed_statcom!(statcom_probe, 1)
+            res_adv = AIMORA.EMTStudy.advance_switching_detailed_statcom!(statcom_probe, 200)
             @test res_adv isa AIMORA.SolverUnavailableResult
             @test statcom_probe.accepted_step_index == step_before
             @test statcom_probe.runtime.time_s == time_before

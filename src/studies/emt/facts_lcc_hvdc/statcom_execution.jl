@@ -786,10 +786,19 @@ function _record_statcom_sample!(recorder, runtime, index, energy_residual_w)
 end
 
 function _nonlinear_step_supports_event_localized_trapezoidal(system)
-    m = which(advance_nonlinear_step!, Tuple{typeof(system),Float64,Float64})
-    kws = Base.kwarg_decl(m)
-    return (:event_localized_trapezoidal in kws) ||
-        any(k -> endswith(String(k), "..."), kws)
+    nn_mod = parentmodule(typeof(system))
+    if isdefined(nn_mod, :_advance_nonlinear_step!)
+        target_fn = getfield(nn_mod, :_advance_nonlinear_step!)
+        if hasmethod(target_fn, Tuple{typeof(system),Float64,Float64})
+            m = which(target_fn, Tuple{typeof(system),Float64,Float64})
+            return :event_localized_trapezoidal in Base.kwarg_decl(m)
+        end
+    end
+    if hasmethod(advance_nonlinear_step!, Tuple{typeof(system),Float64,Float64})
+        m = which(advance_nonlinear_step!, Tuple{typeof(system),Float64,Float64})
+        return :event_localized_trapezoidal in Base.kwarg_decl(m)
+    end
+    return false
 end
 
 function _event_localized_trapezoidal_unavailable(
