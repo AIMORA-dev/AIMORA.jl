@@ -424,24 +424,29 @@ function _vsc_affine_trig(f,v)
     return _vsc_affine_bounds(prevfloat(value)-radius,nextfloat(value)+radius)
 end
 
-const _VSC_ZERO_IV_CACHE = Dict{Clong, _VSCAffineInterval}()
-
 @inline function _vsc_zero_iv(prec::Clong)
-    z = get(_VSC_ZERO_IV_CACHE, prec, nothing)
-    if z === nothing
-        b = _vsc_bf_new(prec)
-        _vsc_mpfr_set_si!(b, Clong(0), _VSC_MPFR_RN)
-        z = _VSCAffineInterval(b, b)
-        _VSC_ZERO_IV_CACHE[prec] = z
-    end
-    return z
+    lo = _vsc_bf_new(prec)
+    hi = _vsc_bf_new(prec)
+    _vsc_mpfr_set_si!(lo, Clong(0), _VSC_MPFR_RN)
+    _vsc_mpfr_set_si!(hi, Clong(0), _VSC_MPFR_RN)
+    return _VSCAffineInterval(lo, hi)
 end
 
 function _vsc_affine_matvec(a::AbstractMatrix{_VSCAffineInterval}, x::AbstractVector{_VSCAffineInterval})
+    Base.require_one_based_indexing(a, x)
     m, n = size(a)
-    prec = (m > 0 && n > 0) ? max(a[1, 1].lo.prec, x[1].lo.prec) : Clong(precision(BigFloat))
-    z0 = _vsc_zero_iv(prec)
-    out = fill(z0, m)
+    n == length(x) || throw(DimensionMismatch("matrix column count ($n) must match vector length ($(length(x)))"))
+    prec = Clong(0)
+    @inbounds for v in a
+        p = max(v.lo.prec, v.hi.prec)
+        p > prec && (prec = p)
+    end
+    @inbounds for v in x
+        p = max(v.lo.prec, v.hi.prec)
+        p > prec && (prec = p)
+    end
+    prec == 0 && (prec = Clong(precision(BigFloat)))
+    out = Vector{_VSCAffineInterval}(undef, m)
     col_lo = Vector{BigFloat}(undef, m)
     col_hi = Vector{BigFloat}(undef, m)
     touched = falses(m)
@@ -464,21 +469,32 @@ function _vsc_affine_matvec(a::AbstractMatrix{_VSCAffineInterval}, x::AbstractVe
         end
     end
     @inbounds for i in 1:m
-        touched[i] && (out[i] = _VSCAffineInterval(col_lo[i], col_hi[i]))
+        out[i] = touched[i] ? _VSCAffineInterval(col_lo[i], col_hi[i]) : _vsc_zero_iv(prec)
     end
     return out
 end
 
 function _vsc_affine_matvec(a, x)
+    size(a, 2) == length(x) || throw(DimensionMismatch("matrix column count ($(size(a, 2))) must match vector length ($(length(x)))"))
     return [sum(a[i,j]*x[j] for j in axes(a,2)) for i in axes(a,1)]
 end
 
 function _vsc_affine_matmul(a::AbstractMatrix{_VSCAffineInterval}, b::AbstractMatrix{_VSCAffineInterval})
+    Base.require_one_based_indexing(a, b)
     m, p = size(a)
-    _, q = size(b)
-    prec = (m > 0 && p > 0 && q > 0) ? max(a[1, 1].lo.prec, b[1, 1].lo.prec) : Clong(precision(BigFloat))
-    z0 = _vsc_zero_iv(prec)
-    out = fill(z0, m, q)
+    pb, q = size(b)
+    p == pb || throw(DimensionMismatch("left matrix column count ($p) must match right matrix row count ($pb)"))
+    prec = Clong(0)
+    @inbounds for v in a
+        pv = max(v.lo.prec, v.hi.prec)
+        pv > prec && (prec = pv)
+    end
+    @inbounds for v in b
+        pv = max(v.lo.prec, v.hi.prec)
+        pv > prec && (prec = pv)
+    end
+    prec == 0 && (prec = Clong(precision(BigFloat)))
+    out = Matrix{_VSCAffineInterval}(undef, m, q)
     # Precompute sparse columns of `a` once so the inner loop visits only nonzeros.
     a_nz_rows = Vector{Vector{Int}}(undef, p)
     @inbounds for k in 1:p
@@ -512,22 +528,40 @@ function _vsc_affine_matmul(a::AbstractMatrix{_VSCAffineInterval}, b::AbstractMa
             end
         end
         for i in 1:m
-            touched[i] && (out[i, j] = _VSCAffineInterval(col_lo[i], col_hi[i]))
+            out[i, j] = touched[i] ? _VSCAffineInterval(col_lo[i], col_hi[i]) : _vsc_zero_iv(prec)
         end
     end
     return out
 end
 
 function _vsc_affine_matmul(a, b)
+    size(a, 2) == size(b, 1) || throw(DimensionMismatch("left matrix column count ($(size(a, 2))) must match right matrix row count ($(size(b, 1)))"))
     return [sum(a[i,k]*b[k,j] for k in axes(a,2)) for i in axes(a,1),j in axes(b,2)]
 end
 
 # Sparse in-place linear combination of polynomial coefficient vectors: sum_i row[i] * poly[i].
 function _vsc_affine_lincomb_poly(row::AbstractVector{_VSCAffineInterval},
                                   polynomial::AbstractVector{<:AbstractVector{_VSCAffineInterval}})
+    Base.require_one_based_indexing(row, polynomial)
     n = length(row)
+    n == length(polynomial) || throw(DimensionMismatch("row length ($n) must match polynomial vector length ($(length(polynomial)))"))
+    n > 0 || throw(DimensionMismatch("polynomial linear combination requires at least one term"))
+    Base.require_one_based_indexing(polynomial[1])
     deg1 = length(polynomial[1])
-    prec = polynomial[1][1].lo.prec
+    deg1 > 0 || throw(DimensionMismatch("polynomial coefficient vectors must be non-empty"))
+    prec = Clong(0)
+    @inbounds for i in 1:n
+        pi = polynomial[i]
+        Base.require_one_based_indexing(pi)
+        length(pi) == deg1 || throw(DimensionMismatch("polynomial[$i] length ($(length(pi))) must match $deg1"))
+        pr = max(row[i].lo.prec, row[i].hi.prec)
+        pr > prec && (prec = pr)
+        for q in 1:deg1
+            pq = max(pi[q].lo.prec, pi[q].hi.prec)
+            pq > prec && (prec = pq)
+        end
+    end
+    prec == 0 && (prec = Clong(precision(BigFloat)))
     out_lo = Vector{BigFloat}(undef, deg1)
     out_hi = Vector{BigFloat}(undef, deg1)
     @inbounds for q in 1:deg1
@@ -579,32 +613,64 @@ function _vsc_affine_exponential(generator,h)
     return result
 end
 
+const _VSC_BERNSTEIN_CACHE_LOCK = ReentrantLock()
 const _VSC_BERNSTEIN_TABLE_CACHE = Dict{Tuple{Clong,Int}, Tuple{Matrix{BigFloat}, Matrix{BigFloat}}}()
+const _VSC_BERNSTEIN_CACHE_MAX_ENTRIES = 256
+
+function _vsc_build_bernstein_weights(prec::Clong, n::Int)
+    w_lo = Matrix{BigFloat}(undef, n + 1, n + 1)
+    w_hi = Matrix{BigFloat}(undef, n + 1, n + 1)
+    num = _vsc_bf_new(prec)
+    den = _vsc_bf_new(prec)
+    for j in 0:n, k in 0:j
+        _vsc_mpfr_set_si!(num, Clong(binomial(j, k)), _VSC_MPFR_RN)
+        _vsc_mpfr_set_si!(den, Clong(binomial(n, k)), _VSC_MPFR_RN)
+        lo = _vsc_bf_new(prec)
+        hi = _vsc_bf_new(prec)
+        _vsc_mpfr_div!(lo, num, den, _VSC_MPFR_DN)
+        _vsc_mpfr_div!(hi, num, den, _VSC_MPFR_UP)
+        w_lo[j + 1, k + 1] = lo
+        w_hi[j + 1, k + 1] = hi
+    end
+    return (w_lo, w_hi)
+end
 
 function _vsc_bernstein_weights(prec::Clong, n::Int)
-    return get!(_VSC_BERNSTEIN_TABLE_CACHE, (prec, n)) do
-        w_lo = Matrix{BigFloat}(undef, n + 1, n + 1)
-        w_hi = Matrix{BigFloat}(undef, n + 1, n + 1)
-        num = _vsc_bf_new(prec)
-        den = _vsc_bf_new(prec)
-        for j in 0:n, k in 0:j
-            _vsc_mpfr_set_si!(num, Clong(binomial(j, k)), _VSC_MPFR_RN)
-            _vsc_mpfr_set_si!(den, Clong(binomial(n, k)), _VSC_MPFR_RN)
-            lo = _vsc_bf_new(prec)
-            hi = _vsc_bf_new(prec)
-            _vsc_mpfr_div!(lo, num, den, _VSC_MPFR_DN)
-            _vsc_mpfr_div!(hi, num, den, _VSC_MPFR_UP)
-            w_lo[j + 1, k + 1] = lo
-            w_hi[j + 1, k + 1] = hi
+    key = (prec, n)
+    cached = lock(_VSC_BERNSTEIN_CACHE_LOCK) do
+        get(_VSC_BERNSTEIN_TABLE_CACHE, key, nothing)
+    end
+    cached !== nothing && return cached
+    table = _vsc_build_bernstein_weights(prec, n)
+    return lock(_VSC_BERNSTEIN_CACHE_LOCK) do
+        existing = get(_VSC_BERNSTEIN_TABLE_CACHE, key, nothing)
+        if existing !== nothing
+            return existing
         end
-        (w_lo, w_hi)
+        length(_VSC_BERNSTEIN_TABLE_CACHE) >= _VSC_BERNSTEIN_CACHE_MAX_ENTRIES &&
+            empty!(_VSC_BERNSTEIN_TABLE_CACHE)
+        _VSC_BERNSTEIN_TABLE_CACHE[key] = table
+        return table
     end
 end
 
 function _vsc_affine_bernstein_range(poly::AbstractVector{_VSCAffineInterval})
+    Base.require_one_based_indexing(poly)
+    isempty(poly) && throw(ArgumentError("polynomial must be non-empty"))
     n = length(poly) - 1
-    n == 0 && return poly[1]
-    prec = poly[1].lo.prec
+    prec = Clong(0)
+    @inbounds for pk in poly
+        p = max(pk.lo.prec, pk.hi.prec)
+        p > prec && (prec = p)
+    end
+    prec == 0 && (prec = Clong(precision(BigFloat)))
+    if n == 0
+        res_lo = _vsc_bf_new(prec)
+        res_hi = _vsc_bf_new(prec)
+        _vsc_mpfr_set!(res_lo, poly[1].lo, _VSC_MPFR_DN)
+        _vsc_mpfr_set!(res_hi, poly[1].hi, _VSC_MPFR_UP)
+        return _VSCAffineInterval(res_lo, res_hi)
+    end
     if n <= 48
         w_lo, w_hi = _vsc_bernstein_weights(prec, n)
         res_lo = _vsc_bf_new(prec)
