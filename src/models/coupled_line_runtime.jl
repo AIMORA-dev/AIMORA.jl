@@ -959,10 +959,19 @@ function _accept_coupled_line_runtime_step!(state, terminal_voltage_v, step)
         state.accepted_substep_count += 1
         state.accepted_substep_duration_s += duration
     end
-    state.accepted_time_s = state.accepted_step_count *
-        preparation.settings.timestep_s + state.accepted_substep_duration_s
+    state.accepted_time_s = _coupled_line_runtime_clock(
+        state.accepted_step_count, preparation.settings.timestep_s, state.accepted_substep_duration_s,
+    )
     _runtime_history_output!(state)
     return state
+end
+
+_coupled_line_runtime_clock(steps::Int, timestep_s::Float64, duration_s::Float64) =
+    steps * timestep_s + duration_s
+
+function _coupled_line_substep_clock_valid(substeps::Int, duration_s::Float64, timestep_s::Float64)
+    substeps >= 0 && isfinite(duration_s) || return false
+    return substeps == 0 ? iszero(duration_s) : 0.0 < duration_s <= substeps * timestep_s
 end
 
 struct CoupledLineRuntimeSnapshot
@@ -1227,14 +1236,12 @@ function restore_coupled_line_runtime_snapshot!(
         throw(ArgumentError("coupled line runtime snapshot step count is negative"))
     substeps = snapshot.accepted_substep_count
     duration = snapshot.accepted_substep_duration_s
-    substeps >= 0 && isfinite(duration) && duration >= 0.0 ||
+    timestep_s = state.preparation.settings.timestep_s
+    _coupled_line_substep_clock_valid(substeps, duration, timestep_s) ||
         throw(ArgumentError("coupled line runtime snapshot substep history is invalid"))
-    (substeps == 0 ? duration == 0.0 && snapshot.schema_version == 1 :
-        0.0 < duration <= substeps * state.preparation.settings.timestep_s &&
-            snapshot.schema_version == 2) ||
+    snapshot.schema_version == (substeps == 0 ? 1 : 2) ||
         throw(ArgumentError("coupled line runtime snapshot substep clock disagrees"))
-    expected_time = snapshot.accepted_step_count *
-        state.preparation.settings.timestep_s + duration
+    expected_time = _coupled_line_runtime_clock(snapshot.accepted_step_count, timestep_s, duration)
     abs(snapshot.accepted_time_s - expected_time) <=
         64.0 * eps(Float64) * max(abs(expected_time), 1.0) ||
         throw(ArgumentError("coupled line runtime snapshot time and step count disagree"))

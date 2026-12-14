@@ -184,12 +184,14 @@ function stamp!(
     right_hand_side::AbstractVector{Float64},
     line::CoupledFrequencyDependentLine,
     _time_s::Float64,
-    timestep_s::Float64,
+    timestep_s::Float64;
+    allow_event_substep::Bool=false,
 )
+    allow_event_substep || _coupled_line_runtime_timestep_matches(line, timestep_s)
     nominal = line.runtime_state.preparation.settings.timestep_s
     isfinite(timestep_s) && timestep_s > 0.0 ||
         throw(ArgumentError("coupled line timestep must be finite and positive"))
-    if abs(timestep_s - nominal) > 64.0 * eps(Float64) * max(abs(timestep_s), nominal)
+    if allow_event_substep && abs(timestep_s - nominal) > 64.0 * eps(Float64) * max(abs(timestep_s), nominal)
         step = coupled_line_runtime_step(line.runtime_state.preparation, timestep_s)
         return _stamp_coupled_line_runtime_step!(admittance, right_hand_side, line, step)
     end
@@ -213,6 +215,17 @@ function stamp!(
         )
     end
     return nothing
+end
+
+function stamp!(
+    admittance::AbstractMatrix{Float64},
+    rhs::AbstractVector{Float64},
+    line::CoupledFrequencyDependentLine,
+    time_s::Float64,
+    timestep_s::Float64,
+    ::Val{Branches.TrapezoidalCompanion},
+)
+    return stamp!(admittance, rhs, line, time_s, timestep_s; allow_event_substep=true)
 end
 
 function stamp!(
@@ -267,12 +280,14 @@ end
 function update!(
     line::CoupledFrequencyDependentLine,
     voltage::AbstractVector{Float64},
-    timestep_s::Float64,
+    timestep_s::Float64;
+    allow_event_substep::Bool=false,
 )
+    allow_event_substep || _coupled_line_runtime_timestep_matches(line, timestep_s)
     nominal = line.runtime_state.preparation.settings.timestep_s
     isfinite(timestep_s) && timestep_s > 0.0 ||
         throw(ArgumentError("coupled line timestep must be finite and positive"))
-    if abs(timestep_s - nominal) > 64.0 * eps(Float64) * max(abs(timestep_s), nominal)
+    if allow_event_substep && abs(timestep_s - nominal) > 64.0 * eps(Float64) * max(abs(timestep_s), nominal)
         step = coupled_line_runtime_step(line.runtime_state.preparation, timestep_s)
         return _update_coupled_line_runtime_step!(line, voltage, step)
     end
@@ -282,6 +297,15 @@ function update!(
     end
     accept_coupled_line_runtime_step!(line.runtime_state, line.voltage_workspace_v)
     return nothing
+end
+
+function update!(
+    line::CoupledFrequencyDependentLine,
+    voltage::AbstractVector{Float64},
+    timestep_s::Float64,
+    ::Val{Branches.TrapezoidalCompanion},
+)
+    return update!(line, voltage, timestep_s; allow_event_substep=true)
 end
 
 function update!(

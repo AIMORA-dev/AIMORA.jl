@@ -155,6 +155,8 @@ function analytic_source_value(source_type::Integer, crest::Real, time1::Real,
                                t::Real)::Float64
     row_type = Int(source_type)
     start_time = Float64(tstart)
+    # OVER15 resets the transient cosine origin after phasor initialization.
+    row_type == 14 && (start_time = max(start_time, 0.0))
     stop_time = Float64(tstop)
     current_time = Float64(t)
     if current_time < start_time || current_time >= stop_time

@@ -91,11 +91,97 @@ function _connected_nodal_component_nodes(
     return findall(included)
 end
 
+# The automatic BPA shaft calibration observes the reaction at the prescribed
+# speed in two phasor trials (OVER5 and OVER8), before the inertia is seeded.
+# Retain the OVER11 real reaction order for this historical replay.
+function _bpa_type4_shaft_drive_crest(
+    parsed::DeckParser.DeckParseResult,
+    machine_index::Int,
+    mechanical::Int,
+    drive::Int,
+    speed::Float64,
+    generated_torque::Float64,
+)
+    card = _deck_universal_machine_definition(parsed, machine_index, 4)
+    distribution = DeckParser.fixed_float_value(DeckParser.fixed_image(card.raw_text), 41, 54)
+    (distribution === nothing || iszero(distribution)) ||
+        throw(ArgumentError("BPA Type 4 calibration requires a single undistributed shaft drive"))
+
+    branches = DeckParser.deck_over2_branch_rows(parsed)
+    is_incident(row, node) = row.from_node_value == node || row.to_node_value == node
+    other_end(row, node) = row.from_node_value == node ? row.to_node_value : row.from_node_value
+    shaft_branches = filter(row -> is_incident(row, mechanical), branches)
+    drive_branches = filter(row -> is_incident(row, drive), branches)
+    lead = filter(row -> row.branch_kind === :conductance && is_incident(row, drive), shaft_branches)
+    load = filter(row -> row.branch_kind === :conductance &&
+                        other_end(row, mechanical) ∉ (0, drive), shaft_branches)
+    inertia = filter(row -> row.branch_kind === :capacitor &&
+                           other_end(row, mechanical) == 0, shaft_branches)
+    length(shaft_branches) == 3 && length(drive_branches) == 1 &&
+        length(lead) == length(load) == length(inertia) == 1 ||
+        throw(ArgumentError("BPA Type 4 calibration requires a resistive drive lead and shaft load with grounded inertia"))
+
+    junction = other_end(only(load), mechanical)
+    load_branches = filter(row -> is_incident(row, junction), branches)
+    return_path = filter(row -> row.branch_kind === :conductance &&
+                               other_end(row, junction) == 0, load_branches)
+    length(load_branches) == 2 && length(return_path) == 1 ||
+        throw(ArgumentError("BPA Type 4 calibration requires a two-resistor shaft load"))
+    shaft_nodes = (mechanical, drive, junction)
+    sources = count(row -> abs(row.node_value) in shaft_nodes,
+                    DeckParser.deck_over5a_source_rows(parsed))
+    sources == 1 || throw(ArgumentError("BPA Type 4 calibration requires exactly one shaft source"))
+    any(DeckParser.deck_over5_switch_rows(parsed)) do row
+        row.from_node_value in shaft_nodes || row.to_node_value in shaft_nodes
+    end && throw(ArgumentError("BPA Type 4 calibration does not support switched shaft branches"))
+
+    speed_links = filter(row -> row.machine_index == machine_index,
+                         DeckParser.deck_universal_machine_speed_capacitor_rows(parsed))
+    length(speed_links) == 1 && only(speed_links).mass_node_value == mechanical &&
+        only(speed_links).resistance > 0 && iszero(only(speed_links).capacitance) ||
+        throw(ArgumentError("BPA Type 4 calibration requires its temporary resistive speed link"))
+
+    # OVER11 forms the real admittance of a purely resistive branch as R/R².
+    conductance(resistance) = resistance / (resistance * resistance)
+    drive_g = conductance(only(lead).raw_resistance)
+    load_g = conductance(only(load).raw_resistance)
+    return_g = conductance(only(return_path).raw_resistance)
+    speed_g = conductance(only(speed_links).resistance)
+    all(g -> isfinite(g) && g > 0, (drive_g, load_g, return_g, speed_g)) ||
+        throw(ArgumentError("BPA Type 4 calibration requires finite positive shaft conductances"))
+
+    junction_voltage = (load_g * speed) / (load_g + return_g)
+    diagonal_g = (load_g + drive_g) + speed_g
+    function torque_trial(crest)
+        drive_voltage = speed + crest / drive_g
+        reaction = -drive_g * drive_voltage - speed_g * speed
+        reaction -= load_g * junction_voltage
+        return -(reaction + diagonal_g * speed)
+    end
+    trial_crest = 1000.0 # OVER5 automatic mechanical slack source with blank distribution.
+    unloaded_torque = torque_trial(0.0)
+    transfer = torque_trial(trial_crest) - unloaded_torque
+    isfinite(transfer) && !iszero(transfer) ||
+        throw(ArgumentError("BPA Type 4 calibration requires a nonzero shaft drive transfer"))
+    return ((generated_torque - unloaded_torque) / transfer) * trial_crest
+end
+
+"""
+    run_deck_universal_machine_horizon(parsed; initialization_profile=:physical, ...)
+
+Run a fixed-step deck horizon with the physical machine initializer. Select
+`:bpa_type4` to replay the historical automatic Type 4 initializer for a
+single machine with three prescribed stator voltages, one prestarted torque
+source, a resistive drive lead and a two-resistor shaft load with grounded
+inertia. The profile uses the two phasor trial reactions to set the drive
+crest and advances the same transient equations as the physical profile.
+"""
 function run_deck_universal_machine_horizon(
     parsed::DeckParser.DeckParseResult;
     machine_index::Int=1,
     time_step_s::Real=deck_fixed_step_horizon(parsed).dt_s,
     dynamic_step_count::Int=deck_fixed_step_horizon(parsed).step_count,
+    initialization_profile::Symbol=:physical,
 )
     DeckParser.assert_deck_valid!(parsed)
     horizon = deck_fixed_step_horizon(parsed)
@@ -112,6 +198,20 @@ function run_deck_universal_machine_horizon(
     predicted_current_coupling =
         machine_section.terminal_coupling == :predicted_current
     card1 = _deck_universal_machine_definition(parsed, machine_index, 1)
+    initialization_profile in (:physical, :bpa_type4) ||
+        throw(ArgumentError("unsupported machine initialization profile: $initialization_profile"))
+    historical_type4 = initialization_profile === :bpa_type4
+    if historical_type4
+        drive = network_nodes.drive_source
+        card1.machine_type == 4 && machine_section.initialization_mode === :automatic &&
+            length(DeckParser.deck_universal_machine_node_summary_rows(parsed)) == 1 &&
+            drive.iform == 14 && drive.layout_kind === :fixed_field && drive.node_value < 0 &&
+            iszero(drive.time1) && drive.tstart < 0 && drive.tstop >= horizon.step_count * dt_s ||
+            throw(ArgumentError("BPA Type 4 calibration requires one automatic Type 4 with a prestarted zero-phase shaft drive"))
+        partition = DeckParser.deck_steady_state_frequency_partition(parsed)
+        isempty(_deck_type4_prescribed_stator_rows(parsed, machine_index, partition)) &&
+            throw(ArgumentError("BPA Type 4 calibration requires three prescribed Type 14 stator sources"))
+    end
     has_fixed_source = !isempty(DeckParser.deck_fixed_source_constraint_rows(parsed))
     additional_wound_field_coils =
         card1.machine_type in (1, 2) && _deck_coupled_dq_coil_count(card1) > 5
@@ -144,7 +244,9 @@ function run_deck_universal_machine_horizon(
         single_phase_initialization !== nothing ?
         single_phase_initialization.steady_state :
         fixed_source_synchronous_steady_state === nothing ?
-        deck_steady_state_voltage_phasors(parsed) :
+        deck_steady_state_voltage_phasors(
+            parsed; type4_machine_index=historical_type4 ? machine_index : nothing,
+        ) :
         fixed_source_synchronous_steady_state
     state = automatic_direct_machine_initialization !== nothing ?
         automatic_direct_machine_initialization.state :
@@ -505,6 +607,12 @@ function run_deck_universal_machine_horizon(
     drive_position = length(calibration_nodes)
     initialized_drive_crest = if manually_initialized_machine
         network_nodes.drive_source.crest
+    elseif historical_type4
+        _bpa_type4_shaft_drive_crest(
+            parsed, machine_index, network_nodes.mechanical, network_nodes.drive,
+            state.mechanical_speed_rad_s / speed_rad_s_per_network_unit,
+            initial_result.generated_torque * torque_network_units_per_Nm,
+        )
     else
         calibration = solve_step_with_compensated_current_injections!(
             deepcopy(context.system),

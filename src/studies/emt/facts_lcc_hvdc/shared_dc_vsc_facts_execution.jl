@@ -601,6 +601,7 @@ function _seed_shared_dc_vsc_facts(study; subtick_pwm_enabled::Bool=false)
             dc_positive_node,
             dc_negative_node,
         )
+        turn_off_model = Nonlinear.exponential_turn_off_tail_superposition(definition.detailed_semiconductor.provenance)
         controlled = ntuple(6) do index
             _switching_detailed_converter_controlled_valve(
                 definition.detailed_semiconductor,
@@ -609,7 +610,8 @@ function _seed_shared_dc_vsc_facts(study; subtick_pwm_enabled::Bool=false)
                 study.start_time_s,
                 parameters.commutation_dead_time_s,
                 false,
-                false,
+                false;
+                declared_model=turn_off_model,
             )
         end
         diodes = ntuple(6) do index
@@ -1329,6 +1331,8 @@ function _shared_dc_vsc_facts_network_window!(integrator, start_time_s, endpoint
             runtime.network,
             segment_endpoint,
             segment_step;
+            require_event_root_value=true,
+            directed_conduction_events=true,
             discontinuity_treatment=topology_changed ?
                 :two_backward_euler_half_steps : :none,
             discontinuity_reason=topology_changed ? :topology_change : :none,

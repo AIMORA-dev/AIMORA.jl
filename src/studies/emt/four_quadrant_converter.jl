@@ -132,7 +132,8 @@ function _switching_detailed_converter_controlled_valve(
     start_time_s,
     dead_time_s,
     initially_commanded,
-    initially_closed,
+    initially_closed;
+    declared_model=nothing,
 )
     device = Nonlinear.IGBTSwitch(
         position.from_node,
@@ -148,7 +149,7 @@ function _switching_detailed_converter_controlled_valve(
             parameters.snubber_resistance_ohm,
             parameters.snubber_capacitance_f,
         ),
-        extended_fidelity=_detailed_chopper_controlled_fidelity(parameters),
+        extended_fidelity=_detailed_chopper_controlled_fidelity(parameters; declared_model),
         initially_closed,
     )
     if initially_commanded != initially_closed

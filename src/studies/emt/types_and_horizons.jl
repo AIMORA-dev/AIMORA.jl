@@ -2206,6 +2206,42 @@ function _state_with_induction_machine_axis_fluxes!(
     return state
 end
 
+function _deck_type4_prescribed_stator_rows(
+    parsed::DeckParser.DeckParseResult,
+    machine_index::Int,
+    partition::DeckParser.DeckSteadyStateFrequencyPartition,
+)
+    ports = [row.terminal_node_value
+             for row in DeckParser.deck_universal_machine_terminal_rows(parsed)
+             if row.machine_index == machine_index && row.terminal_index in 1:3]
+    length(ports) == 3 && allunique(ports) && all(>(0), ports) || return Int[]
+    # The generated machine leakage ports are outside the deck's frequency
+    # edge list. Resolve each through its owned branch to the physical network.
+    branches = [row for row in DeckParser.deck_universal_machine_generated_branch_rows(parsed)
+                if row.machine_index == machine_index && row.from_node_value in ports]
+    length(branches) == 3 && allunique(row.from_node_value for row in branches) ||
+        return Int[]
+    network_ports = [Int(row.to_node_value) for row in branches]
+    allunique(network_ports) && all(>(0), network_ports) || return Int[]
+    source_indices = unique(partition.node_source_row_indices[network_ports])
+    length(source_indices) == 3 && all(>(0), source_indices) || return Int[]
+    rows = DeckParser.deck_over5a_source_rows(parsed)
+    for index in source_indices
+        index in partition.active_source_row_indices || return Int[]
+        row = rows[index]
+        row.iform == 14 && row.node_value > 0 && row.tstart < 0 &&
+            row.layout_kind === :fixed_field || return Int[]
+        count(source -> source.node_value == row.node_value, rows) == 1 || return Int[]
+        owner = findfirst(==(row.name), parsed.element_names)
+        owner === nothing && return Int[]
+        element = parsed.elements[owner]
+        element isa TheveninSource && element.node == row.node_value &&
+            element.g == DeckParser.BPA_FIXED_SOURCE_CONDUCTANCE &&
+            parsed.element_line_numbers[owner] == row.line_no || return Int[]
+    end
+    return source_indices
+end
+
 function deck_coupled_dq_machine_initial_state(
     parsed::DeckParser.DeckParseResult;
     machine_index::Int=1,

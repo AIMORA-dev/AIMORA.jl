@@ -1403,10 +1403,18 @@ function _advance_single_general_circuit_step!(integ::GeneralCircuitIntegrator)
             use_bdf1 = (study.integration_method === :backward_euler) ||
                 (study.integration_method === :event_localized_trapezoidal_with_bdf1_damping && force_damping)
             subtick_split = rt.subtick_switching_enabled && (h_sub < dt - 1.0e-12)
+            use_directed_conduction = any(
+                v -> (v isa Nonlinear.DiodeValveSwitch ||
+                      v isa Nonlinear.ThyristorValveSwitch ||
+                      (v isa Nonlinear.IGBTSwitch && v.antiparallel_diode === nothing)),
+                rt.valves,
+            )
             nl_res = advance_nonlinear_step!(
                 rt.network,
                 t_sub_end,
                 h_sub;
+                require_event_root_value=use_directed_conduction,
+                directed_conduction_events=use_directed_conduction,
                 discontinuity_treatment=use_bdf1 ? :two_backward_euler_half_steps : :none,
                 discontinuity_reason=use_bdf1 ? :topology_change : :none,
                 event_localized_trapezoidal=subtick_split,

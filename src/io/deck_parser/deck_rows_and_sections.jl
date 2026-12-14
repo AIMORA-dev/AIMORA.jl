@@ -2248,6 +2248,25 @@ function _deck_over5a_source_execution_iform_values(
         row.node_value for row in rows
         if row.node_value > 0 && row.iform == 14 && row.layout_kind == :fixed_field
     )
+    standalone_analytic_voltage_nodes = Set{Int}()
+    if !type18
+        unsupported_voltage_nodes = Set{Int}()
+        previous_iform = 0
+        for row in rows
+            node = row.node_value
+            if node > 0
+                standalone_analytic = row.layout_kind in (:fixed_field, :free_field) &&
+                    row.iform in BPA_FIXED_ANALYTIC_SOURCE_TYPES && !(previous_iform in (16, 17))
+                if standalone_analytic
+                    push!(standalone_analytic_voltage_nodes, node)
+                else
+                    push!(unsupported_voltage_nodes, node)
+                end
+            end
+            previous_iform = row.iform
+        end
+        setdiff!(standalone_analytic_voltage_nodes, unsupported_voltage_nodes)
+    end
     voltage_nodes = Set{Int}()
     return map(rows) do row
         node = row.node_value
@@ -2259,8 +2278,9 @@ function _deck_over5a_source_execution_iform_values(
         additive_form_supported = if type18
             row.iform in BPA_FIXED_ANALYTIC_SOURCE_TYPES
         else
-            node in type14_voltage_nodes && row.layout_kind == :fixed_field &&
-                row.iform in (11, 14)
+            node in standalone_analytic_voltage_nodes ||
+                (node in type14_voltage_nodes && row.layout_kind == :fixed_field &&
+                 row.iform in (11, 12, 13, 14))
         end
         return repeats_voltage_node && additive_form_supported ? -row.iform : row.iform
     end
@@ -2271,6 +2291,17 @@ function deck_over5a_source_update_inputs(
     for_execution::Bool = false,
 )
     rows = deck_over5a_source_rows(result)
+    tstart_values = [row.tstart for row in rows]
+    if for_execution
+        for (index, row) in enumerate(rows)
+            # OVER15 resets Type 14 clocks after the phasor pass. The
+            # Type 16 successor slot holds a recurrence operand instead.
+            controlled_successor = index > 1 && rows[index - 1].iform == 16
+            if abs(row.iform) == 14 && !controlled_successor
+                tstart_values[index] = max(row.tstart, 0.0)
+            end
+        end
+    end
     return DeckOVER5ASourceUpdateInputs(
         [row.name for row in rows],
         [row.node for row in rows],
@@ -2278,7 +2309,7 @@ function deck_over5a_source_update_inputs(
         _deck_over5a_source_execution_iform_values(rows; compose_standalone_type14 = for_execution),
         [row.line_no for row in rows],
         [row.layout_kind for row in rows],
-        [row.tstart for row in rows],
+        tstart_values,
         [row.tstop for row in rows],
         deck_over5a_source_crest_values(rows),
         [row.time1 for row in rows],

@@ -1082,6 +1082,11 @@ const _POWER_SEMICONDUCTOR_RECOVERY_ZERO_EVENT = NonlinearDeviceEventSurface(
     candidate_time=power_semiconductor_recovery_zero_time,
 )
 
+NonlinearNetwork.nonlinear_device_event_requires_value_tolerance(
+    surface::NonlinearDeviceEventSurface,
+    ::PowerSemiconductorSwitch,
+) = surface === _POWER_SEMICONDUCTOR_RECOVERY_ZERO_EVENT
+
 function NonlinearNetwork.nonlinear_device_event_value_tolerance(
     surface::NonlinearDeviceEventSurface,
     device::PowerSemiconductorSwitch,
@@ -1137,15 +1142,20 @@ const _POWER_SEMICONDUCTOR_TAIL_CUTOFF_EVENT = NonlinearDeviceEventSurface(
     scheduled_only=true,
 )
 
-function nonlinear_device_event_surfaces(device::PowerSemiconductorSwitch)
+nonlinear_device_event_surfaces(device::PowerSemiconductorSwitch) =
+    nonlinear_device_event_surfaces(device, Val(false))
+
+function nonlinear_device_event_surfaces(
+    device::PowerSemiconductorSwitch, ::Val{directed_conduction},
+) where {directed_conduction}
     fidelity = device.extended_fidelity
     fidelity === nothing && return ()
     gate_event = power_semiconductor_gate_transition_time(device) === nothing ? () :
         (_POWER_SEMICONDUCTOR_GATE_TRANSITION_EVENT,)
-    extinction_event = device.event_localization_enabled && device.closed &&
+    extinction_event = directed_conduction && device.event_localization_enabled && device.closed &&
         !(device isa PowerSemiconductorSwitch{MetalOxideSemiconductorFieldEffectTransistorJunction}) ?
         (_POWER_SEMICONDUCTOR_FORWARD_EXTINCTION_EVENT,) : ()
-    turn_on_event = device.event_localization_enabled && !device.closed &&
+    turn_on_event = directed_conduction && device.event_localization_enabled && !device.closed &&
         power_semiconductor_forward_turn_on_residual(device) !== nothing ?
         (_POWER_SEMICONDUCTOR_FORWARD_TURN_ON_EVENT,) : ()
     recovery_event = fidelity.recovered_charge === nothing ? () :
@@ -1187,6 +1197,7 @@ function apply_power_semiconductor_forward_extinction!(
     time_s::Real,
 )
     previous_forward = device.closed
+    previous_forward || return device
     previous_reverse = device.reverse_diode_conducting
     _activate_power_semiconductor_tail!(device, Float64(time_s))
     device.closed = false
@@ -1453,7 +1464,6 @@ function _update_power_semiconductor_sampled_state!(
 )
     if !device.gate_driver.applied_on && device.closed
         if abs(device.last_forward_current_a) <= device.gate_turn_off_current_limit_a
-            _activate_power_semiconductor_tail!(device, device.last_evaluation_time_s)
             device.closed = false
             device.conduction_direction = Int8(0)
             device.gate_turn_off_disposition = :accepted
@@ -1542,6 +1552,9 @@ function update!(
         previous_forward = device.closed
         previous_reverse = device.reverse_diode_conducting
         _update_power_semiconductor_sampled_state!(device)
+        if previous_forward && !device.closed
+            _activate_power_semiconductor_tail!(device, device.last_evaluation_time_s)
+        end
         _update_power_semiconductor_reverse_state!(device)
         _record_power_semiconductor_topology_transition!(
             device,
@@ -2444,6 +2457,9 @@ function update!(
         previous_forward = device.closed
         previous_reverse = device.reverse_diode_conducting
         _update_power_semiconductor_sampled_state!(device)
+        if previous_forward && !device.closed
+            _activate_power_semiconductor_tail!(device, device.last_evaluation_time_s)
+        end
         _update_power_semiconductor_reverse_state!(device)
         _record_power_semiconductor_topology_transition!(
             device,
@@ -2616,10 +2632,14 @@ function _activate_power_semiconductor_tail!(
     fidelity === nothing && return device
     tail = fidelity.turn_off_tail
     tail === nothing && return device
-    elapsed = tail.active ? max(0.0, time_s - tail.turn_off_time_s) : 0.0
-    surviving_current = tail.active ?
-        tail.initial_current_a * exp(-elapsed / tail.decay_time_s) : 0.0
-    initial_current = surviving_current + max(0.0, device.last_forward_current_a)
+    initial_current = max(0.0, device.last_forward_current_a)
+    model = fidelity.declared_model
+    if tail.active && model !== nothing && model.schema === _EXPONENTIAL_TAIL_SUPERPOSITION_SCHEMA
+        # No new release leaves the existing exponential and cutoff clock intact.
+        iszero(initial_current) && return device
+        elapsed = max(0.0, time_s - tail.turn_off_time_s)
+        initial_current += tail.initial_current_a * exp(-elapsed / tail.decay_time_s)
+    end
     if initial_current > tail.cutoff_current_a
         tail.active = true
         tail.current_a = initial_current
@@ -2689,13 +2709,21 @@ end
 function _power_semiconductor_fidelity_components(
     fidelity::PowerSemiconductorExtendedFidelity,
 )
+    model = fidelity.declared_model
+    declared_components = if model === nothing
+        ()
+    elseif model.schema === _EXPONENTIAL_TAIL_SUPERPOSITION_SCHEMA
+        (:exponential_tail_superposition,)
+    else
+        (:declared_compact_model,)
+    end
     return (
         (fidelity.recovered_charge === nothing ? () : (:recovered_charge,))...,
         (fidelity.junction_charge === nothing ? () : (:nonlinear_junction_charge,))...,
         (fidelity.turn_off_tail === nothing ? () : (:turn_off_tail,))...,
         (fidelity.switching_energy === nothing ? () : (:event_energy_map,))...,
         (fidelity.thermal === nothing ? () : (:lumped_electrothermal,))...,
-        (fidelity.declared_model === nothing ? () : (:declared_compact_model,))...,
+        declared_components...,
         (fidelity.channel_temperature_law === nothing ? () : (:declared_channel_temperature,))...,
     )
 end

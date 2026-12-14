@@ -554,6 +554,7 @@ function _seed_statcom(
         dc_positive_node,
         dc_negative_node,
     )
+    turn_off_model = Nonlinear.exponential_turn_off_tail_superposition(study.detailed_semiconductor.provenance)
     controlled = ntuple(6) do index
         _switching_detailed_converter_controlled_valve(
             study.detailed_semiconductor,
@@ -562,7 +563,8 @@ function _seed_statcom(
             study.start_time_s,
             p.commutation_dead_time_s,
             false,
-            false,
+            false;
+            declared_model=turn_off_model,
         )
     end
     diodes = ntuple(6) do index
@@ -1329,6 +1331,8 @@ function _statcom_network_window!(
                 probe_runtime.network,
                 segment_endpoint,
                 segment_step;
+                require_event_root_value=true,
+                directed_conduction_events=true,
                 discontinuity_treatment=:two_backward_euler_half_steps,
                 discontinuity_reason=:topology_change,
                 event_localized_trapezoidal=subtick_split,
@@ -1373,6 +1377,8 @@ function _statcom_network_window!(
             runtime.network,
             segment_endpoint,
             segment_step;
+            require_event_root_value=true,
+            directed_conduction_events=true,
             discontinuity_treatment=topology_changed ?
                 :two_backward_euler_half_steps : :none,
             discontinuity_reason=topology_changed ? :topology_change : :none,

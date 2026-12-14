@@ -5,6 +5,7 @@ using Serialization
 using Unicode
 using ..PortableSnapshots
 using ..Sources: AnalyticSourceSignal
+import ..CoupledLineRuntime: _coupled_line_runtime_clock, _coupled_line_substep_clock_valid
 import ..Lines
 import ..GeneralCircuits
 import ..NonlinearNetwork
@@ -34,6 +35,11 @@ include(joinpath(@__DIR__, "emt", "nonlinear_context_and_deck_trace.jl"))
 include(joinpath(@__DIR__, "emt", "hybrid_execution.jl"))
 include(joinpath(@__DIR__, "emt", "three_phase_vsc.jl"))
 include(joinpath(@__DIR__, "emt", "extended_vsc_platform.jl"))
+include(joinpath(@__DIR__, "emt", "extended_vsc_certified_filter_dispatch.jl"))
+include(joinpath(@__DIR__, "emt", "extended_vsc_affine_projection.jl"))
+include(joinpath(@__DIR__, "emt", "extended_vsc_filter_graded_flow.jl"))
+include(joinpath(@__DIR__, "emt", "extended_vsc_filter_affine_flow.jl"))
+include(joinpath(@__DIR__, "emt", "battery_transient.jl"))
 include(joinpath(@__DIR__, "emt", "average_buck_converter.jl"))
 include(joinpath(@__DIR__, "emt", "average_boost_converter.jl"))
 include(joinpath(@__DIR__, "emt", "average_inverting_buck_boost_converter.jl"))

@@ -241,6 +241,9 @@ end
 """Return the stable-priority event surfaces currently admitted by a device."""
 nonlinear_device_event_surfaces(::AbstractNonlinearCurrentDevice) = ()
 
+nonlinear_device_event_surfaces(device::AbstractNonlinearCurrentDevice, ::Val) =
+    nonlinear_device_event_surfaces(device)
+
 function nonlinear_device_event_value(
     surface::NonlinearDeviceEventSurface,
     device,
@@ -292,6 +295,9 @@ prepare_nonlinear_device_event_substep!(
     step_s::Float64,
     companion_method::Symbol,
 ) = prepare_nonlinear_device_step!(device, time_s, step_s, companion_method)
+
+"""Whether this transition owns a physical residual gate in addition to the time bracket."""
+nonlinear_device_event_requires_value_tolerance(::NonlinearDeviceEventSurface, _device) = false
 
 function nonlinear_device_event_value_tolerance(
     ::NonlinearDeviceEventSurface,
