@@ -284,8 +284,8 @@ end
 
 function ThreePhaseVSCRecorder(sample_count::Int)
     sample_count > 1 || throw(ArgumentError("VSC trace requires at least two samples"))
-    vector() = Vector{Float64}(undef, sample_count)
-    matrix() = Matrix{Float64}(undef, 3, sample_count)
+    vector() = zeros(sample_count)
+    matrix() = zeros(3, sample_count)
     return ThreePhaseVSCRecorder(
         vector(), matrix(), matrix(), matrix(), matrix(), vector(), vector(),
         vector(), vector(), matrix(), matrix(), matrix(), matrix(), matrix(),

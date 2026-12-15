@@ -118,6 +118,7 @@ function activate_solver!(backend::AbstractAIMORASolverBackend)
         capabilities = solver_capabilities(backend)
         all(capability -> capability isa SolverCapability, capabilities) ||
             throw(ArgumentError("solver backend capabilities must use SolverCapability"))
+        SimulationRuns._bind_backend!(backend)
         _install_solver_runtime!(backend)
         _ACTIVE_SOLVER_BACKEND[] = backend
         return backend

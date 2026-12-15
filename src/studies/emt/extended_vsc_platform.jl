@@ -528,14 +528,14 @@ mutable struct ExtendedVSCRecorder
 end
 
 function ExtendedVSCRecorder(sample_count::Int)
-    vector() = Vector{Float64}(undef, sample_count)
-    matrix(rows) = Matrix{Float64}(undef, rows, sample_count)
+    vector() = zeros(sample_count)
+    matrix(rows) = zeros(rows, sample_count)
     return ExtendedVSCRecorder(
         vector(), matrix(4), matrix(3), matrix(3), matrix(3), matrix(3),
         vector(), vector(), vector(), vector(), vector(), vector(), vector(),
         vector(), matrix(4),
-        Vector{SwitchDetailedVSC.ExtendedVSCOperatingMode}(undef, sample_count),
-        Vector{SwitchDetailedVSC.VSCPlantRequestDisposition}(undef, sample_count),
+        fill(first(instances(SwitchDetailedVSC.ExtendedVSCOperatingMode)), sample_count),
+        fill(first(instances(SwitchDetailedVSC.VSCPlantRequestDisposition)), sample_count),
         vector(), vector(), vector(), vector(), vector(), vector(), 0,
     )
 end
@@ -2023,6 +2023,7 @@ function read_extended_vsc_checkpoint(path::AbstractString)
         ))
         payload_length = _read_checkpoint_integer(io, UInt64)
         digest = read(io, 32)
+        payload_length == filesize(io) - position(io) || throw(ArgumentError("invalid VSC checkpoint size"))
         payload = read(io, Int(payload_length))
         sha256(payload) == digest || throw(ArgumentError(
             "extended VSC checkpoint digest mismatch",
@@ -2034,6 +2035,9 @@ function read_extended_vsc_checkpoint(path::AbstractString)
         object.schema == _EXTENDED_VSC_CHECKPOINT_SCHEMA || throw(ArgumentError(
             "extended VSC checkpoint schema is unsupported",
         ))
+        object.julia_version == VERSION || throw(ArgumentError("VSC checkpoint Julia mismatch"))
+        object.integrator isa ExtendedVSCIntegrator && !object.integrator.transaction.active ||
+            throw(ArgumentError("invalid converter checkpoint"))
         return object.integrator
     end
 end
