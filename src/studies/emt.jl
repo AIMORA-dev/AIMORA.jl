@@ -93,5 +93,6 @@ include(joinpath(@__DIR__, "emt", "consistent_initialization", "converter_and_ap
 include(joinpath(@__DIR__, "emt", "consistent_initialization", "general_framework.jl"))
 include(joinpath(@__DIR__, "emt", "snapshot_results_and_json.jl"))
 include(joinpath(@__DIR__, "emt", "result_serialization.jl"))
+include(joinpath(@__DIR__, "emt", "simulation_adapters.jl"))
 
 end

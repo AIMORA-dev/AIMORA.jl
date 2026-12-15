@@ -709,6 +709,7 @@ function _emt_hybrid_initialize!(integrator::EMTHybridStepIntegrator)
     finally
         context.t_s = next_target
     end
+    integrator.active_global_endpoint_s = accepted_time
     integrator.initialized = true
     return integrator
 end
@@ -1235,6 +1236,7 @@ function _advance_emt_hybrid_step_impl!(integrator::EMTHybridStepIntegrator)
     workspace = integrator.workspace
     context = workspace.runtime.context
     if isempty(integrator.surfaces) && _emt_task_scheduler_empty(integrator.scheduler)
+        integrator.active_global_endpoint_s = context.t_s
         context.dt_s = integrator.nominal_dt_s
         _advance_prepared_emt_step!(
             workspace.runtime;

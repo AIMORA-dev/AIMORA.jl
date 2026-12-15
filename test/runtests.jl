@@ -3,6 +3,7 @@ using AIMORA
 using LinearAlgebra
 using Printf
 
+include("simulation_runs.jl")
 include("nonlinear_network.jl")
 include("native_extensions.jl")
 include("coupled_line_fitting.jl")
