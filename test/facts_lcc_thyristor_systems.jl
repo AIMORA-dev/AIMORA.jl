@@ -13,7 +13,7 @@ function _facts_lcc_test_semiconductor(provenance)
     return AIMORA.ConverterSystems.DetailedConverterSemiconductorParameters(;
         recovered_charge_lifetime_s=100.0e-6,
         turn_off_tail_time_s=100.0e-6,
-        switching_energy_blocking_voltage_domain_maximum_v=1_000.0,
+        switching_energy_blocking_voltage_domain_maximum_v=1_200.0,
         provenance,
     )
 end
@@ -641,5 +641,38 @@ if AIMORA.solver_available()
         @test Int8(1) in reversed.tap_polarity
         @test Int8(-1) in reversed.tap_polarity
         @test reversed.result.relative_energy_residual < 1.0e-8
+    end
+
+    @testset "general model initialization on thyristor SVC, TCSC, and QPS" begin
+        svc_study = _facts_lcc_test_shunt_study(
+            AIMORA.FACTSLCCSystems.StaticVarCompensatorSystem;
+            fixed_step_s=10.0e-6,
+            stop_time_s=20.0e-3,
+        )
+        @test AIMORA.periodic_initialization_supported(svc_study)
+        @test AIMORA.select_initialization_strategy(svc_study).selected_strategy ===
+            AIMORA.PeriodicInitialization
+        pol = AIMORA.ModelInitializationPolicy(
+            strategy=:automatic,
+            maximum_iterations=12,
+            relative_state_tolerance=5.0e-3,
+            first_step_scaled_discontinuity_tolerance=1.0e-2,
+        )
+        svc_init = AIMORA.initialize_model(svc_study, pol)
+        @test svc_init.report !== nothing && svc_init.report.status === :converged
+
+        tcsc_study = _facts_lcc_test_tcsc_study(; fixed_step_s=10.0e-6, stop_time_s=20.0e-3)
+        tcsc_init = AIMORA.initialize_model(tcsc_study, pol)
+        @test tcsc_init.report !== nothing && tcsc_init.report.status === :converged
+
+        qps_study = _facts_lcc_test_qps_study(:lead; fixed_step_s=10.0e-6, stop_time_s=20.0e-3)
+        qps_pol = AIMORA.ModelInitializationPolicy(
+            strategy=:automatic,
+            maximum_iterations=14,
+            relative_state_tolerance=1.0e-2,
+            first_step_scaled_discontinuity_tolerance=2.0e-2,
+        )
+        qps_init = AIMORA.initialize_model(qps_study, qps_pol)
+        @test qps_init.report !== nothing && qps_init.report.status === :converged
     end
 end

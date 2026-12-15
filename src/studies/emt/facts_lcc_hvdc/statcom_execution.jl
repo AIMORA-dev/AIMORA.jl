@@ -38,6 +38,8 @@ mutable struct STATCOMRuntime{S,P,R,C,M,H,N,T,L,V,D,F,K,X,G,B,Q}
     maximum_relative_flux_residual::Float64
     post_event_damping_pending::Bool
     events::Vector{FACTSLCCSystems.FACTSLCCEventRecord}
+    subtick_pwm_enabled::Bool
+    subtick_pwm_fall_time_s::Vector{Float64}
 end
 
 mutable struct STATCOMBalanceAccounting{P,C}
@@ -539,6 +541,7 @@ end
 function _seed_statcom(
     study::FACTSLCCSystems.SwitchingDetailedSTATCOMStudy;
     passive_operating_point=nothing,
+    subtick_pwm_enabled::Bool=false,
 )
     p = study.vsc_parameters
     dc_positive_node = 1
@@ -737,6 +740,8 @@ function _seed_statcom(
         0.0,
         false,
         FACTSLCCSystems.FACTSLCCEventRecord[],
+        subtick_pwm_enabled,
+        fill(Inf, length(legs)),
     )
 end
 
@@ -780,13 +785,59 @@ function _record_statcom_sample!(recorder, runtime, index, energy_residual_w)
     return recorder
 end
 
+function _nonlinear_step_supports_event_localized_trapezoidal(system)
+    nn_mod = parentmodule(typeof(system))
+    if isdefined(nn_mod, :_advance_nonlinear_step!)
+        target_fn = getfield(nn_mod, :_advance_nonlinear_step!)
+        for sig in (
+            Tuple{typeof(system),Float64,Float64,Nothing},
+            Tuple{typeof(system),Float64,Float64},
+        )
+            if hasmethod(target_fn, sig)
+                m = which(target_fn, sig)
+                return :event_localized_trapezoidal in Base.kwarg_decl(m)
+            end
+        end
+    end
+    if hasmethod(advance_nonlinear_step!, Tuple{typeof(system),Float64,Float64})
+        m = which(advance_nonlinear_step!, Tuple{typeof(system),Float64,Float64})
+        return :event_localized_trapezoidal in Base.kwarg_decl(m)
+    end
+    return false
+end
+
+function _event_localized_trapezoidal_unavailable(
+    operation::Symbol,
+    required_capability::Symbol=:facts_lcc_hvdc_systems,
+)
+    return parentmodule(@__MODULE__).SolverUnavailableResult(
+        operation,
+        required_capability,
+        :active_backend,
+        "The active solver backend does not implement event-localized trapezoidal sub-tick stepping (event_localized_trapezoidal).",
+    )
+end
+
 function prepare_switching_detailed_statcom(
     study::FACTSLCCSystems.SwitchingDetailedSTATCOMStudy;
     periodic_operating_point::Bool=false,
+    subtick_pwm_enabled::Bool=false,
 )
-    passive_operating_point = periodic_operating_point ?
-        _statcom_periodic_passive_operating_point(study) : nothing
-    runtime = _seed_statcom(study; passive_operating_point)
+    passive_operating_point = if !periodic_operating_point
+        nothing
+    elseif subtick_pwm_enabled
+        _statcom_periodic_general_operating_point(study)
+    else
+        _statcom_periodic_passive_operating_point(study)
+    end
+    runtime = _seed_statcom(study; passive_operating_point, subtick_pwm_enabled)
+    if subtick_pwm_enabled &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :prepare_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     periodic_operating_point &&
         _initialize_statcom_periodic_control_operating_point!(
             runtime;
@@ -813,7 +864,10 @@ function prepare_switching_detailed_statcom(
     begin_timestep_transaction!(integrator.transaction)
     try
         if !periodic_operating_point
+            prev_cycles = ntuple(leg -> pwm[leg].cycle_count, length(pwm))
             run_due_sampled_tasks!(scheduler, runtime, study.start_time_s)
+            runtime.subtick_pwm_enabled &&
+                _statcom_schedule_subtick_pwm_carriers!(integrator, study.start_time_s, prev_cycles)
             Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
                 runtime.bridge_topology,
                 study.start_time_s,
@@ -825,7 +879,7 @@ function prepare_switching_detailed_statcom(
                     "periodic STATCOM operating-point PWM duty is invalid",
                 ))
                 task.last_requested_duty = duty
-                task.last_quantized_duty =
+                task.last_quantized_duty = runtime.subtick_pwm_enabled ? duty :
                     round(Int, duty * task.carrier_period_ticks) /
                     task.carrier_period_ticks
             end
@@ -1037,8 +1091,146 @@ function _statcom_apply_boundary_conduction_chart!(
     end
 end
 
+const _STATCOM_SUBTICK_MERGE_TOLERANCE_S = 1.0e-11
+
+function _statcom_write_subtick_pwm_edge!(
+    task,
+    runtime,
+    current_time::Float64,
+    scheduler,
+    high::Bool,
+)
+    high == task.gate_high && return false
+    edge_index = task.edge_count + 1
+    tick = floor(Int, (current_time - scheduler.origin_s) / scheduler.tick_s + 1.0e-9)
+    task.write(runtime, high, current_time, edge_index)
+    task.gate_high = high
+    task.edge_count = edge_index
+    task.last_edge_tick = tick
+    if scheduler.retain_occurrences
+        push!(
+            task.occurrences,
+            OVER16TimestepIntegration.PWMEdgeOccurrence(
+                task.name,
+                current_time,
+                tick,
+                high,
+                task.cycle_count,
+                task.last_requested_duty,
+                task.last_quantized_duty,
+            ),
+        )
+    end
+    return true
+end
+
+function _statcom_fire_due_subtick_pwm_edges!(integrator, current_time::Float64, tolerance::Float64)
+    runtime = integrator.runtime
+    scheduler = integrator.scheduler
+    fired = false
+    for leg in eachindex(runtime.subtick_pwm_fall_time_s)
+        t_fall = runtime.subtick_pwm_fall_time_s[leg]
+        isfinite(t_fall) || continue
+        if t_fall <= current_time + tolerance
+            t_fall < current_time - tolerance && throw(ArgumentError(
+                "STATCOM sub-tick PWM falling edge on leg $leg was missed before $current_time s",
+            ))
+            runtime.subtick_pwm_fall_time_s[leg] = Inf
+            fired |= _statcom_write_subtick_pwm_edge!(
+                integrator.pwm_tasks[leg],
+                runtime,
+                current_time,
+                scheduler,
+                false,
+            )
+        end
+    end
+    return fired
+end
+
+function _statcom_schedule_subtick_pwm_carriers!(integrator, current_time::Float64, prev_cycles)
+    runtime = integrator.runtime
+    scheduler = integrator.scheduler
+    tick_s = scheduler.tick_s
+    origin_s = scheduler.origin_s
+    merge_tol = _STATCOM_SUBTICK_MERGE_TOLERANCE_S
+    any_scheduled = false
+    for leg in eachindex(integrator.pwm_tasks)
+        task = integrator.pwm_tasks[leg]
+        task.cycle_count > prev_cycles[leg] || continue
+        any_scheduled = true
+        d_req = task.last_requested_duty
+        task.last_quantized_duty = d_req
+        task.next_edge_tick = typemax(Int)
+        carrier_period_s = task.carrier_period_ticks * tick_s
+        if d_req <= 0.0
+            _statcom_write_subtick_pwm_edge!(task, runtime, current_time, scheduler, false)
+            runtime.subtick_pwm_fall_time_s[leg] = Inf
+        elseif d_req >= 1.0
+            _statcom_write_subtick_pwm_edge!(task, runtime, current_time, scheduler, true)
+            runtime.subtick_pwm_fall_time_s[leg] = Inf
+        else
+            _statcom_write_subtick_pwm_edge!(task, runtime, current_time, scheduler, true)
+            raw_fall_s = current_time + d_req * carrier_period_s
+            nearest_grid_s = origin_s + round(Int, (raw_fall_s - origin_s) / tick_s) * tick_s
+            snapped_fall_s = abs(raw_fall_s - nearest_grid_s) <= merge_tol ? nearest_grid_s : raw_fall_s
+            if snapped_fall_s <= current_time + merge_tol
+                _statcom_write_subtick_pwm_edge!(task, runtime, current_time, scheduler, false)
+                runtime.subtick_pwm_fall_time_s[leg] = Inf
+            elseif snapped_fall_s >= current_time + carrier_period_s - merge_tol
+                runtime.subtick_pwm_fall_time_s[leg] = Inf
+            else
+                runtime.subtick_pwm_fall_time_s[leg] = snapped_fall_s
+            end
+        end
+    end
+    if any_scheduled
+        dead_time_s = runtime.parameters.commutation_dead_time_s
+        falls = runtime.subtick_pwm_fall_time_s
+        n_legs = length(falls)
+        for i in 1:n_legs, j in (i + 1):n_legs
+            ti, tj = falls[i], falls[j]
+            (isfinite(ti) && isfinite(tj)) || continue
+            if abs(ti - tj) <= merge_tol
+                falls[j] = ti
+            elseif abs((ti + dead_time_s) - tj) <= merge_tol
+                falls[j] = ti + dead_time_s
+            elseif abs((tj + dead_time_s) - ti) <= merge_tol
+                falls[i] = tj + dead_time_s
+            end
+        end
+    end
+    return nothing
+end
+
+function _statcom_next_subtick_event_time(
+    runtime,
+    current_time::Float64,
+    endpoint_time_s::Float64,
+    tolerance::Float64,
+)
+    runtime.subtick_pwm_enabled || return Inf
+    next_time = Inf
+    for t_fall in runtime.subtick_pwm_fall_time_s
+        if isfinite(t_fall) && t_fall > current_time + tolerance && t_fall <= endpoint_time_s + tolerance
+            next_time = min(next_time, min(t_fall, endpoint_time_s))
+        end
+    end
+    for valve in runtime.controlled_valves
+        driver = valve.gate_driver
+        driver === nothing && continue
+        driver.pending_state === nothing && continue
+        t_pend = driver.pending_transition_time_s
+        if isfinite(t_pend) && t_pend > current_time + tolerance && t_pend <= endpoint_time_s + tolerance
+            next_time = min(next_time, min(t_pend, endpoint_time_s))
+        end
+    end
+    return next_time
+end
+
 function _statcom_apply_boundary_prefix!(integrator, current_time)
     runtime = integrator.runtime
+    tolerance = runtime.parameters.scheduler_tick_s * 1.0e-9
     previous_boundary_count = length(runtime.boundary_occurrences)
     _statcom_apply_conduction_phase!(runtime, current_time) do
         _apply_extended_vsc_boundaries!(integrator, current_time)
@@ -1049,7 +1241,24 @@ function _statcom_apply_boundary_prefix!(integrator, current_time)
     end
     _advance_statcom_command_index!(runtime, current_time)
     _statcom_apply_conduction_phase!(runtime, current_time) do
-        run_due_sampled_tasks!(integrator.scheduler, runtime, current_time)
+        if runtime.subtick_pwm_enabled
+            _statcom_fire_due_subtick_pwm_edges!(integrator, Float64(current_time), tolerance)
+            prev_cycles = ntuple(leg -> integrator.pwm_tasks[leg].cycle_count, length(integrator.pwm_tasks))
+            run_due_sampled_tasks!(integrator.scheduler, runtime, current_time)
+            _statcom_schedule_subtick_pwm_carriers!(integrator, Float64(current_time), prev_cycles)
+        else
+            run_due_sampled_tasks!(integrator.scheduler, runtime, current_time)
+        end
+    end
+    if runtime.subtick_pwm_enabled
+        for valve in runtime.controlled_valves
+            driver = valve.gate_driver
+            if driver !== nothing && driver.pending_state !== nothing &&
+               isfinite(driver.pending_transition_time_s) &&
+               abs(driver.pending_transition_time_s - current_time) <= tolerance
+                driver.pending_transition_time_s = Float64(current_time)
+            end
+        end
     end
     previous_applied = BitVector(
         valve.gate_driver.applied_on for valve in runtime.controlled_valves
@@ -1106,11 +1315,18 @@ function _statcom_network_window!(
             current_time,
             endpoint_time_s,
         )
+        subtick_time = _statcom_next_subtick_event_time(
+            runtime,
+            Float64(current_time),
+            Float64(endpoint_time_s),
+            tolerance,
+        )
         segment_endpoint = min(
             endpoint_time_s,
             task_time,
             command_time,
             boundary_time,
+            subtick_time,
         )
         segment_step = segment_endpoint - current_time
         configured_step = runtime.study.specification.timing.fixed_step_s
@@ -1136,6 +1352,8 @@ function _statcom_network_window!(
                 ))
             correction_applied = true
         end
+        subtick_split = runtime.subtick_pwm_enabled &&
+            segment_step < configured_step - representation_tolerance
         probe_runtime = nothing
         phase_current_for_selection_a = if correction_here
             conduction_correction.hint.phase_current_a
@@ -1149,16 +1367,30 @@ function _statcom_network_window!(
                     current_time,
                 )
             end
-            probe = advance_nonlinear_step!(
-                probe_runtime.network,
-                segment_endpoint,
-                segment_step;
-                require_event_root_value=true,
-                directed_conduction_events=true,
-                discontinuity_treatment=:two_backward_euler_half_steps,
-                discontinuity_reason=:topology_change,
-                defer_endpoint_gate_events=true,
-            )
+            probe = if subtick_split
+                advance_nonlinear_step!(
+                    probe_runtime.network,
+                    segment_endpoint,
+                    segment_step;
+                    require_event_root_value=true,
+                    directed_conduction_events=true,
+                    discontinuity_treatment=:two_backward_euler_half_steps,
+                    discontinuity_reason=:topology_change,
+                    event_localized_trapezoidal=true,
+                    defer_endpoint_gate_events=true,
+                )
+            else
+                advance_nonlinear_step!(
+                    probe_runtime.network,
+                    segment_endpoint,
+                    segment_step;
+                    require_event_root_value=true,
+                    directed_conduction_events=true,
+                    discontinuity_treatment=:two_backward_euler_half_steps,
+                    discontinuity_reason=:topology_change,
+                    defer_endpoint_gate_events=true,
+                )
+            end
             probe.accepted || throw(something(probe.failure))
             [branch.i_last for branch in probe_runtime.filter_branches]
         else
@@ -1190,33 +1422,54 @@ function _statcom_network_window!(
         )
         topology_changed = endpoint_source_changed || boundary_changed ||
             command_changed || gate_changed || conduction_changed ||
+            (runtime.subtick_pwm_enabled && runtime.post_event_damping_pending) ||
             sampled_task_scheduler_last_run_invalidated_power(integrator.scheduler) ||
             _statcom_topology_transition_counts(runtime) !=
                 previous_topology_transition_counts
-        result = advance_nonlinear_step!(
-            runtime.network,
-            segment_endpoint,
-            segment_step;
-            require_event_root_value=true,
-            directed_conduction_events=true,
-            discontinuity_treatment=topology_changed ?
-                :two_backward_euler_half_steps : :none,
-            discontinuity_reason=topology_changed ? :topology_change : :none,
-            declared_endpoint_jump=endpoint_source_changed,
-            accepted_substep_observer=(system, time_s, substep_s,
-                companion_method, substep_index) -> _observe_statcom_substep!(
-                accounting,
-                runtime,
-                system,
-                time_s,
-                substep_s,
-                companion_method,
-                substep_index,
-            ),
-            accepted_event_observer=(_system, time_s, _events) ->
-                _rebase_statcom_balance_accounting!(accounting, runtime, time_s),
-            defer_endpoint_gate_events=true,
+        substep_obs = (system, time_s, substep_s,
+            companion_method, substep_index) -> _observe_statcom_substep!(
+            accounting,
+            runtime,
+            system,
+            time_s,
+            substep_s,
+            companion_method,
+            substep_index,
         )
+        event_obs = (_system, time_s, _events) ->
+            _rebase_statcom_balance_accounting!(accounting, runtime, time_s)
+        result = if subtick_split
+            advance_nonlinear_step!(
+                runtime.network,
+                segment_endpoint,
+                segment_step;
+                require_event_root_value=true,
+                directed_conduction_events=true,
+                discontinuity_treatment=topology_changed ?
+                    :two_backward_euler_half_steps : :none,
+                discontinuity_reason=topology_changed ? :topology_change : :none,
+                declared_endpoint_jump=endpoint_source_changed,
+                event_localized_trapezoidal=true,
+                accepted_substep_observer=substep_obs,
+                accepted_event_observer=event_obs,
+                defer_endpoint_gate_events=true,
+            )
+        else
+            advance_nonlinear_step!(
+                runtime.network,
+                segment_endpoint,
+                segment_step;
+                require_event_root_value=true,
+                directed_conduction_events=true,
+                discontinuity_treatment=topology_changed ?
+                    :two_backward_euler_half_steps : :none,
+                discontinuity_reason=topology_changed ? :topology_change : :none,
+                declared_endpoint_jump=endpoint_source_changed,
+                accepted_substep_observer=substep_obs,
+                accepted_event_observer=event_obs,
+                defer_endpoint_gate_events=true,
+            )
+        end
         result.accepted || throw(something(result.failure))
         _statcom_check_forward_conduction_chart!(
             runtime,
@@ -1390,6 +1643,13 @@ function advance_switching_detailed_statcom!(
     count <= final_step - integrator.accepted_step_index || throw(ArgumentError(
         "STATCOM advancement exceeds its configured horizon",
     ))
+    if count > 0 && integrator.runtime.subtick_pwm_enabled &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(integrator.runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :advance_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     for _ in 1:count
         _advance_switching_detailed_statcom!(integrator) || throw(ArgumentError(
             "STATCOM stopped before the requested accepted-step boundary",
@@ -1532,6 +1792,13 @@ function _switching_detailed_statcom_result(integrator)
 end
 
 function execute_switching_detailed_statcom!(integrator::STATCOMIntegrator)
+    if !integrator.completed && integrator.runtime.subtick_pwm_enabled &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(integrator.runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :execute_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     while _advance_switching_detailed_statcom!(integrator)
     end
     return _switching_detailed_statcom_result(integrator)

@@ -38,7 +38,18 @@ export STUDY_STATUSES,
        add_warning!,
        result_ok,
        has_warnings,
-       study_not_implemented
+       study_not_implemented,
+       ModelInitializationStrategy,
+       AutomaticInitialization,
+       SteadyStateInitialization,
+       PeriodicInitialization,
+       TransientInitialization,
+       model_initialization_strategy,
+       model_initialization_strategy_symbol,
+       ModelInitializationPolicy,
+       ModelInitializationSelection,
+       ModelStateRoleDescriptor,
+       InitializedModelResult
 
 const STUDY_STATUSES = (:implemented, :prototype, :planned, :legacy_reference)
 const RESULT_STATUSES = (:ok, :warning, :failed, :not_implemented, :invalid_input)
@@ -532,6 +543,122 @@ has_warnings(result::StudyResult) = any(w -> w.severity != :info, result.warning
 
 function study_not_implemented(desc::StudyDescriptor)
     error("Study $(desc.id) ($(desc.name)) has status $(desc.status) and is not implemented as a runnable study yet.")
+end
+
+"""General initialization strategy across steady-state, periodic, and transient operating regimes."""
+@enum ModelInitializationStrategy begin
+    AutomaticInitialization
+    SteadyStateInitialization
+    PeriodicInitialization
+    TransientInitialization
+end
+
+model_initialization_strategy(strategy::ModelInitializationStrategy) = strategy
+
+function model_initialization_strategy(strategy::Symbol)
+    strategy === :automatic && return AutomaticInitialization
+    strategy === :steady_state && return SteadyStateInitialization
+    strategy === :periodic && return PeriodicInitialization
+    strategy === :transient && return TransientInitialization
+    throw(ArgumentError(
+        "unsupported model initialization strategy $(repr(strategy)); expected :automatic, :steady_state, :periodic, or :transient",
+    ))
+end
+
+function model_initialization_strategy_symbol(strategy::ModelInitializationStrategy)
+    strategy === AutomaticInitialization && return :automatic
+    strategy === SteadyStateInitialization && return :steady_state
+    strategy === PeriodicInitialization && return :periodic
+    return :transient
+end
+
+"""General numerical policy for automatic or overridden model initialization."""
+struct ModelInitializationPolicy
+    strategy::ModelInitializationStrategy
+    maximum_iterations::Int
+    absolute_state_tolerance::Float64
+    relative_state_tolerance::Float64
+    first_step_scaled_discontinuity_tolerance::Float64
+    fast_slow_acceleration::Bool
+    linear_propagator_closure::Bool
+    subtick_switching_resolution::Bool
+    adaptive_substepping::Bool
+    preserve_hardware_fixed_grid::Bool
+    fast_mode_decay_threshold::Float64
+
+    function ModelInitializationPolicy(;
+        strategy::Union{ModelInitializationStrategy,Symbol}=AutomaticInitialization,
+        maximum_iterations::Integer=16,
+        absolute_state_tolerance::Real=1.0e-8,
+        relative_state_tolerance::Real=1.0e-8,
+        first_step_scaled_discontinuity_tolerance::Real=2.0e-8,
+        fast_slow_acceleration::Bool=true,
+        linear_propagator_closure::Bool=true,
+        subtick_switching_resolution::Bool=true,
+        adaptive_substepping::Bool=true,
+        preserve_hardware_fixed_grid::Bool=true,
+        fast_mode_decay_threshold::Real=0.10,
+    )
+        resolved_strategy = model_initialization_strategy(strategy)
+        iterations = Int(maximum_iterations)
+        iterations >= 3 || throw(ArgumentError(
+            "model initialization policy requires at least three iterations",
+        ))
+        tolerances = Float64.((
+            absolute_state_tolerance,
+            relative_state_tolerance,
+            first_step_scaled_discontinuity_tolerance,
+        ))
+        all(value -> isfinite(value) && value > 0.0, tolerances) || throw(ArgumentError(
+            "model initialization tolerances must be finite and positive",
+        ))
+        decay = Float64(fast_mode_decay_threshold)
+        isfinite(decay) && 0.0 <= decay < 1.0 || throw(ArgumentError(
+            "fast_mode_decay_threshold must lie in [0, 1)",
+        ))
+        return new(
+            resolved_strategy,
+            iterations,
+            tolerances...,
+            fast_slow_acceleration,
+            linear_propagator_closure,
+            subtick_switching_resolution,
+            adaptive_substepping,
+            preserve_hardware_fixed_grid,
+            decay,
+        )
+    end
+end
+
+"""Outcome of inspecting model equations, topology, sources, controls, and operating conditions."""
+struct ModelInitializationSelection
+    requested_strategy::ModelInitializationStrategy
+    selected_strategy::ModelInitializationStrategy
+    override_applied::Bool
+    fundamental_frequency_hz::Float64
+    period_s::Float64
+    preserve_hardware_fixed_grid::Bool
+    rationale::Symbol
+end
+
+"""Index-free structural classification of a model's physical and numerical states."""
+struct ModelStateRoleDescriptor
+    inventory::DynamicStateInventory
+    differential_groups::Vector{NamedTuple{(:owner, :role, :dimension, :coordinate_basis, :symmetry, :timescale_s, :fast_mode, :circular_period),Tuple{Symbol,Symbol,Int,Symbol,Symbol,Float64,Bool,Float64}}}
+    algebraic_groups::Vector{NamedTuple{(:owner, :role, :dimension),Tuple{Symbol,Symbol,Int}}}
+    history_groups::Vector{NamedTuple{(:owner, :kind, :dimension),Tuple{Symbol,Symbol,Int}}}
+    linear_propagator_blocks::Vector{NamedTuple{(:owner, :kind, :stage_count, :group_count),Tuple{Symbol,Symbol,Int,Int}}}
+    covariant_delay_rings::Vector{NamedTuple{(:owner, :sample_count, :sample_period_s, :channels),Tuple{Symbol,Int,Float64,Int}}}
+    discrete_switching_owners::Vector{NamedTuple{(:owner, :device_count, :subtick_capable),Tuple{Symbol,Int,Bool}}}
+    hardware_fixed_grid_tasks::Vector{NamedTuple{(:owner, :kind, :period_ticks),Tuple{Symbol,Symbol,Int}}}
+end
+
+"""Unified result returned by `initialize_model` across steady-state, periodic, and transient strategies."""
+struct InitializedModelResult{P,R}
+    prepared::P
+    selection::ModelInitializationSelection
+    state_roles::ModelStateRoleDescriptor
+    report::R
 end
 
 end

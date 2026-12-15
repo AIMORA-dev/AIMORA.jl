@@ -22,7 +22,11 @@ include("portable_emt_snapshots.jl")
 include("converter_systems.jl")
 include("facts_lcc_thyristor_systems.jl")
 include("facts_lcc_vsc_systems.jl")
+include("general_model_periodic_initialization.jl")
+include("coupled_upfc_periodic_initialization.jl")
+include("coupled_ipfc_periodic_initialization.jl")
 include("facts_lcc_hvdc_systems.jl")
+include("general_circuit_initialization.jl")
 
 @testset "public package isolation" begin
     for module_name in (
