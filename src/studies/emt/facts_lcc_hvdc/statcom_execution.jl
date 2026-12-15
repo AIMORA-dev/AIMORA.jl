@@ -789,9 +789,14 @@ function _nonlinear_step_supports_event_localized_trapezoidal(system)
     nn_mod = parentmodule(typeof(system))
     if isdefined(nn_mod, :_advance_nonlinear_step!)
         target_fn = getfield(nn_mod, :_advance_nonlinear_step!)
-        if hasmethod(target_fn, Tuple{typeof(system),Float64,Float64})
-            m = which(target_fn, Tuple{typeof(system),Float64,Float64})
-            return :event_localized_trapezoidal in Base.kwarg_decl(m)
+        for sig in (
+            Tuple{typeof(system),Float64,Float64,Nothing},
+            Tuple{typeof(system),Float64,Float64},
+        )
+            if hasmethod(target_fn, sig)
+                m = which(target_fn, sig)
+                return :event_localized_trapezoidal in Base.kwarg_decl(m)
+            end
         end
     end
     if hasmethod(advance_nonlinear_step!, Tuple{typeof(system),Float64,Float64})
