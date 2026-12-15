@@ -1204,6 +1204,7 @@ function _statcom_transfer_periodic_state_to_study(
         periodic_operating_point=true,
         subtick_pwm_enabled=src.subtick_pwm_enabled,
     )
+    target isa parentmodule(@__MODULE__).SolverUnavailableResult && return target
     dst = target.runtime
     dst.subtick_pwm_enabled = src.subtick_pwm_enabled
     copyto!(dst.subtick_pwm_fall_time_s, src.subtick_pwm_fall_time_s)
@@ -1997,6 +1998,7 @@ function _statcom_solve_subtick_periodic_orbit(
         periodic_operating_point=true,
         subtick_pwm_enabled=true,
     )
+    seed isa parentmodule(@__MODULE__).SolverUnavailableResult && return seed
     ang_indices, slow_indices = _statcom_elec_ctrl_angle_And_slow_indices(seed)
     thermal_group_params, group_of_device = _statcom_thermal_groups(seed.runtime)
     props_period = [_cauer_stage_propagator(C, R, dt)^period_ticks for (C, R) in thermal_group_params]
@@ -2265,6 +2267,7 @@ function _statcom_solve_clean_periodic_orbit(
     end
     clean_study = _statcom_build_clean_periodic_study(study, period_s)
     seed = prepare_switching_detailed_statcom(clean_study; periodic_operating_point=true)
+    seed isa parentmodule(@__MODULE__).SolverUnavailableResult && return seed
 
     thermal_group_params, group_of_device = _statcom_thermal_groups(seed.runtime)
     props_period = [_cauer_stage_propagator(C, R, dt)^period_ticks for (C, R) in thermal_group_params]
@@ -2506,6 +2509,7 @@ function prepare_switching_detailed_statcom(
     policy::FACTSLCCSystems.FACTSLCCPeriodicInitializationPolicy,
 )
     orbit = _statcom_solve_clean_periodic_orbit(study, policy)
+    orbit isa parentmodule(@__MODULE__).SolverUnavailableResult && return orbit
     orbit.converged || throw(ArgumentError(
         "STATCOM periodic initialization did not converge within $(policy.maximum_iterations) iterations on the exact sampled-PWM map (abs=$(orbit.last_abs_residual), scaled=$(orbit.last_scaled_residual), pwm_edge_flips=$(orbit.last_flips), best_scaled=$(orbit.best_scaled_residual), best_flips=$(orbit.best_flips))",
     ))
@@ -2520,28 +2524,20 @@ function prepare_switching_detailed_statcom(
     advance_switching_detailed_statcom!(probe_a, 1)
     probe_b, _, _ = _statcom_eval_exact_pwm_period(converged_state, period_ticks, period_s, carrier_ticks)
     advance_switching_detailed_statcom!(probe_b, 1)
-    ang_indices, _ = _statcom_elec_ctrl_angle_And_slow_indices(probe_a)
     xa = _statcom_pack_elec_ctrl_vector(probe_a)
     xb = _statcom_pack_elec_ctrl_vector(probe_b)
-    diff_x = xb .- xa
-    for ai in ang_indices
-        diff_x[ai] = rem(xb[ai] - xa[ai], 2pi, RoundNearest)
-    end
-    scale_x = 1.0 .+ max.(abs.(xa), abs.(xb))
-    for ai in ang_indices
-        scale_x[ai] = 1.0
-    end
     Ta = _statcom_flatten_thermal(_statcom_pack_thermal(probe_a.runtime))
     Tb = _statcom_flatten_thermal(_statcom_pack_thermal(probe_b.runtime))
     first_step_disc = max(
-        maximum(abs.(diff_x ./ scale_x)),
-        maximum(abs.((Tb .- Ta) ./ (1.0 .+ max.(abs.(Ta), abs.(Tb))))),
+        maximum(abs.((xb .- xa) ./ max.(abs.(xa), 1.0e-3))),
+        maximum(abs.((Tb .- Ta) ./ max.(abs.(Ta), 1.0))),
     )
     first_step_disc <= policy.first_step_scaled_discontinuity_tolerance || throw(ArgumentError(
         "STATCOM periodic initialization failed independent first-step phase probe (scaled discontinuity=$(first_step_disc) > $(policy.first_step_scaled_discontinuity_tolerance))",
     ))
 
     seeded = _statcom_transfer_periodic_state_to_study(converged_state, study)
+    seeded isa parentmodule(@__MODULE__).SolverUnavailableResult && return seeded
     inventory = _statcom_periodic_state_inventory(seeded.runtime)
     state_sig = bytes2hex(sha256(join((
         study.specification.signature_sha256,

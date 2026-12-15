@@ -1399,6 +1399,7 @@ function _solve_general_vsc_subspace_periodic_orbit(
         periodic_operating_point=true,
         subtick_pwm_enabled=true,
     )
+    seed isa parentmodule(@__MODULE__).SolverUnavailableResult && return seed
     ang_indices, _ = _statcom_elec_ctrl_angle_And_slow_indices(seed)
     thermal_group_params, group_of_device = _statcom_thermal_groups(seed.runtime)
     props_period = [_cauer_stage_propagator(C, R, dt)^period_ticks for (C, R) in thermal_group_params]
@@ -3293,6 +3294,7 @@ function _solve_general_periodic_facts_study(
     ))
 
     seed = Base.invokelatest(identity, prepare_fn(clean_one_period_study))
+    seed isa parentmodule(@__MODULE__).SolverUnavailableResult && return seed
     props_period, group_of_dev = _general_runtime_thermal_propagators(seed.runtime, dt, period_ticks)
     T_seed = _general_runtime_pack_thermal(seed.runtime)
     has_thermal = !isempty(T_seed)
@@ -4113,6 +4115,7 @@ function _solve_general_periodic_facts_study(
     # Transfer converged periodic initial condition onto caller's full-horizon study.
     # Copy discrete valve/conduction states FIRST so closed-switch KVL projection sees the exact periodic mode:
     seeded = prepare_fn(study)
+    seeded isa parentmodule(@__MODULE__).SolverUnavailableResult && return seeded
     for (dv, sv) in zip(_runtime_devices_tuple(seeded.runtime), _runtime_devices_tuple(best_cand.runtime))
         dv.closed = sv.closed
         dv.reverse_diode_conducting = sv.reverse_diode_conducting
@@ -4812,6 +4815,7 @@ function execute_general_model_initialization(
         strategy=policy.strategy,
         preserve_hardware_fixed_grid=policy.preserve_hardware_fixed_grid,
     )
+    unavailable_t = parentmodule(@__MODULE__).SolverUnavailableResult
     if target isa GeneralCircuits.CircuitStudy
         prepared = if sel.selected_strategy === StudyCore.PeriodicInitialization
             prepare_general_circuit_periodic(target, policy, sel.period_s)
@@ -4820,12 +4824,14 @@ function execute_general_model_initialization(
                 target;
                 subtick_switching_enabled=policy.subtick_switching_resolution,
             )
+            integ isa unavailable_t && return integ
             _solve_general_circuit_dc_steady_state!(integ, policy)
         else
             integ = prepare_general_circuit(
                 target;
                 subtick_switching_enabled=policy.subtick_switching_resolution,
             )
+            integ isa unavailable_t && return integ
             x0 = _general_runtime_pack_state_vector(integ)
             sig = bytes2hex(sha256(join((
                 target.circuit.signature_sha256,
@@ -4853,6 +4859,7 @@ function execute_general_model_initialization(
             )
             integ
         end
+        prepared isa unavailable_t && return prepared
         roles = target.analysis.state_roles
         return StudyCore.InitializedModelResult(prepared, sel, roles, prepared.initialization_report)
     elseif target isa Union{
@@ -4866,6 +4873,7 @@ function execute_general_model_initialization(
         FACTSLCCSystems.SwitchingDetailedLCCHVDCStudy,
     }
         prepared = prepare_facts_with_general_policy(target, policy)
+        prepared isa unavailable_t && return prepared
         roles = discover_model_state_roles_runtime(
             prepared;
             period_s=sel.period_s,
@@ -4875,6 +4883,7 @@ function execute_general_model_initialization(
         return StudyCore.InitializedModelResult(prepared, sel, roles, rep)
     elseif _is_converter_system_study(target)
         prepared = prepare_converter_system(target)
+        prepared isa unavailable_t && return prepared
         roles = discover_model_state_roles_runtime(
             prepared;
             period_s=sel.period_s,
