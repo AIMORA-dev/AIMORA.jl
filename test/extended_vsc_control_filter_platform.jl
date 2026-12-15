@@ -525,106 +525,179 @@ end
             end
         end
 
-        @testset "extended VSC affine interval cache ownership, aliasing, and dimension safety" begin
-            E = AIMORA.EMTStudy
-            Z = E._VSCAffineInterval
-            setprecision(BigFloat, 160) do
-                prec = Clong(160)
-                # 1. Zero intervals must never alias lo/hi or share global mutable BigFloat endpoints
-                z1 = E._vsc_zero_iv(prec)
-                z2 = E._vsc_zero_iv(prec)
-                @test z1.lo !== z1.hi
-                @test z1.lo !== z2.lo
-                @test z1.hi !== z2.hi
-                E._vsc_mpfr_set_si!(z1.lo, Clong(42), E._VSC_MPFR_RN)
-                @test z1.hi == 0
-                @test z2.lo == 0 && z2.hi == 0
-                z3 = E._vsc_zero_iv(prec)
-                @test z3.lo == 0 && z3.hi == 0
+    end
 
-                # 2. Sparse-zero matvec/matmul outputs must not alias endpoints across rows or calls
-                A_sp = [Z(0) Z(0) Z(0); Z(0) Z(3) Z(0); Z(0) Z(0) Z(0)]
-                x_sp = [Z(0), Z(5), Z(0)]
-                y_sp = E._vsc_affine_matvec(A_sp, x_sp)
-                @test y_sp[1].lo !== y_sp[3].lo
-                @test y_sp[1].lo !== y_sp[1].hi
-                @test y_sp[2].lo == 15 && y_sp[2].hi == 15
-                E._vsc_mpfr_set_si!(y_sp[1].lo, Clong(-99), E._VSC_MPFR_RN)
-                @test y_sp[1].hi == 0
-                @test y_sp[3].lo == 0 && y_sp[3].hi == 0
-                y_sp2 = E._vsc_affine_matvec(A_sp, x_sp)
-                @test y_sp2[1].lo == 0 && y_sp2[1].hi == 0 && y_sp2[3].lo == 0
+    @testset "extended VSC affine interval cache ownership, portability, and outward enclosure" begin
+        E = if AIMORA.solver_available()
+            AIMORA.EMTStudy
+        else
+            m = Module(:_TestVSCAffineProjection)
+            Base.include(m, joinpath(dirname(pathof(AIMORA)), "studies", "emt", "extended_vsc_affine_projection.jl"))
+            m
+        end
+        Z = E._VSCAffineInterval
+        setprecision(BigFloat, 160) do
+            prec = Clong(160)
+            # 1. Zero intervals must never alias lo/hi or share global mutable BigFloat endpoints
+            z1 = E._vsc_zero_iv(prec)
+            z2 = E._vsc_zero_iv(prec)
+            @test z1.lo !== z1.hi
+            @test z1.lo !== z2.lo
+            @test z1.hi !== z2.hi
+            E._vsc_mpfr_set_si!(z1.lo, Clong(42), E._VSC_MPFR_RN)
+            @test z1.hi == 0
+            @test z2.lo == 0 && z2.hi == 0
+            z3 = E._vsc_zero_iv(prec)
+            @test z3.lo == 0 && z3.hi == 0
 
-                B_sp = [Z(0) Z(0); Z(2) Z(0); Z(0) Z(0)]
-                C_sp = E._vsc_affine_matmul(A_sp, B_sp)
-                @test C_sp[1, 1].lo !== C_sp[1, 2].lo
-                @test C_sp[1, 1].lo !== C_sp[3, 2].lo
-                @test C_sp[2, 1].lo == 6 && C_sp[2, 1].hi == 6
-                E._vsc_mpfr_set_si!(C_sp[1, 1].lo, Clong(77), E._VSC_MPFR_RN)
-                @test C_sp[1, 2].lo == 0 && C_sp[3, 2].lo == 0
+            # 2. Sparse-zero matvec/matmul outputs must not alias endpoints across rows or calls
+            A_sp = [Z(0) Z(0) Z(0); Z(0) Z(3) Z(0); Z(0) Z(0) Z(0)]
+            x_sp = [Z(0), Z(5), Z(0)]
+            y_sp = E._vsc_affine_matvec(A_sp, x_sp)
+            @test y_sp[1].lo !== y_sp[3].lo
+            @test y_sp[1].lo !== y_sp[1].hi
+            @test y_sp[2].lo == 15 && y_sp[2].hi == 15
+            E._vsc_mpfr_set_si!(y_sp[1].lo, Clong(-99), E._VSC_MPFR_RN)
+            @test y_sp[1].hi == 0
+            @test y_sp[3].lo == 0 && y_sp[3].hi == 0
+            y_sp2 = E._vsc_affine_matvec(A_sp, x_sp)
+            @test y_sp2[1].lo == 0 && y_sp2[1].hi == 0 && y_sp2[3].lo == 0
 
-                # 3. Exact cancellation & outward enclosure in matvec, matmul, and lincomb_poly
-                big_v = Z(BigFloat(10)^18)
-                neg_big_v = Z(-BigFloat(10)^18)
-                small_v = Z(BigFloat(1) / BigFloat(3))
-                A_can = [big_v neg_big_v small_v]
-                x_can = [Z(1), Z(1), Z(3)]
-                y_can = E._vsc_affine_matvec(A_can, x_can)
-                @test y_can[1].lo <= 1 <= y_can[1].hi
-                @test y_can[1].hi - y_can[1].lo < BigFloat(10)^(-25)
+            B_sp = [Z(0) Z(0); Z(2) Z(0); Z(0) Z(0)]
+            C_sp = E._vsc_affine_matmul(A_sp, B_sp)
+            @test C_sp[1, 1].lo !== C_sp[1, 2].lo
+            @test C_sp[1, 1].lo !== C_sp[3, 2].lo
+            @test C_sp[2, 1].lo == 6 && C_sp[2, 1].hi == 6
+            E._vsc_mpfr_set_si!(C_sp[1, 1].lo, Clong(77), E._VSC_MPFR_RN)
+            @test C_sp[1, 2].lo == 0 && C_sp[3, 2].lo == 0
 
-                p_can = [
-                    [big_v, Z(0), Z(2)],
-                    [neg_big_v, Z(0), Z(-2)],
-                    [small_v, Z(5), Z(0)],
-                ]
-                lc_can = E._vsc_affine_lincomb_poly([Z(1), Z(1), Z(3)], p_can)
-                @test lc_can[1].lo <= 1 <= lc_can[1].hi
-                @test lc_can[2].lo == 15 && lc_can[2].hi == 15
-                @test lc_can[3].lo == 0 && lc_can[3].hi == 0
+            # 3. Exact cancellation & outward enclosure in matvec, matmul, and lincomb_poly
+            big_v = Z(BigFloat(10)^18)
+            neg_big_v = Z(-BigFloat(10)^18)
+            small_v = Z(BigFloat(1) / BigFloat(3))
+            A_can = [big_v neg_big_v small_v]
+            x_can = [Z(1), Z(1), Z(3)]
+            y_can = E._vsc_affine_matvec(A_can, x_can)
+            @test y_can[1].lo <= 1 <= y_can[1].hi
+            @test y_can[1].hi - y_can[1].lo < BigFloat(10)^(-25)
 
-                # 4. Bernstein cache safety under n=0 non-aliasing, cache churn, and concurrent access
-                p0 = [Z(BigFloat(7))]
-                r0 = E._vsc_affine_bernstein_range(p0)
-                @test r0.lo !== p0[1].lo && r0.hi !== p0[1].hi
-                E._vsc_mpfr_set_si!(r0.lo, Clong(-5), E._VSC_MPFR_RN)
-                @test p0[1].lo == 7
+            p_can = [
+                [big_v, Z(0), Z(2)],
+                [neg_big_v, Z(0), Z(-2)],
+                [small_v, Z(5), Z(0)],
+            ]
+            lc_can = E._vsc_affine_lincomb_poly([Z(1), Z(1), Z(3)], p_can)
+            @test lc_can[1].lo <= 1 <= lc_can[1].hi
+            @test lc_can[2].lo == 15 && lc_can[2].hi == 15
+            @test lc_can[3].lo == 0 && lc_can[3].hi == 0
 
-                # Poly f(t) = 1 - 2t + t^2 = (1 - t)^2 on [0, 1], range [0, 1]
-                poly_q = [Z(1), Z(-2), Z(1)]
-                ref_q = E._vsc_affine_bernstein_range(poly_q)
-                @test ref_q.lo <= 0 && ref_q.hi >= 1
-                # Churn cache across many (prec, n) keys and evictions
-                for deg in 1:16
-                    for pr in (Clong(128), Clong(160), Clong(192), Clong(224), Clong(256))
-                        E._vsc_bernstein_weights(pr, deg)
-                    end
-                end
-                lock(E._VSC_BERNSTEIN_CACHE_LOCK) do
-                    empty!(E._VSC_BERNSTEIN_TABLE_CACHE)
-                end
-                tasks = [Threads.@spawn begin
-                    local_ok = true
-                    for iter in 1:25
-                        d = mod1(iter + tid, 12)
-                        p_vec = [Z(k == 1 ? 1 : (k == 2 ? -2 : (k == 3 ? 1 : 0))) for k in 1:(d + 1)]
-                        rng = E._vsc_affine_bernstein_range(p_vec)
-                        local_ok &= (rng.lo <= 0 && rng.hi >= 1)
-                    end
-                    local_ok
-                end for tid in 1:8]
-                @test all(fetch, tasks)
-                ref_q_after = E._vsc_affine_bernstein_range(poly_q)
-                @test ref_q_after.lo == ref_q.lo && ref_q_after.hi == ref_q.hi
-
-                # 5. Dimension mismatch checks before unchecked indexing
-                @test_throws DimensionMismatch E._vsc_affine_matvec(A_sp, [Z(1), Z(2)])
-                @test_throws DimensionMismatch E._vsc_affine_matmul(A_sp, [Z(1) Z(2); Z(3) Z(4)])
-                @test_throws DimensionMismatch E._vsc_affine_lincomb_poly([Z(1), Z(2)], p_can)
-                @test_throws DimensionMismatch E._vsc_affine_lincomb_poly(Z[], Vector{Z}[])
-                @test_throws DimensionMismatch E._vsc_affine_lincomb_poly([Z(1), Z(2)], [[Z(1), Z(2)], [Z(3)]])
-                @test_throws ArgumentError E._vsc_affine_bernstein_range(Z[])
+            # 4. Degree-48 (Windows x64 Int32 Clong-safe) and degree-50 exact rational Bernstein enclosure
+            w_lo48, w_hi48 = E._vsc_bernstein_weights(prec, 48)
+            all_w48_enclosed = true
+            for j in 0:48, k in 0:j
+                exact_r = binomial(big(j), big(k)) // binomial(big(48), big(k))
+                all_w48_enclosed &= (Rational{BigInt}(w_lo48[j + 1, k + 1]) <= exact_r <= Rational{BigInt}(w_hi48[j + 1, k + 1]))
             end
+            @test all_w48_enclosed
+            @test Rational{BigInt}(w_lo48[25, 25]) <= 1 // binomial(big(48), big(24)) <= Rational{BigInt}(w_hi48[25, 25])
+            @test Rational{BigInt}(w_lo48[11, 11]) <= 1 // binomial(big(48), big(10)) <= Rational{BigInt}(w_hi48[11, 11])
+
+            # Degree-48 polynomial (1 - t)^48 on [0, 1] has exact range [0, 1]
+            poly48 = [Z((iseven(k) ? 1 : -1) * binomial(big(48), big(k))) for k in 0:48]
+            rng48 = E._vsc_affine_bernstein_range(poly48)
+            @test Rational{BigInt}(rng48.lo) <= 0 // 1 && Rational{BigInt}(rng48.hi) >= 1 // 1
+            # Degree-50 fallback path (> 48) must also enclose without Int64/Clong overflow
+            poly50 = [Z((iseven(k) ? 1 : -1) * binomial(big(50), big(k))) for k in 0:50]
+            rng50 = E._vsc_affine_bernstein_range(poly50)
+            @test Rational{BigInt}(rng50.lo) <= 0 // 1 && Rational{BigInt}(rng50.hi) >= 1 // 1
+
+            # 5. Outward-directed wide-integer interval conversion & mixed arithmetic (both signs, 160-bit)
+            f49 = factorial(big(49))
+            f50 = factorial(big(50))
+            for val in (
+                f49, -f49, f50, -f50,
+                big(2)^200 + 1, -(big(2)^200 + 1),
+                Int64(6_540_715_896), -Int64(6_540_715_896),
+                Int64(32_247_603_683_100), -Int64(32_247_603_683_100),
+                Int128(10)^30 + 7, -(Int128(10)^30 + 7),
+                UInt128(10)^30 + 9,
+            )
+                iv = Z(val)
+                @test iv.lo !== iv.hi
+                @test Rational{BigInt}(iv.lo) <= Rational{BigInt}(val) <= Rational{BigInt}(iv.hi)
+            end
+            # 49! needs 163 bits, so 160-bit interval endpoints must strictly straddle 49! and -49!
+            iv49 = Z(f49)
+            iv49_neg = Z(-f49)
+            @test Rational{BigInt}(iv49.lo) < f49 < Rational{BigInt}(iv49.hi)
+            @test Rational{BigInt}(iv49_neg.lo) < -f49 < Rational{BigInt}(iv49_neg.hi)
+
+            # Mixed arithmetic with wide integers in denominators, products, and sums (zero slack)
+            h_exact = big(1) // (big(2)^129)
+            h_iv = Z(ldexp(BigFloat(1; precision=160), -129))
+            @test Rational{BigInt}(h_iv.lo) == h_exact == Rational{BigInt}(h_iv.hi)
+            p49 = foldl(*, Iterators.repeated(h_iv, 49))
+            p50 = p49 * h_iv
+            expr_pos = Z(35) * (p49 / f49 + p50 / f50)
+            truth_pos = 35 * (h_exact^49 // f49 + h_exact^50 // f50)
+            @test Rational{BigInt}(expr_pos.lo) <= truth_pos <= Rational{BigInt}(expr_pos.hi)
+
+            expr_neg = Z(-35) * (p49 / (-f49) + p50 / (-f50))
+            @test Rational{BigInt}(expr_neg.lo) <= truth_pos <= Rational{BigInt}(expr_neg.hi)
+
+            # Wide Int64 exceeding Int32 range (critical on Windows x64 where Clong === Int32)
+            wide_k = Int(32_247_603_683_100)
+            a_unit = Z(BigFloat(7) / BigFloat(3))
+            @test Rational{BigInt}((a_unit * wide_k).lo) <= Rational{BigInt}(a_unit.lo) * wide_k
+            @test Rational{BigInt}((a_unit * wide_k).hi) >= Rational{BigInt}(a_unit.hi) * wide_k
+            @test Rational{BigInt}((a_unit * (-wide_k)).lo) <= Rational{BigInt}(a_unit.hi) * (-wide_k)
+            @test Rational{BigInt}((a_unit * (-wide_k)).hi) >= Rational{BigInt}(a_unit.lo) * (-wide_k)
+            @test Rational{BigInt}((a_unit / wide_k).lo) <= Rational{BigInt}(a_unit.lo) // wide_k
+            @test Rational{BigInt}((a_unit / wide_k).hi) >= Rational{BigInt}(a_unit.hi) // wide_k
+            @test Rational{BigInt}((a_unit + wide_k).lo) <= Rational{BigInt}(a_unit.lo) + wide_k
+            @test Rational{BigInt}((a_unit + wide_k).hi) >= Rational{BigInt}(a_unit.hi) + wide_k
+            @test Rational{BigInt}((wide_k - a_unit).lo) <= wide_k - Rational{BigInt}(a_unit.hi)
+            @test Rational{BigInt}((wide_k - a_unit).hi) >= wide_k - Rational{BigInt}(a_unit.lo)
+
+            # 6. Bernstein cache safety under n=0 non-aliasing, cache churn, and concurrent access
+            p0 = [Z(BigFloat(7))]
+            r0 = E._vsc_affine_bernstein_range(p0)
+            @test r0.lo !== p0[1].lo && r0.hi !== p0[1].hi
+            E._vsc_mpfr_set_si!(r0.lo, Clong(-5), E._VSC_MPFR_RN)
+            @test p0[1].lo == 7
+
+            poly_q = [Z(1), Z(-2), Z(1)]
+            ref_q = E._vsc_affine_bernstein_range(poly_q)
+            @test ref_q.lo <= 0 && ref_q.hi >= 1
+            for deg in 1:16
+                for pr in (Clong(128), Clong(160), Clong(192), Clong(224), Clong(256))
+                    E._vsc_bernstein_weights(pr, deg)
+                end
+            end
+            lock(E._VSC_BERNSTEIN_CACHE_LOCK) do
+                empty!(E._VSC_BERNSTEIN_TABLE_CACHE)
+            end
+            tasks = [Threads.@spawn begin
+                local_ok = true
+                for iter in 1:25
+                    d = mod1(iter + tid, 12)
+                    p_vec = [Z(k == 1 ? 1 : (k == 2 ? -2 : (k == 3 ? 1 : 0))) for k in 1:(d + 1)]
+                    rng = E._vsc_affine_bernstein_range(p_vec)
+                    local_ok &= (rng.lo <= 0 && rng.hi >= 1)
+                end
+                local_ok
+            end for tid in 1:8]
+            @test all(fetch, tasks)
+            ref_q_after = E._vsc_affine_bernstein_range(poly_q)
+            @test ref_q_after.lo == ref_q.lo && ref_q_after.hi == ref_q.hi
+
+            # 7. Dimension mismatch checks before unchecked indexing
+            @test_throws DimensionMismatch E._vsc_affine_matvec(A_sp, [Z(1), Z(2)])
+            @test_throws DimensionMismatch E._vsc_affine_matmul(A_sp, [Z(1) Z(2); Z(3) Z(4)])
+            @test_throws DimensionMismatch E._vsc_affine_lincomb_poly([Z(1), Z(2)], p_can)
+            @test_throws DimensionMismatch E._vsc_affine_lincomb_poly(Z[], Vector{Z}[])
+            @test_throws DimensionMismatch E._vsc_affine_lincomb_poly([Z(1), Z(2)], [[Z(1), Z(2)], [Z(3)]])
+            @test_throws ArgumentError E._vsc_affine_bernstein_range(Z[])
         end
     end
 end

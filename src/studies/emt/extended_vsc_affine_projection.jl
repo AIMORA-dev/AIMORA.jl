@@ -4,16 +4,6 @@ struct _VSCAffineInterval
     lo::BigFloat
     hi::BigFloat
 end
-function _VSCAffineInterval(v::Real)
-    b = BigFloat(v)
-    return _VSCAffineInterval(b, b)
-end
-Base.convert(::Type{_VSCAffineInterval},v::Real)=_VSCAffineInterval(v)
-Base.zero(::Type{_VSCAffineInterval})=_VSCAffineInterval(0)
-Base.zero(::_VSCAffineInterval)=zero(_VSCAffineInterval)
-Base.one(::Type{_VSCAffineInterval})=_VSCAffineInterval(1)
-Base.one(::_VSCAffineInterval)=one(_VSCAffineInterval)
-_vsc_affine_bounds(lo,hi)=_VSCAffineInterval(prevfloat(lo),nextfloat(hi))
 const _VSC_MPFR_DN = Base.MPFR.MPFRRoundDown
 const _VSC_MPFR_UP = Base.MPFR.MPFRRoundUp
 const _VSC_MPFR_RN = Base.MPFR.MPFRRoundNearest
@@ -30,10 +20,66 @@ end
     ccall((:mpfr_set_si, :libmpfr), Int32, (Ref{BigFloat}, Clong, _VSC_MPFR_RM), z, a, rm)
     return z
 end
+@inline function _vsc_mpfr_set_z!(z::BigFloat, a::BigInt, rm::_VSC_MPFR_RM)
+    ccall((:mpfr_set_z, :libmpfr), Int32, (Ref{BigFloat}, Ref{BigInt}, _VSC_MPFR_RM), z, a, rm)
+    return z
+end
 @inline function _vsc_mpfr_set_d!(z::BigFloat, a::Float64, rm::_VSC_MPFR_RM)
     ccall((:mpfr_set_d, :libmpfr), Int32, (Ref{BigFloat}, Cdouble, _VSC_MPFR_RM), z, a, rm)
     return z
 end
+
+function _vsc_iv_from_int(v::Integer, prec::Clong)
+    lo = _vsc_bf_new(prec)
+    hi = _vsc_bf_new(prec)
+    if v isa Signed && typemin(Clong) <= v <= typemax(Clong)
+        c = Clong(v)
+        _vsc_mpfr_set_si!(lo, c, _VSC_MPFR_DN)
+        _vsc_mpfr_set_si!(hi, c, _VSC_MPFR_UP)
+    else
+        bz = v isa BigInt ? v : BigInt(v)
+        _vsc_mpfr_set_z!(lo, bz, _VSC_MPFR_DN)
+        _vsc_mpfr_set_z!(hi, bz, _VSC_MPFR_UP)
+    end
+    return _VSCAffineInterval(lo, hi)
+end
+
+function _VSCAffineInterval(v::BigFloat)
+    prec = v.prec
+    lo = _vsc_bf_new(prec)
+    hi = _vsc_bf_new(prec)
+    _vsc_mpfr_set!(lo, v, _VSC_MPFR_DN)
+    _vsc_mpfr_set!(hi, v, _VSC_MPFR_UP)
+    return _VSCAffineInterval(lo, hi)
+end
+function _VSCAffineInterval(v::BigInt)
+    prec = Clong(precision(BigFloat))
+    lo = _vsc_bf_new(prec)
+    hi = _vsc_bf_new(prec)
+    _vsc_mpfr_set_z!(lo, v, _VSC_MPFR_DN)
+    _vsc_mpfr_set_z!(hi, v, _VSC_MPFR_UP)
+    return _VSCAffineInterval(lo, hi)
+end
+_VSCAffineInterval(v::Integer) = _vsc_iv_from_int(v, Clong(precision(BigFloat)))
+function _VSCAffineInterval(v::Float64)
+    prec = Clong(precision(BigFloat))
+    lo = _vsc_bf_new(prec)
+    hi = _vsc_bf_new(prec)
+    _vsc_mpfr_set_d!(lo, v, _VSC_MPFR_DN)
+    _vsc_mpfr_set_d!(hi, v, _VSC_MPFR_UP)
+    return _VSCAffineInterval(lo, hi)
+end
+function _VSCAffineInterval(v::Real)
+    lo = setrounding(() -> BigFloat(v), BigFloat, RoundDown)
+    hi = setrounding(() -> BigFloat(v), BigFloat, RoundUp)
+    return _VSCAffineInterval(lo, hi)
+end
+Base.convert(::Type{_VSCAffineInterval},v::Real)=_VSCAffineInterval(v)
+Base.zero(::Type{_VSCAffineInterval})=_VSCAffineInterval(0)
+Base.zero(::_VSCAffineInterval)=zero(_VSCAffineInterval)
+Base.one(::Type{_VSCAffineInterval})=_VSCAffineInterval(1)
+Base.one(::_VSCAffineInterval)=one(_VSCAffineInterval)
+_vsc_affine_bounds(lo,hi)=_VSCAffineInterval(prevfloat(lo),nextfloat(hi))
 @inline function _vsc_mpfr_add!(z::BigFloat, a::BigFloat, b::BigFloat, rm::_VSC_MPFR_RM)
     ccall((:mpfr_add, :libmpfr), Int32, (Ref{BigFloat}, Ref{BigFloat}, Ref{BigFloat}, _VSC_MPFR_RM), z, a, b, rm)
     return z
@@ -288,6 +334,9 @@ end
 function Base.:*(a::_VSCAffineInterval, k::Int)
     k == 1 && return a
     prec = a.lo.prec
+    if !(typemin(Clong) <= k <= typemax(Clong))
+        return a * _vsc_iv_from_int(k, prec)
+    end
     lo = _vsc_bf_new(prec)
     hi = _vsc_bf_new(prec)
     if k == 0
@@ -309,6 +358,9 @@ function Base.:/(a::_VSCAffineInterval, k::Int)
     k == 1 && return a
     _vsc_iv_iszero(a) && return a
     prec = a.lo.prec
+    if !(typemin(Clong) <= k <= typemax(Clong))
+        return a / _vsc_iv_from_int(k, prec)
+    end
     lo = _vsc_bf_new(prec)
     hi = _vsc_bf_new(prec)
     if k > 0
@@ -389,6 +441,9 @@ end
 function Base.:+(a::_VSCAffineInterval, k::Int)
     k == 0 && return a
     prec = a.lo.prec
+    if !(typemin(Clong) <= k <= typemax(Clong))
+        return a + _vsc_iv_from_int(k, prec)
+    end
     lo = _vsc_bf_new(prec); hi = _vsc_bf_new(prec)
     ccall((:mpfr_add_si, :libmpfr), Int32, (Ref{BigFloat}, Ref{BigFloat}, Clong, _VSC_MPFR_RM), lo, a.lo, Clong(k), _VSC_MPFR_DN)
     ccall((:mpfr_add_si, :libmpfr), Int32, (Ref{BigFloat}, Ref{BigFloat}, Clong, _VSC_MPFR_RM), hi, a.hi, Clong(k), _VSC_MPFR_UP)
@@ -399,6 +454,9 @@ Base.:+(k::Int, a::_VSCAffineInterval) = a + k
 function Base.:-(a::_VSCAffineInterval, k::Int)
     k == 0 && return a
     prec = a.lo.prec
+    if !(typemin(Clong) <= k <= typemax(Clong))
+        return a - _vsc_iv_from_int(k, prec)
+    end
     lo = _vsc_bf_new(prec); hi = _vsc_bf_new(prec)
     ccall((:mpfr_sub_si, :libmpfr), Int32, (Ref{BigFloat}, Ref{BigFloat}, Clong, _VSC_MPFR_RM), lo, a.lo, Clong(k), _VSC_MPFR_DN)
     ccall((:mpfr_sub_si, :libmpfr), Int32, (Ref{BigFloat}, Ref{BigFloat}, Clong, _VSC_MPFR_RM), hi, a.hi, Clong(k), _VSC_MPFR_UP)
@@ -406,6 +464,9 @@ function Base.:-(a::_VSCAffineInterval, k::Int)
 end
 function Base.:-(k::Int, a::_VSCAffineInterval)
     prec = a.lo.prec
+    if !(typemin(Clong) <= k <= typemax(Clong))
+        return _vsc_iv_from_int(k, prec) - a
+    end
     lo = _vsc_bf_new(prec); hi = _vsc_bf_new(prec)
     ccall((:mpfr_si_sub, :libmpfr), Int32, (Ref{BigFloat}, Clong, Ref{BigFloat}, _VSC_MPFR_RM), lo, Clong(k), a.hi, _VSC_MPFR_DN)
     ccall((:mpfr_si_sub, :libmpfr), Int32, (Ref{BigFloat}, Clong, Ref{BigFloat}, _VSC_MPFR_RM), hi, Clong(k), a.lo, _VSC_MPFR_UP)
@@ -620,15 +681,21 @@ const _VSC_BERNSTEIN_CACHE_MAX_ENTRIES = 256
 function _vsc_build_bernstein_weights(prec::Clong, n::Int)
     w_lo = Matrix{BigFloat}(undef, n + 1, n + 1)
     w_hi = Matrix{BigFloat}(undef, n + 1, n + 1)
-    num = _vsc_bf_new(prec)
-    den = _vsc_bf_new(prec)
+    num_lo = _vsc_bf_new(prec)
+    num_hi = _vsc_bf_new(prec)
+    den_lo = _vsc_bf_new(prec)
+    den_hi = _vsc_bf_new(prec)
     for j in 0:n, k in 0:j
-        _vsc_mpfr_set_si!(num, Clong(binomial(j, k)), _VSC_MPFR_RN)
-        _vsc_mpfr_set_si!(den, Clong(binomial(n, k)), _VSC_MPFR_RN)
+        bj = binomial(big(j), big(k))
+        bn = binomial(big(n), big(k))
+        _vsc_mpfr_set_z!(num_lo, bj, _VSC_MPFR_DN)
+        _vsc_mpfr_set_z!(num_hi, bj, _VSC_MPFR_UP)
+        _vsc_mpfr_set_z!(den_lo, bn, _VSC_MPFR_DN)
+        _vsc_mpfr_set_z!(den_hi, bn, _VSC_MPFR_UP)
         lo = _vsc_bf_new(prec)
         hi = _vsc_bf_new(prec)
-        _vsc_mpfr_div!(lo, num, den, _VSC_MPFR_DN)
-        _vsc_mpfr_div!(hi, num, den, _VSC_MPFR_UP)
+        _vsc_mpfr_div!(lo, num_lo, den_hi, _VSC_MPFR_DN)
+        _vsc_mpfr_div!(hi, num_hi, den_lo, _VSC_MPFR_UP)
         w_lo[j + 1, k + 1] = lo
         w_hi[j + 1, k + 1] = hi
     end
@@ -696,7 +763,8 @@ function _vsc_affine_bernstein_range(poly::AbstractVector{_VSCAffineInterval})
         end
         return _VSCAffineInterval(res_lo, res_hi)
     end
-    coeff = [sum(poly[k + 1] * binomial(j, k) / binomial(n, k) for k in 0:j) for j in 0:n]
+    coeff = [sum(poly[k + 1] * _vsc_iv_from_int(binomial(big(j), big(k)), prec) /
+                 _vsc_iv_from_int(binomial(big(n), big(k)), prec) for k in 0:j) for j in 0:n]
     return _VSCAffineInterval(minimum(x -> x.lo, coeff), maximum(x -> x.hi, coeff))
 end
 
