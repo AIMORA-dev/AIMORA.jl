@@ -28,15 +28,13 @@ const PROFILES = Dict{Symbol,StudyInputProfile}(
         [
             spec(:buses, "Buses", "Bus names, voltage bases, and bus types."),
             spec(:branches, "Branches", "Lines, cables, and transformers needed to connect the network."),
-            spec(:sources, "Sources", "Slack/grid sources or generator voltage setpoints."),
-            spec(:loads, "Loads", "Active and reactive power demand.", unit = "MW/Mvar or pu"),
+            spec(:sources, "Sources", "One fixed grid voltage and angle per energized radial island."),
+            spec(:loads, "Loads", "Active and reactive power demand.", unit = "kW/kvar total three-phase"),
         ],
         [
-            spec(:controls, "Controls", "Tap changers, switched shunts, and voltage control settings."),
-            spec(:limits, "Limits", "Voltage, loading, and reactive limits."),
-            spec(:scenarios, "Scenarios", "Load/generation cases and operating variants."),
+            spec(:scenarios, "Scenarios", "Separate fixed load and switch snapshots."),
         ];
-        notes = "Power flow needs the electrical network and operating injections, not EMT timestep data.",
+        notes = "Radial ABC prototype with fixed grids, PQ loads, ideal switches, series cables and series-only nominal Yy0 transformers.",
     ),
 
     :short_circuit => StudyInputProfile(
