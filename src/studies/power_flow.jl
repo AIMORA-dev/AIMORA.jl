@@ -141,7 +141,20 @@ struct OperatingPointResult
     buses::Vector{BusResult}
     branches::Vector{BranchResult}
     terminals::Vector{TerminalResult}
+    output_digest::String
+    function OperatingPointResult(revision,signature,status,diagnostics,iterations,mismatch,buses,branches,terminals)
+        # Bind the stored values after the conversions of the nine-argument constructor.
+        fields = Tuple{fieldtypes(OperatingPointResult)[1:9]...}
+        data = convert(fields, (revision,signature,status,diagnostics,iterations,mismatch,buses,branches,terminals))
+        new(data...,output_identity(data))
+    end
 end
+
+# Keep type names independent of imports in the caller's Main module.
+identity_repr(x) = repr(x; context=(:limit=>false, :module=>Base))
+output_identity(data) = bytes2hex(sha256(identity_repr(data)))
+intact(r::OperatingPointResult) = r.output_digest == output_identity((r.revision,r.signature,
+    r.status,r.diagnostics,r.iterations,r.mismatch_pu,r.buses,r.branches,r.terminals))
 
 closed(x::Union{Cable,Breaker}) = x.closed
 closed(::Transformer) = true
@@ -269,7 +282,19 @@ function failure(c, status, diagnostics, iterations=0, mismatch=nothing)
         mismatch, BusResult[], BranchResult[], TerminalResult[])
 end
 
-signature(c::BalancedCase) = bytes2hex(sha256("balanced-radial-v1\n" * repr(c; context=:limit=>false)))
+signature(c::BalancedCase) = bytes2hex(sha256("balanced-radial-v1\n" * identity_repr(c)))
+
+"""Check a converged operating point against its input and original output rows.
+
+Call before displaying a result after an edit. The digest detects mutation of a
+constructed result. It cannot authenticate the creator or certify a new solve.
+"""
+current_result(c::BalancedCase, r::OperatingPointResult) = _current_result(c, r, c.revision)
+
+function _current_result(c, r, revision)
+    r.status === :converged && revision == r.revision && intact(r) &&
+        signature(c) == r.signature && isempty(validate_case(c))
+end
 
 """Run one snapshot through the active backend. Never returns partial voltages on failure."""
 function run_power_flow(c::BalancedCase)
