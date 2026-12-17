@@ -147,6 +147,9 @@ function prepare_nonlinear_device_step!(
     return nothing
 end
 
+# Devices with a persistent clock supply the accepted origin for relative event probes.
+nonlinear_device_grid_origin(device, right_time_s, step_s) = nothing
+
 """Prepare an event-localized companion; unqualified devices keep their normal step guard."""
 prepare_nonlinear_device_event_substep!(
     device,

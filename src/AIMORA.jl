@@ -9,6 +9,7 @@ include("studies/emt/dassl_class_contracts.jl")
 # Public, dependency-light engineering core.
 include("core/study.jl")
 include("models/coupled_line_fitting.jl")
+include("models/physical_parameters.jl")
 include("models/coupled_line_runtime.jl")
 include("core/validation.jl")
 include("core/inputs.jl")

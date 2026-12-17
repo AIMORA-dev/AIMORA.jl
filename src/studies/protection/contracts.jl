@@ -185,6 +185,7 @@ function protection_measurement(
     stage::ProtectionMeasurementStage=ProtectionInstantaneousStage,
     sequence::Symbol=:positive,
 )
+    MeasurementChains._validate_sample(sample, measurement_chain_signature(specification))
     channel_index = findfirst(==(channel), specification.channel_names)
     channel_index === nothing && throw(ArgumentError(
         "protection channel $channel is absent from measurement $(specification.id)",

@@ -255,6 +255,7 @@ end
     acquisition = MeasurementAcquisitionSettings(
         tick_s=1.0e-3,
         sample_period_ticks=1,
+        delay_ticks=2,
         window_weights_newest_first=ones(4),
         nominal_frequency_hz=50.0,
         maximum_retained_samples=4,
@@ -274,7 +275,10 @@ end
         maximum_timestep_s=1.0e-3,
         provenance=_PROTECTION_MEASUREMENT_PROVENANCE,
     )
-    sample = MeasurementSample(
+    # Synthetic adapter fixture with independently specified stage values.
+    measurements = AIMORA.MeasurementChains
+    chain = measurements.measurement_chain_signature(specification)
+    fields = (
         10,
         12,
         0.010,
@@ -287,8 +291,8 @@ end
         (zero=0.1 + 0.2im, positive=4.0 + 3.0im, negative=0.3 - 0.1im),
         49.9,
         :valid,
-        repeat("b", 64),
     )
+    sample = MeasurementSample(fields..., measurements._sample_signature(chain, fields...))
     instantaneous = protection_measurement(
         sample,
         specification,
@@ -332,7 +336,7 @@ end
     @test frequency.value == 49.9 + 0.0im
     @test length(frequency.deterministic_signature_sha256) == 64
 
-    clipped_sample = MeasurementSample(
+    clipped_fields = (
         sample.source_tick,
         sample.release_tick,
         sample.source_time_s,
@@ -345,7 +349,14 @@ end
         sample.sequence_phasors,
         sample.frequency_hz,
         sample.quality,
-        sample.deterministic_signature_sha256,
+    )
+    @test_throws ArgumentError protection_measurement(
+        MeasurementSample(clipped_fields..., sample.deterministic_signature_sha256),
+        specification,
+        :phase_a,
+    )
+    clipped_sample = MeasurementSample(
+        clipped_fields..., measurements._sample_signature(chain, clipped_fields...),
     )
     clipped_frequency = protection_measurement(
         clipped_sample,

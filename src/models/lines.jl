@@ -14,5 +14,7 @@ include(joinpath(@__DIR__, "lines", "historical_overhead_earth.jl"))
 include(joinpath(@__DIR__, "lines", "overhead_line_constants.jl"))
 include(joinpath(@__DIR__, "lines", "nested_cable_matrices.jl"))
 include(joinpath(@__DIR__, "lines", "wideband_parameters.jl"))
+include(joinpath(@__DIR__, "lines", "primitive.jl"))
+include(joinpath(@__DIR__, "lines", "conductor_sections.jl"))
 
 end

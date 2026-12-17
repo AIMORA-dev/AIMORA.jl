@@ -156,24 +156,26 @@ function _switching_chopper_carrier_gate(study, step_index)
     duty == 0.0 && return false
     duty == 1.0 && return true
     timing = study.specification.timing
+    # Admission requires integral carrier and edge counts. Preserve those
+    # counts over all periods, including pulses like 29/100 of a cycle.
     frequency = timing.carrier_frequency_hz
-    half_duty = duty / 2.0
-    cycles_per_step = frequency * timing.fixed_step_s
-    start_cycle = frequency * study.start_time_s
-    cycle = floor(fma(step_index, cycles_per_step, start_cycle))
-    period_steps = inv(cycles_per_step)
-    start_step = study.start_time_s / timing.fixed_step_s
-    if !isfinite(period_steps) || iszero(period_steps) || !isfinite(start_step)
-        phase = mod(fma(step_index, cycles_per_step, start_cycle), 1.0)
-        return phase <= half_duty || phase > 1.0 - half_duty
-    end
+    period, half_width = ConverterSystems._chopper_pwm_ticks(timing, duty)
 
-    # Compare the carrier edges against the integer integration clock. The
-    # endpoint belongs to the interval approached from earlier times.
-    cycle_start_step = fma(cycle, period_steps, -start_step)
-    off_edge_step = fma(half_duty, period_steps, cycle_start_step)
-    on_edge_step = fma(1.0 - half_duty, period_steps, cycle_start_step)
-    return step_index <= off_edge_step || step_index > on_edge_step
+    # Each edge belongs to the interval ending there. A fractional origin
+    # therefore selects the next tick. Compare to the represented absolute
+    # carrier tick before rounding up, keeping either adjacent Float64 distinct.
+    origin = 0
+    if !iszero(study.start_time_s)
+        rate = Rational{BigInt}(frequency) * period
+        position = Rational{BigInt}(study.start_time_s) * rate
+        nearest = round(BigInt, position)
+        tick = Float64(nearest / rate) == study.start_time_s ? nearest : ceil(BigInt, position)
+        origin = Int(mod(tick, period))
+    end
+    tick_in_period = mod(step_index, period)
+    remaining = period - origin
+    phase = tick_in_period >= remaining ? tick_in_period - remaining : origin + tick_in_period
+    return phase <= half_width || phase > period - half_width
 end
 
 function _switching_chopper_gate_state(study, step_index, time_s)
