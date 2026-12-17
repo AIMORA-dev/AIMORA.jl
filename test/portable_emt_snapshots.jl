@@ -524,6 +524,26 @@ end
         @test duplicate isa AIMORA.PortableSnapshots.PortableSnapshotFailure
         @test duplicate.code == :noncanonical_order
 
+        # Reproduce an inconsistent reader declaration with both hashes valid.
+        snapshots = AIMORA.PortableSnapshots
+        record = snapshots._metadata_record(snapshot.metadata)
+        encoded = snapshots._portable_value_bytes(record)
+        index = only(findall(field -> first(field) == "minimum_reader_version", record.fields))
+        record.fields[index] = "minimum_reader_version" => "1.0"
+        replacement = snapshots._portable_value_bytes(record)
+        body = bytes[1:(end - 32)]
+        span = portable_snapshot_byte_sequence_range(body, vcat(sha256(encoded), encoded))
+        body[span] .= vcat(sha256(replacement), replacement)
+        invalid_path = joinpath(directory, "inconsistent-reader.aimora-snapshot")
+        write(invalid_path, portable_snapshot_reseal_body(body))
+        for decode in (snapshots.inspect_portable_emt_snapshot, snapshots.read_portable_emt_snapshot)
+            failure = portable_snapshot_caught_failure() do
+                decode(invalid_path)
+            end
+            @test failure isa snapshots.PortableSnapshotFailure
+            @test failure.code == :reader_version_mismatch
+        end
+
         legacy_path = joinpath(directory, "legacy-minor-zero.aimora-snapshot")
         legacy_bytes = AIMORA.PortableSnapshots._portable_snapshot_bytes(
             snapshot;

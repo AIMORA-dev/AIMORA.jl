@@ -541,6 +541,8 @@ end
     )
     @test overrun_result.failure.code == :deadline_overrun
     @test overrun_result.accepted_steps == 0
+    @test overrun_interface.sequence == 0
+    @test overrun_result.final_input_values == [1.0]
     @test overrun_state == [0.0]
     @test overrun_result.safety.latched
     @test overrun_interface.output_values == [0.0]
@@ -560,6 +562,7 @@ end
     )
     function multichannel_step!(state, inputs, outputs, step, time_s, step_s)
         model_step!(state, inputs, outputs, step, time_s, step_s)
+        step == 1 && (inputs[1] = -4.0)
         outputs[2] = step == 1 ? NaN : -state[1]
         return nothing
     end
@@ -574,6 +577,10 @@ end
     @test failure_result.failure.logical_step == 1
     @test failure_result.accepted_steps == failure_interface.sequence == 1
     @test failure_state == [0.01]
+    @test failure_result.final_input_values == failure_interface.input_values == [1.0 - 0.1 * 0.01]
+    @test_throws ArgumentError realtime.prepare_realtime_target(
+        failure_target, reverse(multi_channels), failure_interface,
+    )
     @test failure_result.safety.latched
     @test !failure_interface.prepared
     @test failure_result.safety.safe_output_values == [-2.0, 1.25]

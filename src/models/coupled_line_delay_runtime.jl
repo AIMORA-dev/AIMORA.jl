@@ -101,6 +101,7 @@ end
 
 mutable struct CoupledLineDelayRuntimeState
     preparation::CoupledLineDelayRuntimePreparation
+    left_history::Array{Float64,3}
     outgoing_history::Array{Float64,3}
     previous_local_voltage_v::Matrix{Float64}
     previous_series_current_a::Matrix{Float64}
@@ -122,13 +123,15 @@ function coupled_line_runtime_state(preparation::CoupledLineDelayRuntimePreparat
     sections = preparation.model.section_count
     return CoupledLineDelayRuntimeState(preparation,
         zeros(n,4sections,preparation.history_length),
+        zeros(n,4sections,preparation.history_length),
         zeros(n,2sections),zeros(n,sections),zeros(n,length(preparation.section_residues_ohm),sections),
         zeros(2n),zeros(2n),zeros(2n),0,0.0,0.0,0.0,0.0,0.0,0.0)
 end
 
-function _coupled_delay_waves(state::CoupledLineDelayRuntimeState, tick::Int)
+function _coupled_delay_waves(state::CoupledLineDelayRuntimeState, tick::Int; right=false)
     prep = state.preparation
     history = state.outgoing_history
+    endpoints = right ? history : state.left_history
     incoming = Matrix{Float64}(undef,size(history,1),size(history,2))
     power = 0.0
     interpolation_loss = 0.0
@@ -137,10 +140,11 @@ function _coupled_delay_waves(state::CoupledLineDelayRuntimeState, tick::Int)
         for phase in axes(incoming,1)
             lag = prep.delay_steps[phase,cld(port,2)]
             fraction = prep.delay_fractions[phase]
-            first = history[phase,opposite,mod1(tick-lag,prep.history_length)]
-            second = history[phase,opposite,mod1(tick-lag-1,prep.history_length)]
+            first = endpoints[phase,opposite,mod1(tick-lag,prep.history_length)]
+            second = endpoints[phase,opposite,mod1(tick-lag-1,prep.history_length)]
             third = history[phase,opposite,mod1(tick-lag-2,prep.history_length)]
-            mid_a,mid_b = (first+second)/2,(second+third)/2
+            previous = history[phase,opposite,mod1(tick-lag-1,prep.history_length)]
+            mid_a,mid_b = (first+previous)/2,(second+third)/2
             incoming[phase,port] = (1-fraction)*first + fraction*second
             power += (1-fraction)*mid_a^2 + fraction*mid_b^2
             interpolation_loss += fraction*(1-fraction)*(mid_a-mid_b)^2
@@ -246,6 +250,7 @@ function accept_coupled_line_runtime_step!(state::CoupledLineDelayRuntimeState,v
 
     # The next stamp reads lagged surrounding endpoints only. Its history can
     # depend on this accepted outgoing wave if a modal delay is one step.
+    state.left_history[:,:,mod1(tick,prep.history_length)] .= outgoing
     state.outgoing_history[:,:,mod1(tick,prep.history_length)] .= outgoing
     next_incoming,_,_ = _coupled_delay_waves(state,tick+1)
     state.previous_local_voltage_v .= local_voltage
@@ -279,14 +284,14 @@ function initialize_coupled_line_runtime_deenergized!(state::CoupledLineDelayRun
 end
 
 const CoupledLineDelayPayload = NamedTuple{
-    (:waves,:node_voltages,:series_currents,:relaxation,
+    (:waves,:left_waves,:node_voltages,:series_currents,:relaxation,
      :terminal_voltage,:terminal_current,:history_current,:tick,:time_s,:ledger),
-    Tuple{Array{Float64,3},Matrix{Float64},Matrix{Float64},Array{Float64,3},
+    Tuple{Array{Float64,3},Array{Float64,3},Matrix{Float64},Matrix{Float64},Array{Float64,3},
           Vector{Float64},Vector{Float64},Vector{Float64},Int,Float64,NTuple{5,Float64}},
 }
 
 function _coupled_delay_payload(state)
-    return (waves=state.outgoing_history,node_voltages=state.previous_local_voltage_v,
+    return (waves=state.outgoing_history,left_waves=state.left_history,node_voltages=state.previous_local_voltage_v,
         series_currents=state.previous_series_current_a,relaxation=state.relaxation_current_a,
         terminal_voltage=state.terminal_voltage_v,terminal_current=state.terminal_current_a,
         history_current=state.history_current_a,tick=state.accepted_step_count,
@@ -296,7 +301,7 @@ end
 
 function _copy_coupled_delay_state!(state,payload::CoupledLineDelayPayload)
     destinations = _coupled_delay_payload(state)
-    for (destination,source) in zip(first(values(destinations),7),first(values(payload),7))
+    for (destination,source) in zip(first(values(destinations),8),first(values(payload),8))
         copyto!(destination,source)
     end
     state.accepted_step_count = payload.tick
@@ -315,7 +320,7 @@ end
 function _coupled_delay_snapshot_signature(preparation,payload)
     _runtime_sha256() do io
         _write_runtime_value(io,preparation)
-        for array in first(values(payload),7)
+        for array in first(values(payload),length(payload)-3)
             _write_runtime_values(io,size(array))
             _write_runtime_values(io,array)
         end
@@ -338,7 +343,7 @@ function restore_coupled_line_runtime_snapshot!(state::CoupledLineDelayRuntimeSt
         throw(ArgumentError("coupled delay snapshot identity or preparation changed"))
     saved = snapshot.payload
     existing = _coupled_delay_payload(state)
-    for (dest,source) in zip(first(values(existing),7),first(values(saved),7))
+    for (dest,source) in zip(first(values(existing),8),first(values(saved),8))
         size(dest)==size(source) && all(isfinite,source) ||
             throw(ArgumentError("coupled delay snapshot state dimensions or values are invalid"))
     end
@@ -349,30 +354,39 @@ function restore_coupled_line_runtime_snapshot!(state::CoupledLineDelayRuntimeSt
 end
 
 function _coupled_line_runtime_snapshot_dictionary(snapshot::CoupledLineDelayRuntimeSnapshot)
-    data = Dict{String,Any}("schema"=>"aimora.coupled_delay_line_snapshot.v1",
+    data = Dict{String,Any}("schema"=>"aimora.coupled_delay_line_snapshot.v2",
         "preparation_signature"=>snapshot.preparation_signature,"signature"=>snapshot.signature,
         "tick"=>snapshot.payload.tick,"time_s"=>snapshot.payload.time_s,
         "ledger"=>collect(snapshot.payload.ledger))
-    for (name,array) in zip(first(keys(snapshot.payload),7),first(values(snapshot.payload),7))
+    for (name,array) in zip(first(keys(snapshot.payload),8),first(values(snapshot.payload),8))
         data[String(name)] = Dict("shape"=>collect(size(array)),"values"=>vec(array))
     end
     return data
 end
 
 function _coupled_delay_snapshot_from_dictionary(data)
-    get(data,"schema","")=="aimora.coupled_delay_line_snapshot.v1" ||
+    old = get(data,"schema","")=="aimora.coupled_delay_line_snapshot.v1"
+    old || get(data,"schema","")=="aimora.coupled_delay_line_snapshot.v2" ||
         throw(ArgumentError("unsupported coupled delay runtime snapshot schema"))
     function array(name)
         values = data[name]
         return Array(reshape(Float64.(values["values"]),Int.(values["shape"])...))
     end
-    payload = (waves=array("waves"),node_voltages=array("node_voltages"),
+    payload = (waves=array("waves"),left_waves=array(old ? "waves" : "left_waves"),node_voltages=array("node_voltages"),
         series_currents=array("series_currents"),relaxation=array("relaxation"),
         terminal_voltage=array("terminal_voltage"),terminal_current=array("terminal_current"),
         history_current=array("history_current"),tick=Int(data["tick"]),
         time_s=Float64(data["time_s"]),ledger=Tuple(Float64.(data["ledger"])))
-    return CoupledLineDelayRuntimeSnapshot(
-        String(data["preparation_signature"]),payload,String(data["signature"]))
+    preparation = String(data["preparation_signature"])
+    signature = String(data["signature"])
+    if old
+        # A v1 wave sample had no jump. Authenticate before expanding it.
+        legacy = Base.structdiff(payload,(left_waves=nothing,))
+        signature == _coupled_delay_snapshot_signature(preparation,legacy) ||
+            throw(ArgumentError("invalid legacy delay snapshot signature"))
+        signature = _coupled_delay_snapshot_signature(preparation,payload)
+    end
+    return CoupledLineDelayRuntimeSnapshot(preparation,payload,signature)
 end
 
 function coupled_line_runtime_discrete_response(preparation::CoupledLineDelayRuntimePreparation,
@@ -405,4 +419,76 @@ function coupled_line_runtime_report_text(state::CoupledLineDelayRuntimeState)
         println(io,name,'=',value)
     end
     return String(take!(io))
+end
+
+# At an arrival or external switch the endpoint already recorded on the
+# left finishes the previous work interval. The right launch starts the next
+# interval without advancing either the ring or the relaxation states.
+function _delay_arrival(state::CoupledLineDelayRuntimeState)
+    tick = state.accepted_step_count
+    left = first(_coupled_delay_waves(state,tick))
+    right = first(_coupled_delay_waves(state,tick;right=true))
+    return left != right
+end
+
+function _fixed_state_companion(state::CoupledLineDelayRuntimeState)
+    prep = state.preparation
+    incoming = first(_coupled_delay_waves(state,state.accepted_step_count;right=true))
+    return (;incoming,conductance=prep.companion_admittance_s,
+        history=_coupled_delay_terminal_history(prep,incoming))
+end
+
+function _project_fixed_state!(state::CoupledLineDelayRuntimeState,b,voltage)
+    prep = state.preparation
+    n = length(prep.phase_order)
+    incoming = b.incoming
+    outgoing = similar(incoming)
+    outgoing[:,1] = prep.modal_voltage_inverse*voltage[1:n] - incoming[:,1]
+    outgoing[:,end] = prep.modal_voltage_inverse*voltage[n+1:2n] - incoming[:,end]
+    currents = similar(state.previous_series_current_a)
+    local_voltage = similar(state.previous_local_voltage_v)
+    series = prep.section_resistance_ohm + 2prep.local_node_inverse_ohm
+    for residue in prep.section_residues_ohm
+        series .+= residue
+    end
+    cond(series) <= prep.settings.maximum_condition_number ||
+        throw(ArgumentError("ill-conditioned fixed-state delay section"))
+    excitation = prep.model.modal_current_per_sqrt_w
+    worst = 0.0
+    for cell in axes(currents,2)
+        left,right = 4cell-2,4cell-1
+        ls,rs = 2excitation*incoming[:,left],2excitation*incoming[:,right]
+        rhs = prep.local_node_inverse_ohm*(ls-rs)
+        for (k,residue) in enumerate(prep.section_residues_ohm)
+            rhs .+= residue*state.relaxation_current_a[:,k,cell]
+        end
+        current = series \ rhs
+        vl = prep.local_node_inverse_ohm*(ls-current)
+        vr = prep.local_node_inverse_ohm*(rs+current)
+        local_voltage[:,2cell-1] = vl
+        local_voltage[:,2cell] = vr
+        currents[:,cell] = current
+        outgoing[:,left] = prep.modal_voltage_inverse*vl-incoming[:,left]
+        outgoing[:,right] = prep.modal_voltage_inverse*vr-incoming[:,right]
+        if cell < size(currents,2)
+            outgoing[:,right+1] = incoming[:,right+2]
+            outgoing[:,right+2] = incoming[:,right+1]
+        end
+        worst = max(worst,maximum(abs,excitation*(outgoing[:,left]-incoming[:,left]) +
+            prep.section_shunt_s*vl + current),maximum(abs,excitation*(outgoing[:,right]-incoming[:,right]) +
+            prep.section_shunt_s*vr - current))
+    end
+    terminal = b.conductance*voltage+b.history
+    worst <= prep.settings.kcl_absolute_tolerance_a && all(isfinite,terminal) &&
+        all(isfinite,outgoing) || throw(ArgumentError("invalid delay right limit"))
+    tick = state.accepted_step_count
+    state.outgoing_history[:,:,mod1(tick,prep.history_length)] .= outgoing
+    next = first(_coupled_delay_waves(state,tick+1))
+    state.history_current_a .= _coupled_delay_terminal_history(prep,next)
+    state.previous_local_voltage_v .= local_voltage
+    state.previous_series_current_a .= currents
+    state.terminal_voltage_v .= voltage
+    state.terminal_current_a .= terminal
+    state.maximum_kcl_residual_a = max(state.maximum_kcl_residual_a,worst)
+    return state
 end

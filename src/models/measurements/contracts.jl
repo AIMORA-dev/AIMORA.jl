@@ -559,6 +559,8 @@ end
 
 function measurement_chain_signature(specification::MeasurementChainSpecification)
     io = IOBuffer()
+    # Earlier frequency histories could contain unresolved sequence phases.
+    print(io, "scaled-rms-resolved-sequence-v2\n")
     for field in fieldnames(typeof(specification))
         _write_measurement_signature_value(io, getfield(specification, field))
         print(io, '\n')

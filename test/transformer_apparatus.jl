@@ -1587,6 +1587,30 @@ test_model_consistent_transformer_initialization()
         TransformerPublic.prepare_transformer_apparatus(specification),
         [1, 2],
     )
+    @testset "indexed grid followed by a short localized companion" begin
+        indexed = deepcopy(runtime)
+        dt = specification.settings.timestep_s
+        for k in 1:94
+            accept_transformer_test_step!(indexed, [10.0, -4.0], k * dt)
+            @test indexed.accepted_state.accepted_time_s == k * dt
+        end
+        origin = 94 * dt
+        duration = dt / 128
+        endpoint = origin + duration
+        before = TransformerPublic.transformer_apparatus_runtime_diagnostics(indexed)
+        for invalid in (origin, prevfloat(origin), nextfloat(endpoint))
+            @test_throws TransformerPublic.TransformerApparatusRefusal prepare_nonlinear_device_step!(
+                indexed, invalid, duration, :backward_euler,
+            )
+            @test isequal(TransformerPublic.transformer_apparatus_runtime_diagnostics(indexed), before)
+        end
+        accept_transformer_test_step!(
+            indexed, [9.0, -3.0], endpoint;
+            step_s=duration, companion_method=:backward_euler,
+        )
+        @test indexed.accepted_state.accepted_time_s == endpoint
+    end
+
     open_command = TransformerPublic.TransformerApparatusEventCommand(
         :primary_breaker_opens,
         TransformerPublic.TransformerBreakerOpenEvent,

@@ -161,3 +161,74 @@ using AIMORA.CoupledLineFitting
         reference_impedance_ohm=fill(50.0, 2),
     )
 end
+
+@testset "coupled line realization identity and conditioning" begin
+    ports = (; port_order=[:sending_a, :receiving_a], reference_impedance_ohm=[50., 50.])
+    unit = Matrix{Float64}(I, 2, 2)
+    model(a, b) = coupled_line_rational_model_from_poles(
+        [-1., -100.], zeros(2, 2), [a * unit, b * unit]; ports...,
+    )
+    passive, active = model(0.1, 0.1), model(2., -200.)
+    frequencies_hz = [0.1, 10 / (2pi), 10., 100.]
+    certify(m) = coupled_line_passivity_certificate(m; frequencies_hz)
+    @test certify(passive).continuous_passivity_passed
+    @test !certify(active).continuous_passivity_passed
+    @test opnorm(coupled_line_model_value(active, 10im)) > 1.96
+    for change in (
+        m -> copyto!(m.residue_matrices_per_s, active.residue_matrices_per_s),
+        m -> reverse!(m.port_order),
+        m -> (m.reference_impedance_ohm[1] += 1),
+        m -> (m.state_matrix_per_s[1, 1] -= 1),
+        m -> (m.direct_term[1, 1] += 1),
+        m -> (m.input_matrix[1, 1] += 1),
+        m -> (m.output_matrix_per_s[1, 1] += 1),
+        m -> (m.poles_per_s[1] -= 1),
+        m -> (m.decay_rates_per_s[1] += 1),
+    )
+        stale = deepcopy(passive)
+        change(stale)
+        @test_throws ArgumentError coupled_line_model_value(stale, 10im)
+        @test_throws ArgumentError certify(stale)
+    end
+    one_port(A, C) = coupled_line_rational_model_from_state_space(
+        A, ones(2, 1), C, zeros(1, 1); port_order=[:a], reference_impedance_ohm=[50.],
+    )
+    @test_throws ArgumentError one_port([-1. 1.; 0. -1.], [1. 1.])
+    @test_throws ArgumentError coupled_line_model_value(
+        one_port([-1. 0.; 0. -1e-20], [1. 1.]), 0.,
+    )
+    near = [-1. 0.; 0. -1.000000005]
+    @test length(one_port(near, [0.1 0.1]).poles_per_s) == 2
+    @test length(one_port(-unit, [0.1 0.1]).poles_per_s) == 1
+    @test_throws ArgumentError certify(one_port(near, [4.0e8 -4.0e8]))
+end
+
+@testset "Shared transmission poles after exact cancellation" begin
+    fitting = AIMORA.CoupledLineFitting
+    ports = (; port_order=[:a], reference_impedance_ohm=[50.])
+    canonical(p, r) = coupled_line_rational_model_from_poles(
+        p, zeros(1,1), [fill(z, 1, 1) for z in r]; ports...,
+    )
+    state(A, b, c) = coupled_line_rational_model_from_state_space(
+        A, reshape(b, :, 1), reshape(c, 1, :), zeros(1,1); ports...,
+    )
+    check = fitting._check_shared_poles
+    @test_throws ArgumentError check(canonical([-1.,-2.], [1.,0.]))
+    @test_throws ArgumentError check(canonical([-1.,-2.,-1.], [1.,1.,-1.]))
+    @test check(canonical([-1.,-2.,-1.,-1.], [2.0^60,1.,1.,-2.0^60])) == 2
+    @test check(canonical([-1.,prevfloat(-1.)], [1.,-1.])) == 2
+    p = -2.0 + 1im
+    @test check(canonical([p,conj(p)], [im,-im])) == 2
+    @test_throws ArgumentError check(canonical(
+        [p,conj(p),p,conj(p)], [im,-im,-im,im],
+    ))
+    @test check(canonical(-collect(1.:80.), ones(80))) == 80
+    @test_throws ArgumentError check(canonical(-collect(1.:81.), ones(81)))
+    @test_throws ArgumentError check(state(Diagonal([-1.,-1.,-2.]), ones(3), [1.,-1.,2.]))
+    @test check(state(Diagonal([-1.,-1.,-2.]), ones(3), [1.,-prevfloat(1.),2.])) == 2
+    @test check(state([-1. -5.;5. -1.], [1.,0.], [0.,1.])) == 2
+    @test_throws ArgumentError check(state([-1. 1.;0. -2.], [1.,-1.], [0.,1.]))
+    @test check(state([-1. 1.;0. -2.], [1.,1.], [1.,0.])) == 2
+    @test_throws ArgumentError check(state(Diagonal(-collect(1.:81.)), ones(81), ones(81)))
+    @test !fitting._simple_denominator(Rational{BigInt}[1,2,1])
+end

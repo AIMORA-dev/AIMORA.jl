@@ -196,6 +196,7 @@ function stamp!(
         return _stamp_coupled_line_runtime_step!(admittance, right_hand_side, line, step)
     end
     preparation = line.runtime_state.preparation
+    CoupledLineRuntime._check_runtime_content(preparation)
     for column in eachindex(line.port_nodes), row in eachindex(line.port_nodes)
         stamp_admittance_entry!(
             admittance,
@@ -443,7 +444,7 @@ function read_coupled_frequency_dependent_line_snapshot(path::AbstractString)
         ))
     try
         runtime = data["runtime"]
-        delayed = get(runtime,"schema","") == "aimora.coupled_delay_line_snapshot.v1"
+        delayed = get(runtime,"schema","") in ("aimora.coupled_delay_line_snapshot.v1","aimora.coupled_delay_line_snapshot.v2")
         snapshot_type = delayed ? CoupledDelayedFrequencyDependentLineSnapshot :
             CoupledFrequencyDependentLineSnapshot
         state = delayed ? CoupledLineRuntime._coupled_delay_snapshot_from_dictionary(runtime) :

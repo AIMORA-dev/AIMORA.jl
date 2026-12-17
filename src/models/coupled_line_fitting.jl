@@ -846,6 +846,8 @@ function _checked_conjugate_poles_and_residues(
             throw(ArgumentError(
                 "complex coupled line pole residues must be conjugate pairs",
             ))
+        poles[partner] = conj(pole)
+        residues[partner] = conj.(residues[index])
         push!(pair_indices, (index, partner))
         used[index] = true
         used[partner] = true
@@ -1062,6 +1064,61 @@ struct CoupledLineRationalModel
     port_order::Vector{Symbol}
     reference_impedance_ohm::Vector{Float64}
     deterministic_signature_sha256::String
+    evaluation::Symbol
+    representation_sha256::NTuple{32,UInt8}
+
+    global function _realized_model(
+        poles, rates, direct, residues, state, input, output, ports, reference, signature, evaluation,
+    )
+        fields = (poles, rates, direct, residues, state, input, output, ports, reference)
+        return new(fields..., signature, evaluation, _representation_digest(fields...))
+    end
+end
+
+# The portable model identity covers the real realization. Separately bind
+# every mutable field of the locally constructed realization, including the
+# pole expansion used by frequency evaluation. Never trust a file for this seal.
+function _representation_digest(poles, rates, direct, residues, state, input, output, ports, reference)
+    io = IOBuffer()
+    for array in (poles, rates, direct, state, input, output, reference)
+        write(io, size(array)..., array)
+    end
+    write(io, length(residues))
+    for matrix in residues
+        write(io, size(matrix)..., matrix)
+    end
+    for port in ports
+        label = String(port)
+        write(io, sizeof(label), label)
+    end
+    return Tuple(sha256(take!(io)))
+end
+
+# Portable identities include every diagnostic pair independent of row
+# order. State-space coordinates and port order remain independently bound.
+function _expansion_signature(model)
+    rows = String[]
+    for (pole, residue) in zip(model.poles_per_s, model.residue_matrices_per_s)
+        io = IOBuffer()
+        println(io, bitstring(real(pole)), bitstring(imag(pole)))
+        for z in residue
+            println(io, bitstring(real(z)), bitstring(imag(z)))
+        end
+        push!(rows, bytes2hex(sha256(take!(io))))
+    end
+    return bytes2hex(sha256(join(sort!(rows))))
+end
+
+function _check_realization(model::CoupledLineRationalModel)
+    digest = _representation_digest(
+        model.poles_per_s, model.decay_rates_per_s, model.direct_term,
+        model.residue_matrices_per_s, model.state_matrix_per_s, model.input_matrix,
+        model.output_matrix_per_s, model.port_order, model.reference_impedance_ohm,
+    )
+    digest == model.representation_sha256 || throw(ArgumentError(
+        "coupled line realization changed after construction, rebuild from poles or state space",
+    ))
+    return nothing
 end
 
 function _rational_model_signature(state, input, output, direct, ports, reference)
@@ -1168,7 +1225,7 @@ function coupled_line_rational_model_from_poles(
         ports,
         reference,
     )
-    return CoupledLineRationalModel(
+    return _realized_model(
         poles,
         -real.(poles),
         direct,
@@ -1179,12 +1236,17 @@ function coupled_line_rational_model_from_poles(
         ports,
         reference,
         signature,
+        :canonical_poles,
     )
 end
 
-function _state_space_pole_residues(state, input, output)
+function _state_space_pole_residues(state, input, output; legacy=false)
     decomposition = eigen(state)
     vectors = decomposition.vectors
+    rcond = inv(cond(vectors))
+    isfinite(rcond) && rcond > eps(Float64) * size(state, 1) || throw(ArgumentError(
+        "state eigenbasis cannot resolve simple pole residues, check defective or ill-conditioned modes",
+    ))
     reciprocal_vectors = inv(vectors)
     state_poles = ComplexF64.(decomposition.values)
     state_residues = Matrix{ComplexF64}[]
@@ -1204,7 +1266,8 @@ function _state_space_pole_residues(state, input, output)
     for index in order
         pole = state_poles[index]
         match = findfirst(existing ->
-            abs(existing - pole) <= 1.0e-8 * max(abs(existing), abs(pole), 1.0),
+            existing == pole || (legacy &&
+                abs(existing - pole) <= 1.0e-8 * max(abs(existing), abs(pole), 1.0)),
             poles,
         )
         if match === nothing
@@ -1258,7 +1321,7 @@ function coupled_line_rational_model_from_state_space(
     reference = _checked_reference_impedance(reference_impedance_ohm, port_count)
     poles, residues = _state_space_pole_residues(state, input, output)
     signature = _rational_model_signature(state, input, output, direct, ports, reference)
-    return CoupledLineRationalModel(
+    return _realized_model(
         poles,
         -real.(poles),
         direct,
@@ -1269,18 +1332,57 @@ function coupled_line_rational_model_from_state_space(
         ports,
         reference,
         signature,
+        :state_resolvent_v1,
     )
 end
 
 function coupled_line_model_value(model::CoupledLineRationalModel, s::Number)
-    frequency = ComplexF64(s)
-    value = ComplexF64.(model.direct_term)
-    for index in eachindex(model.poles_per_s)
-        value .+= model.residue_matrices_per_s[index] ./
-            (frequency - model.poles_per_s[index])
-    end
+    _check_realization(model)
+    return _model_value(model, s)
+end
+
+function _state_value(model, frequency)
+    # Certify against the same realization as the Hamiltonian and runtime.
+    system = frequency * I - model.state_matrix_per_s
+    all(isfinite, system) || throw(ArgumentError("nonfinite state resolvent at s=$frequency"))
+    factors = lu(system; check=false)
+    system_norm = opnorm(system, 1)
+    n = size(system, 1)
+    issuccess(factors) &&
+        LinearAlgebra.LAPACK.gecon!('1', factors.factors, system_norm) > n * eps(Float64) ||
+        throw(ArgumentError("singular or ill-conditioned state resolvent at s=$frequency"))
+    x = factors \ model.input_matrix
+    residual = opnorm(system * x - model.input_matrix, 1)
+    denominator = system_norm * opnorm(x, 1) + opnorm(model.input_matrix, 1)
+    isfinite(denominator) && residual <= n * eps(Float64) * denominator ||
+        throw(ArgumentError("state resolvent solve residual exceeds roundoff at s=$frequency"))
+    value = model.direct_term + model.output_matrix_per_s * x
+    # Screen cancellation against the scattering interchange tolerances.
+    scale = norm(abs.(model.direct_term) + abs.(model.output_matrix_per_s) * abs.(x))
+    all(isfinite, value) && eps(Float64) * scale <= max(2e-13, 2e-12 * norm(value)) ||
+        throw(ArgumentError("state resolvent has excessive cancellation at s=$frequency, rescale or refit the model"))
     return value
 end
+
+function _model_value(model::CoupledLineRationalModel, s::Number)
+    frequency = ComplexF64(s)
+    model.evaluation === :state_resolvent_v1 && return _state_value(model, frequency)
+    value = ComplexF64.(model.direct_term)
+    scale = norm(value)
+    for index in eachindex(model.poles_per_s)
+        denominator = frequency - model.poles_per_s[index]
+        residue = model.residue_matrices_per_s[index]
+        value .+= residue ./ denominator
+        scale += norm(residue) / abs(denominator)
+    end
+    all(isfinite, value) && eps(Float64) * scale <= max(2e-13, 2e-12 * norm(value)) ||
+        throw(ArgumentError("pole expansion is singular or has excessive cancellation at s=$frequency"))
+    return value
+end
+
+# Identity is local to this loaded module. Copies or serialized values
+# without the same identity require full numerical recertification.
+const _issuer = Ref(nothing)
 
 struct CoupledLinePassivityCertificate
     method::Symbol
@@ -1300,6 +1402,54 @@ struct CoupledLinePassivityCertificate
     worst_incident_direction::Vector{ComplexF64}
     minimum_physical_loss_eigenvalue_s::Float64
     diagnostic_frequencies_hz::Vector{Float64}
+    issuer::Union{Nothing,Base.RefValue{Nothing}}
+    binding::Union{Nothing,NTuple{32,UInt8}}
+
+    # A caller or TOML reader may supply the public values, never a proof.
+    CoupledLinePassivityCertificate(fields::Vararg{Any,17}) = new(fields..., nothing, nothing)
+
+    global function coupled_line_passivity_certificate(
+        model::CoupledLineRationalModel;
+        frequencies_hz,
+        passivity_tolerance::Real=1.0e-8,
+        stable_pole_margin_per_s::Real=1.0e-9,
+    )
+        frequencies = collect(Float64, frequencies_hz)
+        values = _compute_passivity(
+            model; frequencies_hz=frequencies, passivity_tolerance, stable_pole_margin_per_s,
+        )
+        digest = _passivity_binding(
+            model, passivity_tolerance, stable_pole_margin_per_s, frequencies, values,
+        )
+        return new(values..., _issuer, digest)
+    end
+
+    global function _verified_import(model, settings, frequencies, certificate)
+        _recertify_passivity(model, settings, frequencies, certificate)
+        values = _certificate_values(certificate)
+        return new(values..., _issuer, _passivity_binding(
+            model, settings.passivity_tolerance, settings.stable_pole_margin_per_s,
+            frequencies, values,
+        ))
+    end
+end
+
+_certificate_values(c::CoupledLinePassivityCertificate) = ntuple(i -> getfield(c, i), 17)
+
+function _passivity_binding(model, tolerance, margin, frequencies, values)
+    io = IOBuffer()
+    write(io, collect(model.representation_sha256), String(model.evaluation),
+        Float64(tolerance), Float64(margin), length(frequencies), frequencies)
+    for value in values
+        if value isa Symbol
+            write(io, String(value))
+        elseif value isa AbstractVector
+            write(io, length(value), value)
+        else
+            write(io, value)
+        end
+    end
+    return Tuple(sha256(take!(io)))
 end
 
 function _passivity_diagnostic_grid(model, frequencies)
@@ -1343,12 +1493,130 @@ function _bounded_real_hamiltonian(model::CoupledLineRationalModel, gamma::Float
     return [state_shift positive_block; -negative_block -transpose(state_shift)]
 end
 
-function coupled_line_passivity_certificate(
+# All finite binary64 entries have power-of-two denominators.
+function _integer_scale(arrays...)
+    rational = map(A -> Rational{BigInt}.(A), arrays)
+    scale = maximum(A -> maximum(denominator, A), rational)
+    return scale, map(rational) do A
+        map(q -> numerator(q) * div(scale, denominator(q)), A)
+    end
+end
+
+# Reuse one product and a distinct accumulator per output entry. Inputs
+# are read only, including aliased operands and transposed views. Fall
+# back to ordinary exact arithmetic if Julia lacks the mutating methods.
+function _integer_product(A::AbstractMatrix{BigInt}, B::AbstractMatrix{BigInt})
+    Base.require_one_based_indexing(A, B)
+    size(A, 2) == size(B, 1) || throw(DimensionMismatch("KYP product dimensions differ"))
+    @static if isdefined(Base.GMP, :MPZ) &&
+            isdefined(Base.GMP.MPZ, :mul!) && isdefined(Base.GMP.MPZ, :add!)
+        result = Matrix{BigInt}(undef, size(A, 1), size(B, 2))
+        term = BigInt(0)
+        for column in axes(B, 2), row in axes(A, 1)
+            total = BigInt(0)
+            for k in axes(A, 2)
+                left, right = A[row, k], B[k, column]
+                (iszero(left) || iszero(right)) && continue
+                Base.GMP.MPZ.mul!(term, left, right)
+                Base.GMP.MPZ.add!(total, total, term)
+            end
+            result[row, column] = total
+        end
+        return result
+    else
+        return A * B
+    end
+end
+
+# A strict Gershgorin lower bound for T*M*T' proves both M > 0 and
+# rank(T)=n. The floating factor only proposes a basis for this proof.
+function _positive_congruence(exact, approx)
+    issymmetric(exact) || return false
+    factor = cholesky(Symmetric(approx); check=false)
+    issuccess(factor) || return false
+    basis = factor.L \ Matrix{Float64}(I, size(exact))
+    all(isfinite, basis) || return false
+    _, (T,) = _integer_scale(basis)
+    Z = _integer_product(_integer_product(T, exact), transpose(T))
+    return all(i -> 2 * Z[i, i] > sum(abs, @view(Z[i, :])), axes(Z, 1))
+end
+
+# Strict dissipation for γ*u'u - y'y/γ - d(x'Y*x)/dt. Both Y and
+# the supply matrix must be positive definite on the original data.
+function _strict_kyp(A, B, C, D, gamma, Y, M)
+    issymmetric(Y) || return false
+    scale, (a, b, c, d, p, g) = _integer_scale(A, B, C, D, Y, fill(gamma, 1, 1))
+    G = only(g) * scale * Matrix{BigInt}(I, size(D))
+    N = _integer_product(p, a)
+    L = _integer_product(p, b)
+    F = [-N-N' -L -scale*c'; -L' G -scale*d'; -scale*c -scale*d G]
+    return _positive_congruence(p, Y) && _positive_congruence(F, M)
+end
+
+# Schur and Newton solves only propose a storage matrix. The strict
+# inequality is checked independently in the original coordinates.
+function _strict_storage(model, gamma, H)
+    A, B = model.state_matrix_per_s, model.input_matrix
+    C, D = model.output_matrix_per_s, model.direct_term
+    n, m = size(B)
+    Hb = copy(H)
+    _, _, balance = LinearAlgebra.LAPACK.gebal!('S', Hb)
+    sch = schur!(Hb)
+    stable = real.(sch.values) .< 0
+    count(stable) == n || return false
+    ordschur!(sch, stable)
+    basis = balance .* sch.Z[:, 1:n]
+    X = basis[n+1:end, :] / basis[1:n, :]
+    X = (X + X') / 2
+    R = Symmetric(gamma^2 * I - D' * D)
+    G = gamma * Matrix{Float64}(I, m, m)
+    # The Riccati equality has no slack. Seek strict slack in each
+    # state direction, reducing only the search offset if infeasible.
+    for margin in (1e-6, 1e-8, 1e-10, 1e-12, 1e-14)
+        P = X
+        previous = Inf
+        while all(isfinite, P)
+            N = P * B + C' * D
+            K = R \ N'
+            F = A + B * K
+            maximum(real, eigvals(F)) < 0 || break
+            Q = A' * P + P * A + C' * C + N * K
+            weights = diag(abs.(P) * abs.(A) + abs.(C') * abs.(C) + abs.(N) * abs.(K))
+            residual = Q + margin * Diagonal(weights)
+            current = norm(residual)
+            current < previous || break
+            previous = current
+            correction = lyap(Matrix(F'), residual)
+            updated = P + (correction + correction') / 2
+            updated == P && break
+            P = updated
+            Y = P / gamma
+            M = [-(A' * Y + Y * A) -Y*B -C'; -B'*Y G -D'; -C -D G]
+            if isposdef(Symmetric(Y)) && isposdef(Symmetric(M)) &&
+                    _strict_kyp(A, B, C, D, gamma, Y, M)
+                return true
+            end
+        end
+    end
+    return false
+end
+
+function _verified_storage(model, gamma, H)
+    try
+        return _strict_storage(model, gamma, H)
+    catch e
+        e isa Union{LinearAlgebra.LAPACKException, SingularException} || rethrow()
+        return false
+    end
+end
+
+function _compute_passivity(
     model::CoupledLineRationalModel;
     frequencies_hz,
     passivity_tolerance::Real=1.0e-8,
     stable_pole_margin_per_s::Real=1.0e-9,
 )
+    _check_realization(model)
     tolerance = Float64(passivity_tolerance)
     pole_margin = Float64(stable_pole_margin_per_s)
     isfinite(tolerance) && tolerance > 0.0 && isfinite(pole_margin) && pole_margin > 0.0 ||
@@ -1357,7 +1625,7 @@ function coupled_line_passivity_certificate(
     maximum_real_pole = maximum(real, eigvals(model.state_matrix_per_s); init=-Inf)
     stable = maximum_real_pole <= -pole_margin
     direct_gain = opnorm(model.direct_term)
-    zero_response = coupled_line_model_value(model, 0.0)
+    zero_response = _model_value(model, 0.0)
     zero_gain = opnorm(zero_response)
     direct_bounded = direct_gain < gamma
     zero_bounded = zero_gain < gamma
@@ -1387,7 +1655,7 @@ function coupled_line_passivity_certificate(
     worst_direction = ComplexF64[]
     minimum_loss = Inf
     for frequency in diagnostic_grid
-        response = coupled_line_model_value(model, 2.0im * pi * frequency)
+        response = _model_value(model, 2.0im * pi * frequency)
         decomposition = svd(response)
         gain = isempty(decomposition.S) ? 0.0 : first(decomposition.S)
         if gain > worst_gain
@@ -1412,8 +1680,17 @@ function coupled_line_passivity_certificate(
             )
         end
     end
-    passed = stable && direct_bounded && zero_bounded && crossing_free
-    return CoupledLinePassivityCertificate(
+    # Reproduce historical diagnostics, but never let grouping hide an
+    # active state realization when recertifying a legacy file.
+    state_bounded = model.evaluation !== :legacy_grouped || all(diagnostic_grid) do f
+        opnorm(_state_value(model, 2.0im * pi * f)) <= gamma
+    end
+    # A small real part is a diagnostic only. A positive numerical
+    # separation alone cannot exclude a missed pair of imaginary roots.
+    passed = stable && direct_bounded && zero_bounded && crossing_free &&
+        worst_gain <= gamma && state_bounded && _verified_storage(model, gamma, hamiltonian)
+    crossing_free &= passed
+    return (
         :continuous_bounded_real_hamiltonian,
         gamma,
         stable,
@@ -1564,7 +1841,9 @@ function coupled_line_fit_error_diagnostics(
 end
 
 function coupled_line_fit_uncertainty(nominal, alternatives; complete_set::Bool=false)
+    _check_fit_result(nominal)
     results = CoupledLineFitResult[alternative for alternative in alternatives]
+    foreach(_check_fit_result, results)
     isempty(results) && return CoupledLineFitUncertainty(
         String[], String[], 0.0, 0.0, nominal.maximum_relative_fit_error,
         nominal.certificate_after_enforcement.gamma -
@@ -1660,6 +1939,133 @@ struct CoupledLineFitResult
     deterministic_signature_sha256::String
 end
 
+# In a simple-pole expansion, a pole survives iff at least one entry of
+# its total residue is nonzero. Sum the stored dyadics exactly, including
+# nonadjacent repetitions. Nearby but unequal poles never cancel.
+function _canonical_pole_count(model)
+    groups = Dict{ComplexF64,Vector{Int}}()
+    for (i, pole) in pairs(model.poles_per_s)
+        push!(get!(groups, pole, Int[]), i)
+    end
+    residues = model.residue_matrices_per_s
+    return count(values(groups)) do indices
+        length(indices) == 1 && return !iszero(residues[only(indices)])
+        any(eachindex(first(residues))) do j
+            !iszero(sum(Complex{Rational{BigInt}}(residues[i][j]) for i in indices))
+        end
+    end
+end
+
+# A nonsingular 81 by 81 scalar Hankel minor modulo an odd prime rules
+# out any realization with <=80 shared simple poles over the rationals.
+# A singular minor is inconclusive, never an acceptance test.
+function _excess_hankel_rank(A, B, C)
+    size(A, 1) <= 80 && return false
+    prime = 1_000_003
+    reduce_entry(x) = Int128(mod(x, prime))
+    M = reduce_entry.(A)
+    v = reduce_entry.(B[:, 1])
+    c = reduce_entry.(C[1, :])
+    moments = Int128[]
+    for _ in 1:161
+        push!(moments, mod(dot(c, v), prime))
+        v = mod.(M * v, prime)
+    end
+    H = [moments[i+j-1] for i in 1:81, j in 1:81]
+    for j in 1:81
+        k = findfirst(!iszero, @view H[j:end, j])
+        isnothing(k) && return false
+        row = j + k - 1
+        H[j, :], H[row, :] = H[row, :], H[j, :]
+        pivot_inverse = invmod(H[j, j], prime)
+        for i in j+1:81
+            H[i, j:end] .= mod.(H[i, j:end] .-
+                mod(H[i, j] * pivot_inverse, prime) .* H[j, j:end], prime)
+        end
+    end
+    return true
+end
+
+# Euclid's algorithm on ascending powers. A multiple root of the minimal
+# denominator is a higher-order pole, outside this simple-residue model.
+function _simple_denominator(coefficients)
+    p = coefficients
+    q = p[2:end] .* (1:length(p)-1)
+    while !isempty(q)
+        while length(p) >= length(q)
+            p[end-length(q)+1:end] .-= (last(p) / last(q)) .* q
+            while !isempty(p) && iszero(last(p))
+                pop!(p)
+            end
+        end
+        p, q = q, p
+    end
+    return length(p) == 1
+end
+
+# For general state realizations, rounded eigenvectors are not evidence
+# of a nonzero residue. The first dependency of the block Hankel columns
+# yields the least common denominator of C(sI-A)^(-1)B. Cayley-Hamilton
+# extends a recurrence on n successive full matrix moments to all k.
+# Scaling A, B and C by a common power of two preserves this degree.
+function _state_pole_count(model)
+    _, (A, B, C) = _integer_scale(
+        model.state_matrix_per_s, model.input_matrix, model.output_matrix_per_s,
+    )
+    _excess_hankel_rank(A, B, C) && throw(ArgumentError(
+        "coupled line transmission requires more than 80 shared pole states",
+    ))
+    n = size(A, 1)
+    limit = min(n, 80)
+    moments = Matrix{BigInt}[]
+    v = B
+    for _ in 1:n+limit
+        push!(moments, _integer_product(C, v))
+        v = _integer_product(A, v)
+    end
+    # Row reduction in increasing powers. Each pivot fixes an independent
+    # column. The first free column gives the minimal monic recurrence.
+    rows = Dict{Int,Vector{Rational{BigInt}}}()
+    for i in 1:n, entry in eachindex(first(moments))
+        row = Rational{BigInt}[moments[i+j][entry] for j in 0:limit]
+        for j in eachindex(row)
+            iszero(row[j]) && continue
+            if !haskey(rows, j)
+                rows[j] = row ./ row[j]
+                length(rows) <= limit || throw(ArgumentError(
+                    "coupled line transmission requires more than 80 shared pole states",
+                ))
+                break
+            end
+            row .-= row[j] .* rows[j]
+        end
+    end
+    degree = length(rows)
+    coefficients = zeros(Rational{BigInt}, degree + 1)
+    coefficients[end] = 1
+    for j in degree:-1:1
+        coefficients[j] = -dot(rows[j][j+1:degree+1], coefficients[j+1:end])
+    end
+    _simple_denominator(coefficients) || throw(ArgumentError(
+        "coupled line transmission contains a higher-order pole",
+    ))
+    return degree
+end
+
+function _transmission_pole_count(model)
+    _check_realization(model)
+    return model.evaluation === :canonical_poles ?
+        _canonical_pole_count(model) : _state_pole_count(model)
+end
+
+function _check_shared_poles(model)
+    count = _transmission_pole_count(model)
+    2 <= count <= 80 || throw(ArgumentError(
+        "final realization has $count distinct transmission poles after conjugate expansion, required 2 to 80",
+    ))
+    return count
+end
+
 function coupled_line_fit_signature(
     response::CoupledLineFrequencyResponse,
     settings::CoupledLineFitSettings,
@@ -1673,6 +2079,9 @@ function coupled_line_fit_signature(
     attempts::AbstractVector{CoupledLineFitAttempt}=CoupledLineFitAttempt[],
     uncertainty::Union{Nothing,CoupledLineFitUncertainty}=nothing,
 )
+    _check_realization(model)
+    _check_shared_poles(model)
+    _check_passivity(model, settings, response.frequencies_hz, certificate_after)
     return _coupled_line_fit_signature(
         response.deterministic_signature_sha256,
         settings.deterministic_signature_sha256,
@@ -1707,6 +2116,9 @@ function _coupled_line_fit_signature(
     println(io, modal_preparation === nothing ? "modal=none" :
         "modal=$(modal_preparation.deterministic_signature_sha256)")
     println(io, model.deterministic_signature_sha256)
+    if model.evaluation === :state_resolvent_v1
+        println(io, model.evaluation, '|', _expansion_signature(model))
+    end
     for (label, certificate) in (
         (:before, certificate_before),
         (:after, certificate_after),
@@ -1831,8 +2243,11 @@ function _real_matrix_data(matrix)
 end
 
 function _complex_matrix_from_data(data, label)
+    data isa AbstractDict && all(k -> haskey(data, k), ("rows", "columns", "real", "imaginary")) ||
+        throw(ArgumentError("$label matrix storage is incomplete"))
     rows = Int(data["rows"])
     columns = Int(data["columns"])
+    rows > 0 && columns > 0 || throw(ArgumentError("$label matrix must be nonempty"))
     real_values = Float64.(data["real"])
     imaginary_values = Float64.(data["imaginary"])
     length(real_values) == length(imaginary_values) == rows * columns ||
@@ -2203,6 +2618,7 @@ end
 
 """Write a complete deterministic coupled-line fit interchange artifact."""
 function write_coupled_line_fit(path::AbstractString, result::CoupledLineFitResult)
+    _check_fit_result(result)
     model = result.model
     data = Dict{String,Any}(
         "schema" => "aimora.coupled_line_fit.v1",
@@ -2216,6 +2632,7 @@ function write_coupled_line_fit(path::AbstractString, result::CoupledLineFitResu
         "maximum_relative_fit_error" => result.maximum_relative_fit_error,
         "source_response" => _frequency_response_data(result.source_response),
         "model" => Dict(
+            "evaluation" => String(model.evaluation),
             "poles_per_s" => Dict(
                 "real" => real.(model.poles_per_s),
                 "imaginary" => imag.(model.poles_per_s),
@@ -2356,6 +2773,89 @@ function _uncertainty_from_data(data)
     )
 end
 
+# Old files contain both representations. Compare pairs independently of
+# storage order. A canonical pole realization can retain repeated poles
+# that the state-space eigenvector expansion groups into one residue.
+function _check_stored_expansion(model, data)
+    all(k -> haskey(data, k), ("poles_per_s", "decay_rates_per_s", "residue_matrices_per_s")) ||
+        throw(ArgumentError("coupled line fit is missing its pole expansion"))
+    pole_data = data["poles_per_s"]
+    pole_data isa AbstractDict && haskey(pole_data, "real") && haskey(pole_data, "imaginary") ||
+        throw(ArgumentError("stored pole rows require real and imaginary values"))
+    re = Float64.(pole_data["real"])
+    im_part = Float64.(pole_data["imaginary"])
+    rates = Float64.(data["decay_rates_per_s"])
+    residues = [_complex_matrix_from_data(row, "fit residue") for row in data["residue_matrices_per_s"]]
+    length(re) == length(im_part) == length(rates) == length(residues) > 0 &&
+        rates == -re || throw(ArgumentError("stored pole, decay and residue rows disagree"))
+    poles = complex.(re, im_part)
+    all(p -> isfinite(p) && real(p) < 0, poles) &&
+        all(R -> size(R) == size(model.direct_term) && all(isfinite, R), residues) ||
+        throw(ArgumentError("stored poles or residues are unstable, malformed or nonfinite"))
+    evaluation = get(data, "evaluation", nothing)
+    evaluation in (nothing, "legacy_grouped", "canonical_poles", "state_resolvent_v1") ||
+        throw(ArgumentError("unsupported coupled line fit evaluation method"))
+    if evaluation == "state_resolvent_v1"
+        # Permit eigensolver roundoff in the derived diagnostics. Their raw
+        # stored values still have to match the exact fit signature below.
+        _same_expansion(model.poles_per_s, model.residue_matrices_per_s, poles, residues;
+            diagnostic=true) || throw(ArgumentError(
+                "state diagnostic poles or residues could not be reproduced within scattering tolerance",
+            ))
+        return _realized_model(
+            poles, rates, model.direct_term, residues, model.state_matrix_per_s,
+            model.input_matrix, model.output_matrix_per_s, model.port_order,
+            model.reference_impedance_ohm, model.deterministic_signature_sha256,
+            :state_resolvent_v1,
+        )
+    end
+    if evaluation != "canonical_poles"
+        # Only reproduce the historical clustering on verified old files.
+        old_poles, old_residues = _state_space_pole_residues(
+            model.state_matrix_per_s, model.input_matrix, model.output_matrix_per_s; legacy=true,
+        )
+        if _same_expansion(old_poles, old_residues, poles, residues)
+            return _realized_model(
+                old_poles, -real.(old_poles), model.direct_term, old_residues,
+                model.state_matrix_per_s, model.input_matrix, model.output_matrix_per_s,
+                model.port_order, model.reference_impedance_ohm,
+                model.deterministic_signature_sha256, :legacy_grouped,
+            )
+        end
+        evaluation === nothing || throw(ArgumentError("legacy pole expansion cannot be reproduced"))
+    end
+    # Canonical real blocks determine the residues without an eigensolve.
+    order = sortperm(poles; by=p -> -imag(p))
+    canonical = coupled_line_rational_model_from_poles(
+        poles[order], model.direct_term, residues[order];
+        port_order=model.port_order, reference_impedance_ohm=model.reference_impedance_ohm,
+    )
+    canonical.deterministic_signature_sha256 == model.deterministic_signature_sha256 &&
+        _same_expansion(canonical.poles_per_s, canonical.residue_matrices_per_s, poles, residues) ||
+        throw(ArgumentError("stored pole expansion cannot be verified against this realization"))
+    return canonical
+end
+
+function _same_expansion(expected, matrices, poles, residues; diagnostic=false)
+    length(expected) == length(poles) || return false
+    available = trues(length(poles))
+    for (pole, residue) in zip(expected, matrices)
+        index = findfirst(eachindex(poles)) do i
+            available[i] && poles[i] == pole && residues[i] == residue
+        end
+        if index === nothing && diagnostic
+            index = findfirst(eachindex(poles)) do i
+                available[i] && size(residues[i]) == size(residue) &&
+                    isapprox(poles[i], pole; rtol=2e-12, atol=2e-13) &&
+                    isapprox(residues[i], residue; rtol=2e-12, atol=2e-13)
+            end
+        end
+        index === nothing && return false
+        available[index] = false
+    end
+    return true
+end
+
 """Read, hash-check, and continuously recertify a coupled-line fit artifact."""
 function read_coupled_line_fit(
     path::AbstractString;
@@ -2417,14 +2917,96 @@ function read_coupled_line_fit(
     )
     model.deterministic_signature_sha256 == model_data["deterministic_signature_sha256"] ||
         throw(ArgumentError("coupled line fit model signature mismatch"))
+    model = _check_stored_expansion(model, model_data)
+    _check_shared_poles(model)
     certificate_before = _certificate_from_data(data["certificate_before_enforcement"])
     certificate_after = _certificate_from_data(data["certificate_after_enforcement"])
-    recertification_source_frequencies = Float64.(
-        data["source_response"]["frequencies_hz"],
-    )
     settings = _fit_settings_from_data(data["settings"])
     settings.deterministic_signature_sha256 == data["settings_signature_sha256"] ||
         throw(ArgumentError("fit settings identity disagrees with stored settings"))
+    enforcement = _enforcement_from_data(data["enforcement"])
+    attempts = CoupledLineFitAttempt[
+        CoupledLineFitAttempt(
+            Int(row["order"]),
+            Float64(row["maximum_relative_fit_error"]),
+            Float64(row["maximum_weighted_condition_number"]),
+            Int(row["effective_rank"]),
+            Int(row["weighted_basis_column_count"]),
+            Float64(row["effective_rank_fraction"]),
+            Float64(row["regularization"]),
+            Symbol(row["pole_policy"]),
+            Int(row["pole_relocation_sweeps"]),
+            Bool(row["pole_relocation_converged"]),
+            Symbol(row["pole_relocation_outcome"]),
+            Float64(row["pole_relocation_maximum_relative_change"]),
+            Float64(row["pole_relocation_condition_number"]),
+            Int(row["pole_relocation_effective_rank"]),
+            Bool(row["low_frequency_anchor_applied"]),
+            Bool(row["passivity_passed"]),
+            Float64(row["enforcement_relative_perturbation"]),
+            Bool(row["accepted"]),
+            Symbol(row["outcome"]),
+        ) for row in data["attempts"]
+    ]
+    modal = haskey(data, "modal_preparation") ?
+        _modal_from_data(data["modal_preparation"]) : nothing
+    uncertainty = haskey(data, "uncertainty") ?
+        _uncertainty_from_data(data["uncertainty"]) : nothing
+    source_response = _frequency_response_from_data(data["source_response"])
+    source_response.source_signature_sha256 == source_signature || throw(ArgumentError(
+        "fit source response signature is stale",
+    ))
+    source_response.response_signature_sha256 == response_signature ||
+        throw(ArgumentError("fit response identity disagrees with source response"))
+    certificate_after = _verified_import(
+        model, settings, source_response.frequencies_hz, certificate_after,
+    )
+    result = CoupledLineFitResult(
+        Int(data["schema_version"]),
+        source_signature,
+        response_signature,
+        _checked_signature(data["settings_signature_sha256"], "fit settings signature"),
+        settings,
+        modal,
+        model,
+        certificate_before,
+        certificate_after,
+        enforcement,
+        attempts,
+        _fit_error_from_data(data["fit_error_before_enforcement"]),
+        _fit_error_from_data(data["fit_error_after_enforcement"]),
+        source_response,
+        [
+            _complex_matrix_from_data(row, "fitted scattering")
+            for row in data["fitted_scattering_matrices"]
+        ],
+        [
+            _complex_matrix_from_data(row, "fitted terminal admittance")
+            for row in data["fitted_terminal_admittance_matrices_s"]
+        ],
+        Float64(data["maximum_absolute_fit_error"]),
+        Float64(data["maximum_relative_fit_error"]),
+        uncertainty,
+        _checked_signature(data["deterministic_signature_sha256"], "fit result signature"),
+    )
+    return _check_fit_result(result)
+end
+
+function _check_passivity(model, settings, frequencies, certificate)
+    if certificate.issuer === _issuer
+        # The model content was checked by the enclosing consumer.
+        certificate.binding == _passivity_binding(
+            model, settings.passivity_tolerance, settings.stable_pole_margin_per_s,
+            frequencies, _certificate_values(certificate),
+        ) || throw(ArgumentError("passivity certificate, grid or realization changed"))
+        certificate.stable_realization && certificate.continuous_passivity_passed ||
+            throw(ArgumentError("coupled line fit requires a stable and passive model"))
+        return nothing
+    end
+    return _recertify_passivity(model, settings, frequencies, certificate)
+end
+
+function _recertify_passivity(model, settings, recertification_source_frequencies, certificate_after)
     recertified = coupled_line_passivity_certificate(
         model;
         frequencies_hz=recertification_source_frequencies,
@@ -2491,67 +3073,24 @@ function read_coupled_line_fit(
         ))
     recertified.stable_realization && recertified.continuous_passivity_passed ||
         throw(ArgumentError("imported coupled line fit is not stable and globally passive"))
-    enforcement = _enforcement_from_data(data["enforcement"])
-    attempts = CoupledLineFitAttempt[
-        CoupledLineFitAttempt(
-            Int(row["order"]),
-            Float64(row["maximum_relative_fit_error"]),
-            Float64(row["maximum_weighted_condition_number"]),
-            Int(row["effective_rank"]),
-            Int(row["weighted_basis_column_count"]),
-            Float64(row["effective_rank_fraction"]),
-            Float64(row["regularization"]),
-            Symbol(row["pole_policy"]),
-            Int(row["pole_relocation_sweeps"]),
-            Bool(row["pole_relocation_converged"]),
-            Symbol(row["pole_relocation_outcome"]),
-            Float64(row["pole_relocation_maximum_relative_change"]),
-            Float64(row["pole_relocation_condition_number"]),
-            Int(row["pole_relocation_effective_rank"]),
-            Bool(row["low_frequency_anchor_applied"]),
-            Bool(row["passivity_passed"]),
-            Float64(row["enforcement_relative_perturbation"]),
-            Bool(row["accepted"]),
-            Symbol(row["outcome"]),
-        ) for row in data["attempts"]
-    ]
-    modal = haskey(data, "modal_preparation") ?
-        _modal_from_data(data["modal_preparation"]) : nothing
-    uncertainty = haskey(data, "uncertainty") ?
-        _uncertainty_from_data(data["uncertainty"]) : nothing
-    source_response = _frequency_response_from_data(data["source_response"])
-    source_response.source_signature_sha256 == source_signature || throw(ArgumentError(
-        "fit source response signature is stale",
-    ))
-    source_response.response_signature_sha256 == response_signature ||
-        throw(ArgumentError("fit response identity disagrees with source response"))
-    result = CoupledLineFitResult(
-        Int(data["schema_version"]),
-        source_signature,
-        response_signature,
-        _checked_signature(data["settings_signature_sha256"], "fit settings signature"),
-        settings,
-        modal,
-        model,
-        certificate_before,
-        certificate_after,
-        enforcement,
-        attempts,
-        _fit_error_from_data(data["fit_error_before_enforcement"]),
-        _fit_error_from_data(data["fit_error_after_enforcement"]),
-        source_response,
-        [
-            _complex_matrix_from_data(row, "fitted scattering")
-            for row in data["fitted_scattering_matrices"]
-        ],
-        [
-            _complex_matrix_from_data(row, "fitted terminal admittance")
-            for row in data["fitted_terminal_admittance_matrices_s"]
-        ],
-        Float64(data["maximum_absolute_fit_error"]),
-        Float64(data["maximum_relative_fit_error"]),
-        uncertainty,
-        _checked_signature(data["deterministic_signature_sha256"], "fit result signature"),
+    return nothing
+end
+
+function _check_fit_result(result::CoupledLineFitResult)
+    _check_realization(result.model)
+    _check_shared_poles(result.model)
+    response = result.source_response
+    response.source_signature_sha256 == result.source_signature_sha256 &&
+        response.response_signature_sha256 == result.response_signature_sha256 &&
+        result.settings.deterministic_signature_sha256 == result.settings_signature_sha256 &&
+        result.model.port_order == response.port_order &&
+        result.model.reference_impedance_ohm == response.reference_impedance_ohm ||
+        throw(ArgumentError("coupled line fit source, settings or port identity mismatch"))
+    _frequency_response_from_data(_frequency_response_data(response))
+    _fit_settings_from_data(_fit_settings_data(result.settings))
+    result.modal_preparation === nothing || _modal_from_data(_modal_data(result.modal_preparation))
+    _check_passivity(
+        result.model, result.settings, response.frequencies_hz, result.certificate_after_enforcement,
     )
     length(result.fitted_scattering_matrices) ==
         length(result.source_response.frequencies_hz) ==
@@ -2559,7 +3098,7 @@ function read_coupled_line_fit(
             "fit source and fitted response rows do not align",
         ))
     recomputed_scattering = [
-        coupled_line_model_value(result.model, 2.0im * pi * frequency)
+        _model_value(result.model, 2.0im * pi * frequency)
         for frequency in result.source_response.frequencies_hz
     ]
     all(eachindex(recomputed_scattering)) do index
@@ -2632,6 +3171,7 @@ function read_coupled_line_fit(
 end
 
 function coupled_line_fit_report_text(result::CoupledLineFitResult)
+    _check_fit_result(result)
     certificate = result.certificate_after_enforcement
     lines = String[
         "AIMORA coupled line fitting and global passivity report",
@@ -2653,7 +3193,9 @@ function coupled_line_fit_report_text(result::CoupledLineFitResult)
         "port_order=$(join(result.model.port_order, ','))",
         "source_frequency_band_hz=$(first(result.source_response.frequencies_hz)),$(last(result.source_response.frequencies_hz))",
         "source_frequency_count=$(length(result.source_response.frequencies_hz))",
-        "realization_pole_count=$(length(result.model.poles_per_s))",
+        "realization_pole_count=$(_check_shared_poles(result.model))",
+        "state_dimension=$(size(result.model.state_matrix_per_s, 1))",
+        "strict_storage_verified=true",
         "selected_order=$(last(result.attempts).order)",
         "maximum_absolute_fit_error=$(result.maximum_absolute_fit_error)",
         "maximum_relative_fit_error=$(result.maximum_relative_fit_error)",

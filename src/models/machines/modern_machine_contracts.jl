@@ -888,35 +888,43 @@ function _machine_terminal_maps(layout::ModernMachineElectricalLayout)
     return phase_to_terminal, transpose(phase_to_terminal)
 end
 
-function _machine_signature(
-    specification::ModernMachineSpecification,
-    inductance,
-    resistance,
-    offset,
-)
+# Encode every declared parameter, array shape and exact float. Lengths
+# distinguish user-supplied names even when they contain separators.
+function _machine_write(io, value)
+    println(io, nameof(typeof(value)))
+    if value isa Float64
+        println(io,bitstring(value))
+    elseif value isa Union{Symbol,AbstractString}
+        name = String(value)
+        println(io,sizeof(name),':',name)
+    elseif value isa Integer || value isa Enum || value === nothing
+        println(io,value)
+    elseif value isa AbstractArray || value isa Tuple
+        println(io,value isa Tuple ? (length(value),) : size(value))
+        for item in value
+            _machine_write(io,item)
+        end
+    else
+        for key in fieldnames(typeof(value))
+            println(io,key)
+            _machine_write(io,getfield(value,key))
+        end
+    end
+end
+
+function _machine_signature(values...)
     io = IOBuffer()
-    println(io, specification.id)
-    println(io, _MODERN_MACHINE_FAMILY_IDS[specification.family])
-    println(io, _MODERN_MACHINE_MODE_IDS[specification.operating_mode])
-    println(io, specification.pole_pairs)
-    println(io, join(specification.phase_order, ','))
-    println(io, join(specification.terminal_order, ','))
-    for value in (inductance..., resistance..., offset...)
-        println(io, bitstring(Float64(value)))
-    end
-    for branch in specification.rotor_branches
-        println(io, branch.id, ':', bitstring(branch.resistance_ohm), ':',
-            bitstring(branch.leakage_inductance_h), ':', branch.terminal_exposed)
-    end
-    for mass in specification.shaft_masses
-        println(io, mass.id, ':', bitstring(mass.inertia_kg_m2), ':',
-            bitstring(mass.damping_nm_s_per_rad))
-    end
-    println(io, specification.provenance.source)
-    println(io, specification.provenance.units)
-    println(io, specification.uncertainty)
-    println(io, specification.validity_domain)
+    println(io,"aimora.machine.v2")
+    _machine_write(io,values)
     return bytes2hex(sha256(take!(io)))
+end
+
+function _check_machine_preparation(p::ModernMachinePreparation)
+    fields = ntuple(i -> getfield(p,i),fieldcount(typeof(p))-1)
+    _machine_signature(fields...) == p.deterministic_signature_sha256 ||
+        _modern_machine_refusal(:preparation_invalidated,:validate,p.specification,
+            "machine parameters or derived matrices changed after preparation")
+    return nothing
 end
 
 function _machine_initial_flux(
@@ -936,7 +944,49 @@ function _machine_initial_flux(
         current[layout.field_index] = specification.initial_field_voltage_v /
             electrical.field_resistance_ohm
     end
-    return inductance * current + offset
+    linear = inductance * current
+    law = specification.saturation
+    if specification.initialization_mode !== SpecifiedMachineInitialization ||
+            iszero(law.radial_coefficient_per_wb2_h) || all(iszero, linear)
+        return linear + offset
+    end
+    # Invert the same coenergy gradient used by the terminal equations.
+    # Stator saturation changes the flux of all coupled windings. Solve
+    # only for the two displaced stator fluxes, then reconstruct all axes.
+    axes_dq = [layout.stator_d_index,layout.stator_q_index]
+    sub = inductance[axes_dq,axes_dq]
+    target = linear[axes_dq]
+    x = zeros(2)
+    tol = specification.settings.nonlinear_tolerance
+    function residual(x)
+        d,q,dd,qq,dq,_ = _machine_saturation_terms(law,x[1],x[2])
+        branch = [d,q]
+        return sub \ (x-target) + branch, [dd dq; dq qq], branch
+    end
+    for _ in 1:specification.settings.maximum_nonlinear_iterations
+        r,h,branch = residual(x)
+        if norm(r,Inf) <= tol
+            flux = linear - inductance[:,axes_dq]*branch + offset
+            actual = inductance \ (flux-offset)
+            displaced = flux-offset
+            terms = _machine_saturation_terms(law,displaced[axes_dq]...)
+            actual[axes_dq] .+= [terms[1],terms[2]]
+            norm(actual-current,Inf) <= tol && return flux
+        end
+        delta = (I+sub*h) \ (sub*r)
+        all(isfinite,delta) || break
+        trial = x-delta
+        while trial != x && (norm(trial) > law.maximum_flux_wb ||
+                norm(first(residual(trial))) >= norm(r))
+            delta ./= 2
+            trial = x-delta
+        end
+        trial == x && break
+        x = trial
+    end
+    _modern_machine_refusal(:initial_current_mismatch,:initialize,specification,
+        "specified winding currents cannot be reproduced within the coenergy domain")
+
 end
 
 function prepare_modern_machine(specification::ModernMachineSpecification)
@@ -951,24 +1001,9 @@ function prepare_modern_machine(specification::ModernMachineSpecification)
         inductance,
         offset,
     )
-    signature = _machine_signature(
-        specification,
-        inductance,
-        resistance,
-        offset,
-    )
-    return ModernMachinePreparation(
-        specification,
-        layout,
-        inductance,
-        inv(Symmetric(inductance)),
-        resistance,
-        offset,
-        terminal_voltage_map,
-        terminal_current_map,
-        initial_flux,
-        signature,
-    )
+    fields = (specification,layout,inductance,Matrix(inv(Symmetric(inductance))),
+        resistance,offset,Matrix(terminal_voltage_map),Matrix(terminal_current_map),initial_flux)
+    return ModernMachinePreparation(fields...,_machine_signature(fields...))
 end
 
 modern_machine_signature(preparation::ModernMachinePreparation) =

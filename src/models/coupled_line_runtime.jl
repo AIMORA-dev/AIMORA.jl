@@ -162,6 +162,32 @@ function CoupledLineRuntimeSettings(;
     )
 end
 
+# Preparation and substep matrices are exposed for diagnostics. Bind their
+# actual contents locally without changing persistent snapshot identities.
+struct _RuntimeAssembly end
+function _runtime_content(values)
+    io = IOBuffer()
+    for x in values
+        if x isa AbstractArray{Float64}
+            write(io, size(x)..., x)
+        elseif x isa AbstractVector
+            write(io, length(x))
+            for item in x
+                name = String(item)
+                write(io, sizeof(name), name)
+            end
+        end
+    end
+    return Tuple(sha256(take!(io)))
+end
+
+function _check_runtime_content(obj)
+    fields = ntuple(i -> getfield(obj, i), fieldcount(typeof(obj)) - 1)
+    _runtime_content(fields) == obj.content ||
+        throw(ArgumentError("coupled line matrices or terminal mapping changed after preparation"))
+    return nothing
+end
+
 struct CoupledLineRuntimePreparation
     schema_version::Int
     source_signature_sha256::String
@@ -197,6 +223,10 @@ struct CoupledLineRuntimePreparation
     companion_reciprocity_relative_error::Float64
     minimum_companion_conductance_eigenvalue_s::Float64
     deterministic_signature_sha256::String
+    content::NTuple{32,UInt8}
+    function CoupledLineRuntimePreparation(::_RuntimeAssembly, fields...)
+        return new(fields..., _runtime_content(fields))
+    end
 end
 
 function _runtime_bilinear_alpha(settings::CoupledLineRuntimeSettings)
@@ -250,6 +280,7 @@ function coupled_line_runtime_discrete_response(
     preparation::CoupledLineRuntimePreparation,
     frequency_hz::Real,
 )
+    _check_runtime_content(preparation)
     frequency = Float64(frequency_hz)
     isfinite(frequency) && frequency >= 0.0 ||
         throw(ArgumentError("coupled line runtime frequency must be finite and nonnegative"))
@@ -288,6 +319,7 @@ function _coupled_line_runtime_preparation(
     uncertainty_alternative_fit_signatures_sha256=String[],
     uncertainty_set_complete::Bool=false,
 )
+    CoupledLineFitting._check_realization(model)
     continuous_passivity_passed ||
         throw(ArgumentError("coupled line runtime requires an accepted passive L205 fit"))
     source_signature = _checked_runtime_signature(
@@ -465,6 +497,7 @@ function _coupled_line_runtime_preparation(
         end
     end
     return CoupledLineRuntimePreparation(
+        _RuntimeAssembly(),
         COUPLED_LINE_RUNTIME_SCHEMA_VERSION,
         source_signature,
         response_signature,
@@ -506,6 +539,7 @@ function prepare_coupled_line_runtime(
     fit::CoupledLineFitResult,
     settings::CoupledLineRuntimeSettings,
 )
+    CoupledLineFitting._check_fit_result(fit)
     fit.certificate_after_enforcement.continuous_passivity_passed ||
         throw(ArgumentError("coupled line runtime requires a continuously passive L205 fit"))
     fit.source_signature_sha256 == fit.source_response.source_signature_sha256 ||
@@ -595,33 +629,18 @@ function coupled_line_runtime_state(preparation::CoupledLineRuntimePreparation)
     return initialize_coupled_line_runtime_deenergized!(state)
 end
 
-function _runtime_history_output!(
-    state::CoupledLineRuntimeState,
-)
-    preparation = state.preparation
-    mul!(
-        state.wave_history_workspace,
-        preparation.history_state_output,
-        state.rational_state,
-    )
-    mul!(
-        state.wave_history_workspace,
-        preparation.history_incident_output,
-        state.previous_incident_wave,
-        1.0,
-        1.0,
-    )
-    mul!(
-        state.history_current_a,
-        preparation.history_to_terminal_current,
-        state.wave_history_workspace,
-    )
-    return state.history_current_a
+function _next_history(preparation, rational, incident)
+    waves = preparation.history_state_output * rational
+    mul!(waves, preparation.history_incident_output, incident, 1.0, 1.0)
+    history = preparation.history_to_terminal_current * waves
+    all(isfinite, history) || throw(ArgumentError("nonfinite coupled line terminal history"))
+    return history
 end
 
 function initialize_coupled_line_runtime_deenergized!(
     state::CoupledLineRuntimeState,
 )
+    _check_runtime_content(state.preparation)
     fill!(state.rational_state, 0.0)
     fill!(state.previous_incident_wave, 0.0)
     fill!(state.incident_wave, 0.0)
@@ -665,8 +684,8 @@ function initialize_coupled_line_runtime_sinusoidal!(
         frequency_hz,
         "coupled line runtime initialization frequency_hz",
     )
-    frequency <= last(preparation.source_frequency_band_hz) ||
-        throw(ArgumentError("coupled line runtime initialization frequency exceeds source band"))
+    first(preparation.source_frequency_band_hz) <= frequency <= last(preparation.source_frequency_band_hz) ||
+        throw(ArgumentError("coupled line initialization frequency is outside the source band"))
     scattering = coupled_line_runtime_discrete_response(preparation, frequency)
     terminal_admittance = coupled_line_scattering_to_admittance(
         scattering,
@@ -688,16 +707,17 @@ function initialize_coupled_line_runtime_sinusoidal!(
     outgoing_phasor = ComplexF64.(preparation.output_matrix) * state_phasor .+
         ComplexF64.(preparation.continuous_direct_term) * incident_phasor
 
+    initial_power = dot(real.(voltage_phasor), real.(current_phasor))
+    all(x -> all(isfinite, x), (current_phasor, incident_phasor, state_phasor, outgoing_phasor)) &&
+        isfinite(initial_power) || throw(ArgumentError("nonfinite coupled line initialization or power"))
+    history = _next_history(preparation, real.(state_phasor), real.(incident_phasor))
     state.rational_state .= real.(state_phasor)
     state.previous_incident_wave .= real.(incident_phasor)
     state.incident_wave .= real.(incident_phasor)
     state.outgoing_wave .= real.(outgoing_phasor)
     state.terminal_voltage_v .= real.(voltage_phasor)
     state.terminal_current_a .= real.(current_phasor)
-    state.previous_terminal_power_w = dot(
-        state.terminal_voltage_v,
-        state.terminal_current_a,
-    )
+    state.previous_terminal_power_w = initial_power
     state.terminal_power_w = state.previous_terminal_power_w
     state.cumulative_supplied_energy_j = 0.0
     state.minimum_cumulative_supplied_energy_j = 0.0
@@ -709,7 +729,55 @@ function initialize_coupled_line_runtime_sinusoidal!(
     state.initialization_frequency_hz = frequency
     state.accepted_substep_count = 0
     state.accepted_substep_duration_s = 0.0
-    _runtime_history_output!(state)
+    state.history_current_a .= history
+    return state
+end
+
+# At an instantaneous switch the continuous state x is fixed. Solve
+# (I+D)a = Z^(-1/2)v - Cx directly. No elapsed time or quadrature term
+# belongs to this projection.
+function _fixed_state_companion(state::CoupledLineRuntimeState)
+    p = state.preparation
+    _check_runtime_content(p)
+    direct = p.continuous_direct_term
+    wave = I + direct
+    condition = cond(wave)
+    isfinite(condition) && condition <= p.settings.maximum_condition_number ||
+        throw(ArgumentError("ill-conditioned coupled line boundary wave solve"))
+    factor = lu(wave)
+    scale = Diagonal(p.reference_impedance_inverse_sqrt_per_ohm_sqrt)
+    from_voltage = factor \ Matrix(scale)
+    fixed = p.output_matrix * state.rational_state
+    bias = -(factor \ fixed)
+    conductance = scale * (I - direct) * from_voltage
+    history = 2 .* (scale * bias)
+    all(isfinite, conductance) && all(isfinite, history) ||
+        throw(ArgumentError("nonfinite coupled line boundary companion"))
+    return (; from_voltage, fixed, bias, conductance, history)
+end
+
+function _project_fixed_state!(state::CoupledLineRuntimeState, boundary, voltage)
+    p = state.preparation
+    incident = boundary.from_voltage * voltage + boundary.bias
+    outgoing = boundary.fixed + p.continuous_direct_term * incident
+    current = p.reference_impedance_inverse_sqrt_per_ohm_sqrt .* (incident - outgoing)
+    residual = norm(current - (boundary.conductance * voltage + boundary.history), Inf)
+    residual <= p.settings.kcl_absolute_tolerance_a +
+        128eps(Float64) * max(norm(current, Inf), 1.0) ||
+        throw(ArgumentError("coupled line right-limit current mismatch ($residual A)"))
+    power = dot(voltage, current)
+    isfinite(power) && all(isfinite, incident) && all(isfinite, outgoing) ||
+        throw(ArgumentError("nonfinite coupled line right limit"))
+    history = _next_history(p, state.rational_state, incident)
+    state.previous_incident_wave .= incident
+    state.incident_wave .= incident
+    state.outgoing_wave .= outgoing
+    state.terminal_voltage_v .= voltage
+    state.terminal_current_a .= current
+    state.history_current_a .= history
+    state.previous_terminal_power_w = power
+    state.terminal_power_w = power
+    state.maximum_kcl_residual_a = max(state.maximum_kcl_residual_a, residual)
     return state
 end
 
@@ -726,6 +794,10 @@ struct CoupledLineRuntimeStep
     incident_from_history::Matrix{Float64}
     history_to_terminal_current::Matrix{Float64}
     companion_admittance_s::Matrix{Float64}
+    content::NTuple{32,UInt8}
+    function CoupledLineRuntimeStep(::_RuntimeAssembly, fields...)
+        return new(fields..., _runtime_content(fields))
+    end
 end
 
 function coupled_line_runtime_step(
@@ -733,6 +805,7 @@ function coupled_line_runtime_step(
     timestep_s::Real;
     backward_euler::Bool=false,
 )
+    _check_runtime_content(preparation)
     duration = _checked_positive_runtime_value(timestep_s, "coupled line substep duration")
     nominal = preparation.settings.timestep_s
     duration <= nominal || throw(ArgumentError(
@@ -740,6 +813,7 @@ function coupled_line_runtime_step(
     ))
     if !backward_euler && duration == nominal
         return CoupledLineRuntimeStep(
+            _RuntimeAssembly(),
             preparation.deterministic_signature_sha256, duration, false,
             preparation.state_transition, preparation.endpoint_input,
             preparation.history_state_output, preparation.history_incident_output,
@@ -801,6 +875,7 @@ function coupled_line_runtime_step(
         -preparation.settings.passivity_tolerance * max(opnorm(companion), 1.0) ||
         throw(ArgumentError("coupled line substep companion is active"))
     return CoupledLineRuntimeStep(
+        _RuntimeAssembly(),
         preparation.deterministic_signature_sha256, duration, backward_euler,
         step_transition, step_input, history_state, history_incident,
         from_voltage, from_history, history_to_current, companion,
@@ -819,6 +894,9 @@ function accept_coupled_line_runtime_step!(
     terminal_voltage_v::AbstractVector{<:Real},
     step::CoupledLineRuntimeStep,
 )
+    _check_runtime_content(step)
+    isfinite(step.timestep_s) && 0.0 < step.timestep_s <= state.preparation.settings.timestep_s ||
+        throw(ArgumentError("invalid coupled line substep duration"))
     step.preparation_signature_sha256 == state.preparation.deterministic_signature_sha256 ||
         throw(ArgumentError("coupled line substep preparation is stale"))
     !step.backward_euler && step.timestep_s == state.preparation.settings.timestep_s &&
@@ -828,6 +906,7 @@ end
 
 function _accept_coupled_line_runtime_step!(state, terminal_voltage_v, step)
     preparation = state.preparation
+    _check_runtime_content(preparation)
     duration = step isa CoupledLineRuntimeStep ? step.timestep_s : preparation.settings.timestep_s
     backward_euler = step isa CoupledLineRuntimeStep && step.backward_euler
     port_count = length(preparation.port_order)
@@ -838,7 +917,9 @@ function _accept_coupled_line_runtime_step!(state, terminal_voltage_v, step)
         throw(ArgumentError("coupled line runtime terminal voltages must be finite"))
 
     if step isa CoupledLineRuntimePreparation
-        _runtime_history_output!(state)
+        mul!(state.wave_history_workspace, preparation.history_state_output, state.rational_state)
+        mul!(state.wave_history_workspace, preparation.history_incident_output,
+            state.previous_incident_wave, 1.0, 1.0)
     else
         mul!(state.wave_history_workspace, step.history_state_output, state.rational_state)
         mul!(state.wave_history_workspace, step.history_incident_output,
@@ -919,6 +1000,8 @@ function _accept_coupled_line_runtime_step!(state, terminal_voltage_v, step)
     energy_increment = backward_euler ? duration * power :
         0.5 * duration * (state.previous_terminal_power_w + power)
     cumulative_energy = state.cumulative_supplied_energy_j + energy_increment
+    all(isfinite, (power, energy_increment, cumulative_energy)) ||
+        throw(ArgumentError("nonfinite coupled line terminal power or energy"))
     energy_roundoff = 256.0 * eps(Float64) * max(
         abs(state.cumulative_supplied_energy_j),
         abs(energy_increment),
@@ -932,6 +1015,14 @@ function _accept_coupled_line_runtime_step!(state, terminal_voltage_v, step)
             "coupled line runtime passive energy balance became negative",
         ))
 
+    history = _next_history(preparation, state.state_workspace, state.incident_workspace)
+    nominal = duration == preparation.settings.timestep_s
+    count = Base.checked_add(state.accepted_step_count, Int(nominal))
+    subcount = Base.checked_add(state.accepted_substep_count, Int(!nominal))
+    elapsed = state.accepted_substep_duration_s + (nominal ? 0.0 : duration)
+    clock = _coupled_line_runtime_clock(count, preparation.settings.timestep_s, elapsed)
+    isfinite(clock) && clock > state.accepted_time_s ||
+        throw(ArgumentError("coupled line step does not advance its physical clock"))
     state.terminal_voltage_v .= voltage
     state.incident_wave .= state.incident_workspace
     state.outgoing_wave .= state.outgoing_workspace
@@ -953,16 +1044,11 @@ function _accept_coupled_line_runtime_step!(state, terminal_voltage_v, step)
     )
     state.rational_state .= state.state_workspace
     state.previous_incident_wave .= state.incident_workspace
-    if duration == preparation.settings.timestep_s
-        state.accepted_step_count += 1
-    else
-        state.accepted_substep_count += 1
-        state.accepted_substep_duration_s += duration
-    end
-    state.accepted_time_s = _coupled_line_runtime_clock(
-        state.accepted_step_count, preparation.settings.timestep_s, state.accepted_substep_duration_s,
-    )
-    _runtime_history_output!(state)
+    state.accepted_step_count = count
+    state.accepted_substep_count = subcount
+    state.accepted_substep_duration_s = elapsed
+    state.accepted_time_s = clock
+    state.history_current_a .= history
     return state
 end
 
@@ -1040,6 +1126,7 @@ function _coupled_line_runtime_snapshot_signature(
 end
 
 function coupled_line_runtime_snapshot(state::CoupledLineRuntimeState)
+    _check_runtime_content(state.preparation)
     scalars = (
         state.previous_terminal_power_w,
         state.terminal_power_w,
@@ -1191,6 +1278,7 @@ function restore_coupled_line_runtime_snapshot!(
     state::CoupledLineRuntimeState,
     snapshot::CoupledLineRuntimeSnapshot,
 )
+    _check_runtime_content(state.preparation)
     snapshot.schema_version in (COUPLED_LINE_RUNTIME_SCHEMA_VERSION, 2) ||
         throw(ArgumentError("coupled line runtime snapshot schema is unsupported"))
     snapshot.preparation_signature_sha256 ==
@@ -1245,6 +1333,13 @@ function restore_coupled_line_runtime_snapshot!(
     abs(snapshot.accepted_time_s - expected_time) <=
         64.0 * eps(Float64) * max(abs(expected_time), 1.0) ||
         throw(ArgumentError("coupled line runtime snapshot time and step count disagree"))
+    band = state.preparation.source_frequency_band_hz
+    valid = snapshot.initialization_kind === :deenergized ?
+        iszero(snapshot.initialization_frequency_hz) :
+        snapshot.initialization_kind === :sinusoidal_discrete_operating_point &&
+            0 < snapshot.initialization_frequency_hz &&
+            first(band) <= snapshot.initialization_frequency_hz <= last(band)
+    valid || throw(ArgumentError("invalid coupled line snapshot initialization"))
     expected_signature = _coupled_line_runtime_snapshot_signature(
         snapshot.preparation_signature_sha256,
         snapshot.rational_state,

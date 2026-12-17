@@ -106,9 +106,21 @@ end
 struct LineSoilProfile
     layers::Vector{LineSoilLayer}
     profile_id::Symbol
+    method::Symbol
     deterministic_signature_sha256::String
 
-    function LineSoilProfile(layers::AbstractVector{LineSoilLayer}; profile_id::Symbol=:soil)
+    function LineSoilProfile(
+        layers::AbstractVector{LineSoilLayer},
+        profile_id::Symbol,
+        method::Symbol,
+    )
+        method in (:spectral, :legacy_conductive) ||
+            throw(ArgumentError("unsupported earth-return method"))
+        if method == :legacy_conductive
+            length(layers) == 1 && only(layers).relative_permittivity == 10.0 &&
+                only(layers).relative_permeability == 1.0 ||
+                throw(ArgumentError("legacy conductive soil requires scalar soil parameters"))
+        end
         rows = collect(layers)
         1 <= length(rows) <= 4 || throw(ArgumentError(
             "line soil profile requires one through four layers",
@@ -123,7 +135,7 @@ struct LineSoilProfile
         end
         isempty(String(profile_id)) && throw(ArgumentError("soil profile_id must not be empty"))
         io = IOBuffer()
-        println(io, profile_id)
+        println(io, "soil-profile-v2|", method, "|", repr(String(profile_id)))
         for layer in rows
             println(
                 io,
@@ -134,12 +146,23 @@ struct LineSoilProfile
                 layer.relative_permeability,
                 '|',
                 layer.thickness_m,
-                '|',
-                layer.source.content_sha256,
             )
+            for (name, value) in sort!(collect(_line_source_dictionary(layer.source)); by=first)
+                println(io, name, '=', repr(value))
+            end
         end
-        return new(rows, profile_id, bytes2hex(sha256(take!(io))))
+        return new(rows, profile_id, method, bytes2hex(sha256(take!(io))))
     end
+end
+
+# Explicit material layers always retain displacement current and permeability.
+LineSoilProfile(layers::AbstractVector{LineSoilLayer}; profile_id::Symbol=:soil) =
+    LineSoilProfile(layers, profile_id, :spectral)
+
+function _line_soil_evaluation_signature(profile::LineSoilProfile, tolerance::Float64)
+    identity = "earth-return-v2|" * profile.deterministic_signature_sha256 *
+        "|" * bitstring(tolerance)
+    return bytes2hex(sha256(identity))
 end
 
 function LineSoilProfile(
@@ -151,8 +174,9 @@ function LineSoilProfile(
     ),
 )
     return LineSoilProfile(
-        [LineSoilLayer(earth_resistivity_ohm_m, 10.0, 1.0, nothing, source)];
+        [LineSoilLayer(earth_resistivity_ohm_m, 10.0, 1.0, nothing, source)],
         profile_id,
+        :legacy_conductive,
     )
 end
 
@@ -221,33 +245,20 @@ function _line_adaptive_simpson_complex(
     integrand,
     left::Float64,
     right::Float64,
-    relative_tolerance::Float64;
+    absolute_tolerance::Float64;
     maximum_depth::Int=24,
 )
-    value_scale = Ref(1.0)
     midpoint = (left + right) / 2.0
     left_value = integrand(left)
     midpoint_value = integrand(midpoint)
     right_value = integrand(right)
-    value_scale[] = max(
-        abs(left_value),
-        abs(midpoint_value),
-        abs(right_value),
-        1.0,
-    )
     whole = (right - left) * (left_value + 4.0 * midpoint_value + right_value) / 6.0
-    tolerance = relative_tolerance * max(abs(whole), 1.0)
     function refine(a, b, fa, fm, fb, estimate, allowed_error, depth)
         center = (a + b) / 2.0
         left_center = (a + center) / 2.0
         right_center = (center + b) / 2.0
         left_center_value = integrand(left_center)
         right_center_value = integrand(right_center)
-        value_scale[] = max(
-            value_scale[],
-            abs(left_center_value),
-            abs(right_center_value),
-        )
         left_estimate = (center - a) * (
             fa + 4.0 * left_center_value + fm
         ) / 6.0
@@ -256,9 +267,13 @@ function _line_adaptive_simpson_complex(
         ) / 6.0
         combined = left_estimate + right_estimate
         correction = combined - estimate
-        if depth == 0 || abs(correction) <= 15.0 * allowed_error
+        if abs(correction) <= 15.0 * allowed_error
             return combined + correction / 15.0, abs(correction) / 15.0
         end
+        depth > 0 || throw(ArgumentError(
+            "soil quadrature exhausted refinement on [$a, $b], estimated error " *
+            "$(abs(correction) / 15.0) exceeds $allowed_error",
+        ))
         left_result, left_error = refine(
             a,
             center,
@@ -288,10 +303,10 @@ function _line_adaptive_simpson_complex(
         midpoint_value,
         right_value,
         whole,
-        tolerance,
+        absolute_tolerance,
         maximum_depth,
     )
-    return result, error, value_scale[]
+    return result, error
 end
 
 function _line_layered_earth_integral(
@@ -301,7 +316,7 @@ function _line_layered_earth_integral(
     lateral_distance_m::Float64,
     relative_tolerance::Float64,
 )
-    function integrand(scaled_spectral_wavenumber)
+    function integrand(scaled_spectral_wavenumber, lateral=lateral_distance_m)
         spectral = scaled_spectral_wavenumber / image_vertical_distance_m
         surface_admittance = _line_layered_surface_admittance(
             profile,
@@ -314,23 +329,36 @@ function _line_layered_earth_integral(
             "layered-soil earth-return integrand is singular",
         ))
         return exp(-scaled_spectral_wavenumber) *
-            cos(lateral_distance_m * spectral) /
+            cos(lateral * spectral) /
             denominator /
             image_vertical_distance_m
     end
-    integral, integration_error, integrand_scale = _line_adaptive_simpson_complex(
-        integrand,
-        0.0,
-        48.0,
-        relative_tolerance,
-    )
-    scale = ComplexF64(
-        0.0,
-        angular_frequency_rad_s * LINE_VACUUM_PERMEABILITY_H_PER_M / pi,
-    )
-    return scale * integral,
-        abs(scale) * integration_error,
-        abs(scale) * integrand_scale
+    # Resolve the low-frequency boundary layer near zero with b = 48 t^4,
+    # db/dt = 192 t^3. For passive layers Re(surface admittance) >= 0,
+    # hence the omitted integral is bounded by ∫exp(-b)/b db <= exp(-48)/48.
+    relative_tolerance >= 64eps(Float64) || throw(ArgumentError(
+        "soil quadrature tolerance is below Float64 resolution",
+    ))
+    transformed(t) = (192.0 * t^3) * integrand(48.0 * t^4)
+    tail = exp(-48.0) / 48.0
+    # Subdivide before error estimation to resolve each mutual cosine lobe.
+    ratio = abs(lateral_distance_m / image_vertical_distance_m)
+    192.0 * ratio / pi < 2.0^24 || throw(ArgumentError(
+        "soil quadrature cannot resolve lateral/vertical distance ratio $ratio",
+    ))
+    panels = max(8, ceil(Int, 192.0 * ratio / pi))
+    scale = ComplexF64(0.0, angular_frequency_rad_s * LINE_VACUUM_PERMEABILITY_H_PER_M / pi)
+    target = relative_tolerance * abs(integrand(1.0, 0.0)) / (1.0 + ratio^2)
+    integral = zero(ComplexF64)
+    error = tail
+    for i in 1:panels
+        part, estimate = _line_adaptive_simpson_complex(
+            transformed, (i - 1) / panels, i / panels, target / panels,
+        )
+        integral += part
+        error += estimate
+    end
+    return scale * integral, abs(scale) * error
 end
 
 function line_layered_earth_return_impedance(
@@ -340,6 +368,9 @@ function line_layered_earth_return_impedance(
     frequency_hz::Real;
     quadrature_relative_tolerance::Real=1.0e-5,
 )
+    checked = LineSoilProfile(profile.layers, profile.profile_id, profile.method)
+    checked.deterministic_signature_sha256 == profile.deterministic_signature_sha256 ||
+        throw(ArgumentError("soil layers no longer match their profile signature"))
     image_distance = _checked_line_positive(
         image_distance_m,
         "layered-earth image_distance_m",
@@ -361,7 +392,7 @@ function line_layered_earth_return_impedance(
         "layered-earth image vertical distance must be positive",
     ))
     angular_frequency = 2.0 * pi * frequency
-    if length(profile.layers) == 1
+    if profile.method == :legacy_conductive
         homogeneous = cable_homogeneous_earth_return_impedance(
             image_distance,
             angle,
@@ -374,19 +405,19 @@ function line_layered_earth_return_impedance(
             frequency,
             image_distance,
             angle,
-            profile.deterministic_signature_sha256,
+            _line_soil_evaluation_signature(profile, tolerance),
             0,
             0,
         )
     end
-    refined, error, scale = _line_layered_earth_integral(
+    refined, error = _line_layered_earth_integral(
         profile,
         angular_frequency,
         vertical,
         lateral,
         tolerance,
     )
-    error <= tolerance * max(abs(refined), scale, 1.0e-12) || throw(ArgumentError(
+    error <= tolerance * abs(refined) || throw(ArgumentError(
         "layered-soil earth-return quadrature did not converge: error=$(error)",
     ))
     isfinite(real(refined)) && isfinite(imag(refined)) || throw(ArgumentError(
@@ -401,7 +432,7 @@ function line_layered_earth_return_impedance(
         frequency,
         image_distance,
         angle,
-        profile.deterministic_signature_sha256,
+        _line_soil_evaluation_signature(profile, tolerance),
         0,
         24,
     )
@@ -572,17 +603,14 @@ function _line_default_phase_order(count::Int)
     return [Symbol("phase_", index) for index in 1:count]
 end
 
-function _overhead_line_layered_phase_matrices(
+function _overhead_line_layered_conductor_matrices(
     conductors,
     profile::LineSoilProfile,
     frequency_hz::Float64,
-    conductance_s_per_m::Float64,
     quadrature_relative_tolerance::Float64,
 )
     _overhead_line_geometry_checks(conductors)
-    phase_count = _overhead_line_phase_count(conductors)
     potential = _overhead_line_potential_coefficients(conductors)
-    physical_capacitance = inv(potential)
     omega = 2.0 * pi * frequency_hz
     air_scale = omega * LINE_VACUUM_PERMEABILITY_H_PER_M / (2.0 * pi)
     physical_impedance = Matrix{ComplexF64}(undef, length(conductors), length(conductors))
@@ -619,6 +647,22 @@ function _overhead_line_layered_phase_matrices(
         physical_impedance[row, column] = value
         physical_impedance[column, row] = value
     end
+    return physical_impedance, potential, maximum_error
+end
+
+function _overhead_line_layered_phase_matrices(
+    conductors,
+    profile::LineSoilProfile,
+    frequency_hz::Float64,
+    conductance_s_per_m::Float64,
+    quadrature_relative_tolerance::Float64,
+)
+    phase_count = _overhead_line_phase_count(conductors)
+    physical_impedance, potential, maximum_error = _overhead_line_layered_conductor_matrices(
+        conductors, profile, frequency_hz, quadrature_relative_tolerance,
+    )
+    physical_capacitance = inv(potential)
+    omega = 2.0 * pi * frequency_hz
     phase_capacitance, phase_impedance = _overhead_line_phase_matrices(
         conductors,
         physical_capacitance,
@@ -678,12 +722,12 @@ function overhead_line_parameter_segment(
         series,
         shunt,
         source;
-        soil_signature_sha256=profile.deterministic_signature_sha256,
+        soil_signature_sha256=_line_soil_evaluation_signature(profile, tolerance),
         quadrature_error_ohm_per_m=maximum_error,
     )
 end
 
-function _cable_layered_phase_series(
+function _cable_layered_conductor_series(
     constants::CableGeometryConstants,
     profile::LineSoilProfile,
     frequency_hz::Float64;
@@ -712,6 +756,29 @@ function _cable_layered_phase_series(
     )
     conductor_series =
         base.conductor_series_impedance_matrix_ohm_per_m + earth.matrix
+    return conductor_series, earth.quadrature_error_ohm_per_m
+end
+
+function _cable_layered_phase_series(
+    constants::CableGeometryConstants,
+    profile::LineSoilProfile,
+    frequency_hz::Float64;
+    include_external_inductance::Bool,
+    include_internal_inductance::Bool,
+    include_bounded_skin_effect::Bool,
+    skin_effect_diffusion_factors,
+    reduce_grounded_conductors::Bool,
+    quadrature_relative_tolerance::Float64,
+)
+    conductor_series, error = _cable_layered_conductor_series(
+        constants, profile, frequency_hz;
+        include_external_inductance,
+        include_internal_inductance,
+        include_bounded_skin_effect,
+        skin_effect_diffusion_factors,
+        reduce_grounded_conductors,
+        quadrature_relative_tolerance,
+    )
     active_series, _ = _cable_grounded_reduced_series_impedance(
         conductor_series,
         constants,
@@ -720,7 +787,7 @@ function _cable_layered_phase_series(
     active_count = _cable_active_conductor_count(constants)
     active_average = _cable_phase_average_matrix(constants)[:, 1:active_count]
     phase_series = active_average * active_series * transpose(active_average)
-    return Matrix{ComplexF64}(phase_series), earth.quadrature_error_ohm_per_m
+    return Matrix{ComplexF64}(phase_series), error
 end
 
 function cable_line_parameter_segment(
@@ -777,7 +844,7 @@ function cable_line_parameter_segment(
         series,
         shunt,
         source;
-        soil_signature_sha256=profile.deterministic_signature_sha256,
+        soil_signature_sha256=_line_soil_evaluation_signature(profile, tolerance),
         quadrature_error_ohm_per_m=maximum_error,
     )
 end
@@ -877,6 +944,35 @@ function _line_parameter_set_signature(route_id, phase_order, frequencies, segme
     return bytes2hex(sha256(take!(io)))
 end
 
+# Array fields remain mutable after construction. Check each segment before
+# summation so a passive neighbour cannot conceal a negative loss eigenvalue.
+function _check_line_parameter_segment(segment::LineParameterSegment)
+    checked = LineParameterSegment(
+        segment.id,
+        segment.kind,
+        segment.length_m,
+        segment.phase_order,
+        segment.frequencies_hz,
+        segment.series_impedance_matrices_ohm_per_m,
+        segment.shunt_admittance_matrices_s_per_m,
+        segment.source;
+        soil_signature_sha256=segment.soil_signature_sha256,
+        quadrature_error_ohm_per_m=segment.quadrature_error_ohm_per_m,
+    )
+    checked.input_signature_sha256 == segment.input_signature_sha256 || throw(ArgumentError(
+        "line parameter segment $(segment.id) content does not match its source signature",
+    ))
+    diagnostics = _line_parameter_diagnostics(
+        [segment.length_m .* z for z in checked.series_impedance_matrices_ohm_per_m],
+        [segment.length_m .* y for y in checked.shunt_admittance_matrices_s_per_m],
+        segment.quadrature_error_ohm_per_m,
+    )
+    diagnostics.physical_checks_passed || throw(ArgumentError(
+        "line parameter segment $(segment.id) failed symmetry or passive-loss checks",
+    ))
+    return nothing
+end
+
 function line_parameter_set(
     route_id::Symbol,
     segments::AbstractVector{LineParameterSegment};
@@ -900,6 +996,10 @@ function line_parameter_set(
         "line parameter route phase identities must be unique",
     ))
     frequencies = copy(first(rows).frequencies_hz)
+    length(frequencies) >= 2 || throw(ArgumentError(
+        "wideband line parameter routes require at least two frequencies",
+    ))
+    foreach(_check_line_parameter_segment, rows)
     total_length = sum(segment.length_m for segment in rows)
     total_length <= LINE_PARAMETER_MAXIMUM_ROUTE_LENGTH_M || throw(ArgumentError(
         "line parameter route length exceeds the released domain",
@@ -958,6 +1058,25 @@ function line_parameter_set(
     )
 end
 
+function _check_line_parameter_set(parameters::WidebandLineParameterSet)
+    expected = line_parameter_set(
+        parameters.route_id,
+        parameters.segments;
+        phase_order=parameters.phase_order,
+        origin=parameters.origin,
+    )
+    for name in fieldnames(WidebandLineParameterSet)
+        name in (:segments, :diagnostics) && continue
+        isequal(getfield(parameters, name), getfield(expected, name)) ||
+            throw(ArgumentError("line parameter route has inconsistent $name"))
+    end
+    for name in fieldnames(LineParameterDiagnostics)
+        isequal(getfield(parameters.diagnostics, name), getfield(expected.diagnostics, name)) ||
+            throw(ArgumentError("line parameter route has inconsistent diagnostic $name"))
+    end
+    return nothing
+end
+
 function CoupledLineFitting.coupled_line_terminal_response(
     segment::LineParameterSegment;
     reference_impedance_ohm,
@@ -965,20 +1084,7 @@ function CoupledLineFitting.coupled_line_terminal_response(
     segment.kind == :mixed && throw(ArgumentError(
         "a mixed-route line parameter segment cannot be fitted as one uniform propagation medium",
     ))
-    signature = _line_parameter_segment_signature(
-        segment.id,
-        segment.kind,
-        segment.length_m,
-        segment.phase_order,
-        segment.frequencies_hz,
-        segment.series_impedance_matrices_ohm_per_m,
-        segment.shunt_admittance_matrices_s_per_m,
-        segment.source,
-        segment.soil_signature_sha256,
-    )
-    signature == segment.input_signature_sha256 || throw(ArgumentError(
-        "line parameter segment $(segment.id) content does not match its source signature",
-    ))
+    _check_line_parameter_segment(segment)
     fit_kind = segment.kind == :imported ? :imported_uniform : segment.kind
     return CoupledLineFitting.coupled_line_terminal_response(
         segment.frequencies_hz,
@@ -997,6 +1103,7 @@ function CoupledLineFitting.coupled_line_terminal_response(
     parameters::WidebandLineParameterSet;
     reference_impedance_ohm,
 )
+    _check_line_parameter_set(parameters)
     length(parameters.segments) == 1 || throw(ArgumentError(
         "a mixed route must be fitted as its ordered uniform segments, not from route-average matrices",
     ))
@@ -1019,6 +1126,7 @@ function line_parameter_uncertainty_envelope(
     nominal::WidebandLineParameterSet,
     alternatives::AbstractVector{WidebandLineParameterSet},
 )
+    _check_line_parameter_set(nominal)
     rows = collect(alternatives)
     isempty(rows) && throw(ArgumentError(
         "line parameter uncertainty envelope requires at least one alternative",
@@ -1028,6 +1136,7 @@ function line_parameter_uncertainty_envelope(
     series_relative = 0.0
     shunt_relative = 0.0
     for alternative in rows
+        _check_line_parameter_set(alternative)
         alternative.phase_order == nominal.phase_order &&
             alternative.frequencies_hz == nominal.frequencies_hz ||
             throw(ArgumentError("line parameter uncertainty alternatives must share basis and grid"))
@@ -1127,6 +1236,7 @@ function _line_complex_matrix_from_data(data)
 end
 
 function write_line_parameter_set(path::AbstractString, parameters::WidebandLineParameterSet)
+    _check_line_parameter_set(parameters)
     data = Dict{String,Any}(
         "schema" => "aimora-wideband-line-parameters-v1",
         "schema_version" => parameters.schema_version,
@@ -1209,6 +1319,7 @@ function read_line_parameter_set(path::AbstractString)
 end
 
 function line_parameter_report_text(parameters::WidebandLineParameterSet)
+    _check_line_parameter_set(parameters)
     io = IOBuffer()
     println(io, "AIMORA WIDEBAND LINE PARAMETERS")
     println(io, "schema_version ", parameters.schema_version)

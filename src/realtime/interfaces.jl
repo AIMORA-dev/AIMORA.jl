@@ -23,6 +23,7 @@ mutable struct InProcessControllerInterface{F,S} <: AbstractRealtimeInterface
     controller_state::S
     input_values::Vector{Float64}
     output_values::Vector{Float64}
+    const channels::Tuple{Vararg{RealtimeChannel}}
     safe_output_values::Vector{Float64}
     sequence::UInt64
     prepared::Bool
@@ -44,9 +45,10 @@ mutable struct LocalUDPControllerInterface{F,S} <: AbstractRealtimeInterface
     request_frame::Vector{UInt8}
     response_frame::Vector{UInt8}
     receive_frame::Vector{UInt8}
-    semantic_sha256::NTuple{32,UInt8}
+    const semantic_sha256::NTuple{32,UInt8}
     input_values::Vector{Float64}
     output_values::Vector{Float64}
+    const channels::Tuple{Vararg{RealtimeChannel}}
     safe_output_values::Vector{Float64}
     sequence::UInt64
     prepared::Bool
@@ -174,6 +176,7 @@ function open_local_udp_controller(
             _local_udp_semantic_sha256(channels),
             zeros(length(inputs)),
             zeros(length(outputs)),
+            Tuple(channels),
             getfield.(outputs, :safe_physical_value),
             0,
             false,
@@ -222,10 +225,11 @@ mutable struct SharedLibraryControllerInterface <: AbstractRealtimeInterface
     library::Ptr{Cvoid}
     step_function::Ptr{Cvoid}
     reset_function::Ptr{Cvoid}
-    content_sha256::String
+    const content_sha256::String
     state_words::Vector{UInt64}
     input_values::Vector{Float64}
     output_values::Vector{Float64}
+    const channels::Tuple{Vararg{RealtimeChannel}}
     safe_output_values::Vector{Float64}
     sequence::UInt64
     prepared::Bool
@@ -324,6 +328,7 @@ function open_shared_library_controller(
             state_words,
             zeros(length(inputs)),
             zeros(length(outputs)),
+            Tuple(channels),
             getfield.(outputs, :safe_physical_value),
             0,
             false,
@@ -335,30 +340,59 @@ function open_shared_library_controller(
     end
 end
 
+const _SoftwareController = Union{
+    InProcessControllerInterface, LocalUDPControllerInterface, SharedLibraryControllerInterface,
+}
+
+_interface_target(::InProcessControllerInterface) = NativeLinuxSoftwareTarget
+_interface_target(::LocalUDPControllerInterface) = LocalUDPControllerTarget
+_interface_target(::SharedLibraryControllerInterface) = SharedLibraryControllerTarget
+
+function _validate_controller_binding(interface::_SoftwareController, target, channels)
+    target.kind == _interface_target(interface) ||
+        throw(ArgumentError("controller and real-time target kinds differ"))
+    interface.closed && throw(ArgumentError("real-time controller is closed"))
+    isequal(interface.channels, Tuple(channels)) ||
+        throw(ArgumentError("real-time channel identity, order or scaling changed"))
+    expected = RealtimeSafetyState(channels).safe_output_values
+    isequal(interface.safe_output_values, expected) ||
+        throw(ArgumentError("real-time safe outputs changed"))
+    length(interface.input_values) == length(channels) - length(expected) &&
+        length(interface.output_values) == length(expected) ||
+        throw(DimensionMismatch("real-time controller frame size changed"))
+    return nothing
+end
+
+function _restore_safe_frame!(interface::_SoftwareController)
+    # A model callback may have written to the mutable working frame.
+    n = count(channel -> channel.direction == :output, interface.channels)
+    resize!(interface.safe_output_values, n)
+    resize!(interface.output_values, n)
+    index = 0
+    for channel in interface.channels
+        channel.direction == :output || continue
+        index += 1
+        interface.safe_output_values[index] = channel.safe_physical_value
+        interface.output_values[index] = channel.safe_physical_value
+    end
+    return interface
+end
+
 function prepare_realtime_target(
     target::RealtimeTarget,
     channels::AbstractVector{RealtimeChannel},
     interface::AbstractRealtimeInterface,
 )
     preparation = prepare_realtime_target(target, channels)
+    if interface isa _SoftwareController &&
+            (preparation isa RealtimePreparation ||
+             preparation.code in (:local_udp_interface_not_bound, :controller_library_not_bound))
+        _validate_controller_binding(interface, target, channels)
+    end
     if target.kind == LocalUDPControllerTarget &&
             preparation isa RealtimeUnavailableResult &&
             preparation.code == :local_udp_interface_not_bound
         interface isa LocalUDPControllerInterface || return preparation
-        length(interface.input_values) == count(
-            channel -> channel.direction == :input,
-            channels,
-        ) || throw(DimensionMismatch(
-            "local UDP controller input channel count mismatch",
-        ))
-        length(interface.output_values) == count(
-            channel -> channel.direction == :output,
-            channels,
-        ) || throw(DimensionMismatch(
-            "local UDP controller output channel count mismatch",
-        ))
-        interface.semantic_sha256 == _local_udp_semantic_sha256(channels) ||
-            throw(ArgumentError("local UDP controller channel identity mismatch"))
         maximum(length.((interface.request_frame, interface.response_frame))) <=
             target.maximum_payload_bytes || throw(ArgumentError(
                 "local UDP controller frame exceeds the target payload limit",
@@ -375,18 +409,6 @@ function prepare_realtime_target(
             preparation isa RealtimeUnavailableResult &&
             preparation.code == :controller_library_not_bound
         interface isa SharedLibraryControllerInterface || return preparation
-        length(interface.input_values) == count(
-            channel -> channel.direction == :input,
-            channels,
-        ) || throw(DimensionMismatch(
-            "shared-library controller input channel count mismatch",
-        ))
-        length(interface.output_values) == count(
-            channel -> channel.direction == :output,
-            channels,
-        ) || throw(DimensionMismatch(
-            "shared-library controller output channel count mismatch",
-        ))
         return RealtimePreparation(
             target,
             collect(channels),
@@ -433,6 +455,7 @@ function InProcessControllerInterface(
         controller_state,
         zeros(length(inputs)),
         zeros(length(outputs)),
+        Tuple(channels),
         getfield.(outputs, :safe_physical_value),
         0,
         false,
@@ -754,13 +777,13 @@ end
 function safe_shutdown_realtime_interface!(
     interface::InProcessControllerInterface,
 )
-    copyto!(interface.output_values, interface.safe_output_values)
+    _restore_safe_frame!(interface)
     interface.prepared = false
     return interface
 end
 
 function safe_shutdown_realtime_interface!(interface::LocalUDPControllerInterface)
-    copyto!(interface.output_values, interface.safe_output_values)
+    _restore_safe_frame!(interface)
     interface.prepared = false
     return interface
 end
@@ -768,7 +791,7 @@ end
 function safe_shutdown_realtime_interface!(
     interface::SharedLibraryControllerInterface,
 )
-    copyto!(interface.output_values, interface.safe_output_values)
+    _restore_safe_frame!(interface)
     interface.prepared = false
     return interface
 end
