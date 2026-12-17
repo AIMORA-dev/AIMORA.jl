@@ -1306,15 +1306,15 @@ function _shared_dc_vsc_facts_network_window!(integrator, start_time_s, endpoint
             )
         end)
         segment_endpoint = min(endpoint_time_s, task_time, boundary_time, subtick_time)
-        segment_step = segment_endpoint - current_time
+        segment_step = _vsc_series_segment_duration(
+            runtime, current_time, segment_endpoint, start_time_s, endpoint_time_s, tolerance,
+        )
         representation_tolerance = 64eps(Float64) * max(
             abs(segment_endpoint),
             abs(current_time),
             1.0,
         )
-        abs(segment_step - configured_step) <= representation_tolerance &&
-            (segment_step = configured_step)
-        segment_step > max(tolerance, any_subtick ? 0.0 : tolerance) || throw(ArgumentError(
+        segment_step > tolerance || throw(ArgumentError(
             "shared-DC VSC FACTS scheduler produced a nonadvancing interval",
         ))
         subtick_split = any_subtick &&
@@ -1481,7 +1481,7 @@ function _advance_switching_detailed_shared_dc_vsc_facts!(integrator)
     try
         residual_j = _shared_dc_vsc_facts_network_window!(
             integrator,
-            endpoint - step,
+            runtime.time_s,
             endpoint,
         )
         commit_timestep_transaction!(integrator.transaction)

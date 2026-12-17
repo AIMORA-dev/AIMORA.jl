@@ -364,35 +364,29 @@ function _quantize_measurement(
     return quantized, codes, clipped
 end
 
-function _sample_signature(
-    runtime::MeasurementChainRuntime,
-    source_tick,
-    release_tick,
-    values,
-    codes,
-    rms,
-    phasors,
-    sequence,
-    frequency,
-    quality,
-)
+function _sample_signature(specification_signature, fields...)
     io = IOBuffer()
-    for value in (
-        runtime.specification_signature_sha256,
-        source_tick,
-        release_tick,
-        values,
-        codes,
-        rms,
-        phasors,
-        sequence,
-        frequency,
-        quality,
-    )
+    for value in ("measurement-sample-v2", specification_signature, fields...)
         _write_measurement_signature_value(io, value)
         print(io, '\n')
     end
     return bytes2hex(sha256(take!(io)))
+end
+
+function _validate_sample(sample::MeasurementSample, specification_signature)
+    fields = ntuple(i -> getfield(sample, i), fieldcount(MeasurementSample) - 1)
+    _sample_signature(specification_signature, fields...) ==
+        sample.deterministic_signature_sha256 || throw(ArgumentError(
+            "measurement sample content or chain identity changed",
+        ))
+    return nothing
+end
+
+function _check_chain_identity(runtime::MeasurementChainRuntime)
+    measurement_chain_signature(runtime.specification) ==
+        runtime.specification_signature_sha256 ||
+        throw(ArgumentError("measurement chain configuration changed"))
+    return nothing
 end
 
 function _measurement_window_estimates!(
@@ -417,18 +411,27 @@ function _measurement_window_estimates!(
     runtime.window_next_index = mod1(insertion_index + 1, window_count)
     runtime.retained_window_count == window_count || return nothing, nothing, nothing, nothing
 
-    rms = sqrt.(max.(runtime.squared_sums, 0.0) ./ window_count)
+    # Rebase from retained samples to avoid cancellation when the last large
+    # value leaves the ring. Scaled hypot also retains tiny nonzero signals.
+    rms = [foldl(hypot, column; init=0.0) / sqrt(window_count)
+           for column in eachcol(runtime.window_values)]
     settings = runtime.specification.acquisition
     coherent_gain = sum(settings.window_weights_newest_first)
     phasors = zeros(ComplexF64, size(runtime.window_values, 2))
+    weighted_magnitude = 0.0
+    maximum_argument = 0.0
     for age in 0:(window_count - 1)
         index = mod1(insertion_index - age, window_count)
         tick = runtime.window_ticks[index]
         time_s = tick * settings.tick_s
-        kernel = settings.window_weights_newest_first[age + 1] *
-            cis(-2.0 * pi * settings.nominal_frequency_hz * time_s)
+        weight = settings.window_weights_newest_first[age + 1]
+        argument = -2.0 * pi * settings.nominal_frequency_hz * time_s
+        maximum_argument = max(maximum_argument, abs(argument))
+        kernel = weight * cis(argument)
         for channel in eachindex(phasors)
-            phasors[channel] += runtime.window_values[index, channel] * kernel
+            value = runtime.window_values[index, channel]
+            weighted_magnitude += abs(weight * value)
+            phasors[channel] += value * kernel
         end
     end
     phasors .*= sqrt(2.0) / coherent_gain
@@ -442,7 +445,17 @@ function _measurement_window_estimates!(
         positive = (phase_a + rotation * phase_b + rotation^2 * phase_c) / 3.0
         negative = (phase_a + rotation^2 * phase_b + rotation * phase_c) / 3.0
         sequence = (zero=zero, positive=positive, negative=negative)
-        if !iszero(positive) && abs(positive) >= settings.positive_sequence_threshold
+        # Forward roundoff allowance in RMS units. Sum absolute contributions
+        # before cancellation, including signed windows. Budget one epsilon
+        # per accumulation, 32 for kernel components, sequence rotations and
+        # scaling, and eight per radian for the rounded tick and phase products.
+        # This is a numerical resolution check independent of the user cutoff.
+        scale = (sqrt(2.0) / 3.0) * (weighted_magnitude / coherent_gain)
+        allowance = eps(Float64) * (window_count + 32 + 8 * maximum_argument)
+        resolution = allowance * scale +
+            (window_count * nextfloat(0.0)) * (1.0 + sqrt(2.0) / coherent_gain)
+        if isfinite(abs(positive)) && abs(positive) > resolution &&
+                abs(positive) >= settings.positive_sequence_threshold
             push!(runtime.positive_sequence_history, positive)
             push!(runtime.positive_sequence_time_history_s, delayed.source_tick * settings.tick_s)
             required_count = settings.frequency_update_separation + 1
@@ -451,10 +464,9 @@ function _measurement_window_estimates!(
                 popfirst!(runtime.positive_sequence_time_history_s)
             end
             if length(runtime.positive_sequence_history) == required_count
-                phase_increment = angle(
-                    runtime.positive_sequence_history[end] *
-                    conj(runtime.positive_sequence_history[1]),
-                )
+                current = last(runtime.positive_sequence_history)
+                previous = first(runtime.positive_sequence_history)
+                phase_increment = angle((current / abs(current)) * conj(previous / abs(previous)))
                 elapsed = runtime.positive_sequence_time_history_s[end] -
                     runtime.positive_sequence_time_history_s[1]
                 elapsed > 0.0 || throw(ArgumentError(
@@ -480,20 +492,8 @@ function _release_measurement_sample!(
     runtime.held_codes = delayed.codes === nothing ? nothing : copy(delayed.codes)
     quality = rms === nothing ? :window_incomplete :
         (sequence !== nothing && frequency === nothing ? :frequency_unavailable : :valid)
-    signature = _sample_signature(
-        runtime,
-        delayed.source_tick,
-        delayed.release_tick,
-        delayed.values,
-        delayed.codes,
-        rms,
-        phasors,
-        sequence,
-        frequency,
-        quality,
-    )
     settings = runtime.specification.acquisition
-    sample = MeasurementSample(
+    fields = (
         delayed.source_tick,
         delayed.release_tick,
         delayed.source_tick * settings.tick_s,
@@ -506,8 +506,9 @@ function _release_measurement_sample!(
         sequence,
         frequency,
         quality,
-        signature,
     )
+    signature = _sample_signature(runtime.specification_signature_sha256, fields...)
+    sample = MeasurementSample(fields..., signature)
     if length(runtime.samples) ==
             runtime.specification.acquisition.maximum_retained_samples
         popfirst!(runtime.samples)
@@ -639,6 +640,10 @@ struct MeasurementChainSnapshot
 end
 
 function _measurement_runtime_state(runtime::MeasurementChainRuntime)
+    _check_chain_identity(runtime)
+    for sample in runtime.samples
+        _validate_sample(sample, runtime.specification_signature_sha256)
+    end
     return (
         analog_state=copy(runtime.analog_state),
         previous_input=copy(runtime.previous_input),
@@ -813,6 +818,7 @@ function _validated_measurement_snapshot_state(
         "measurement snapshot delayed-sample releases must be monotone",
     ))
     for sample in samples
+        _validate_sample(sample, runtime.specification_signature_sha256)
         sample.source_tick >= 0 && sample.release_tick >= sample.source_tick ||
             throw(ArgumentError("measurement snapshot retained-sample ticks are invalid"))
         length(sample.instantaneous) == channel_count &&
@@ -863,6 +869,7 @@ function restore_measurement_chain_snapshot!(
     !runtime.candidate_active || throw(ArgumentError(
         "measurement snapshot cannot be restored during an active analog trial",
     ))
+    _check_chain_identity(runtime)
     snapshot.schema_version == 1 || throw(ArgumentError(
         "measurement snapshot schema version is unsupported",
     ))

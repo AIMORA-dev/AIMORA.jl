@@ -243,6 +243,7 @@ mutable struct TransformerApparatusRuntime{P<:TransformerApparatusPreparation} <
     candidate_step_s::Float64
     companion_method::Symbol
     prepared::Bool
+    prepared_from_step::Int
     preparation_count::Int
     trial_evaluation_count::Int
     accepted_evaluation_count::Int
@@ -1404,6 +1405,7 @@ function transformer_apparatus_runtime(
         preparation.specification.settings.timestep_s,
         :trapezoidal,
         false,
+        accepted_state.accepted_step_count,
         0,
         0,
         0,
@@ -1785,8 +1787,22 @@ function _prepare_transformer_nonlinear_step!(
     ))
     accepted_time = runtime.accepted_state.accepted_time_s
     expected_time = accepted_time + step_s
-    abs(time_s - expected_time) <=
-        64.0 * eps(Float64) * max(abs(time_s), abs(expected_time), 1.0) ||
+    # A clock tolerance accounts for rounding only after both clocks
+    # have a strictly forward represented endpoint.
+    scale = max(abs(time_s), abs(expected_time), abs(step_s))
+    # Repeated k*dt endpoints can differ from an accumulated clock. Bound
+    # their discrepancy by accumulated rounding and the original clock cap.
+    clock_tolerance = min(
+        64eps(Float64) * max(scale, 1.0),
+        (64.0 + runtime.accepted_state.accepted_step_count) * eps(scale),
+    )
+    if step_s != runtime.preparation.specification.settings.timestep_s
+        # A localized duration is relative to the accepted state. Do not
+        # transfer accumulated grid slack to a short event interval.
+        clock_tolerance = min(clock_tolerance,64eps(step_s))
+    end
+    isfinite(expected_time) && expected_time > accepted_time && time_s > accepted_time &&
+        abs(time_s - expected_time) <= clock_tolerance ||
         _transformer_refusal(
             :nonforward_candidate_time,
             :prepare_step,
@@ -1815,7 +1831,7 @@ function _prepare_transformer_nonlinear_step!(
         diagnostics=(requested_method=companion_method,),
     )
     configured_step = runtime.preparation.specification.settings.timestep_s
-    step_tolerance = 64.0 * eps(Float64) * max(abs(step_s), abs(configured_step), 1.0)
+    step_tolerance = 64.0 * eps(Float64) * max(abs(step_s), abs(configured_step))
     step_valid = normalized_companion_method === :trapezoidal && !event_localized ?
         abs(step_s - configured_step) <= step_tolerance :
         step_s <= configured_step + step_tolerance
@@ -1865,9 +1881,16 @@ function _prepare_transformer_nonlinear_step!(
     end
     runtime.candidate_time_s = time_s
     runtime.candidate_step_s = step_s
+    runtime.prepared_from_step = runtime.accepted_state.accepted_step_count
     runtime.prepared = true
     runtime.preparation_count += 1
     return nothing
+end
+
+function nonlinear_device_grid_origin(runtime::TransformerApparatusRuntime, right_time_s, step_s)
+    step_s == runtime.preparation.specification.settings.timestep_s ||
+        step_s == right_time_s - runtime.accepted_state.accepted_time_s || return nothing
+    return runtime.accepted_state.accepted_time_s
 end
 
 prepare_nonlinear_device_step!(
@@ -2220,6 +2243,9 @@ function nonlinear_current_jacobian!(
     runtime.prepared || throw(ArgumentError(
         "transformer apparatus step must be prepared before trial evaluation",
     ))
+    runtime.accepted_state.accepted_step_count == runtime.prepared_from_step &&
+        time_s == runtime.candidate_time_s ||
+        throw(ArgumentError("transformer trial is stale or at a different endpoint"))
     length(terminal_voltage_v) == length(runtime.terminal_nodes) ||
         throw(DimensionMismatch("transformer trial terminal voltage count is incompatible"))
     length(terminal_current_a) >= length(runtime.terminal_nodes) &&
@@ -2293,7 +2319,7 @@ function _accept_transformer_energy!(
     voltage,
     current,
     step_s,
-    settings,
+    endpoint_s,
     companion_method::Symbol=:trapezoidal,
 )
     power = dot(voltage, current)
@@ -2308,7 +2334,9 @@ function _accept_transformer_energy!(
     state.previous_terminal_power_w = power
     state.terminal_power_w = power
     state.accepted_step_count += 1
-    state.accepted_time_s += step_s
+    # Integrate with the companion duration but commit the validated network
+    # endpoint. Repeated addition drifts away from indexed event brackets.
+    state.accepted_time_s = endpoint_s
     all(isfinite, (
         state.supplied_energy_j,
         state.terminal_power_w,
@@ -2361,7 +2389,7 @@ function _accept_transformer_linear_terminal_state!(
         voltage,
         current,
         runtime.candidate_step_s,
-        runtime.preparation.specification.settings,
+        runtime.candidate_time_s,
         runtime.companion_method,
     )
     state.coil_current_a .= candidate.coil_current_a
@@ -2488,7 +2516,7 @@ function _accept_transformer_terminal_state!(
         voltage,
         current,
         step_s,
-        runtime.preparation.specification.settings,
+        runtime.candidate_time_s,
         runtime.companion_method,
     )
     return nothing
@@ -2541,7 +2569,7 @@ function _accept_transformer_wideband_state!(
         voltage,
         current,
         runtime.candidate_step_s,
-        runtime.preparation.specification.settings,
+        runtime.candidate_time_s,
         runtime.companion_method,
     )
     energy_residual = (state.supplied_energy_j - previous_supplied_energy) -
@@ -2748,7 +2776,7 @@ function _accept_transformer_magnetic_state!(
         voltage,
         current,
         step_s,
-        runtime.preparation.specification.settings,
+        runtime.candidate_time_s,
         runtime.companion_method,
     )
     all(isfinite, previous_branch_flux) || throw(ArgumentError(
@@ -2847,7 +2875,7 @@ function _accept_transformer_network_state!(
         voltage,
         current,
         runtime.candidate_step_s,
-        runtime.preparation.specification.settings,
+        runtime.candidate_time_s,
         runtime.companion_method,
     )
     return nothing
@@ -2863,22 +2891,38 @@ function accept_nonlinear_device_state!(
     runtime.prepared || throw(ArgumentError(
         "transformer apparatus step must be prepared before state acceptance",
     ))
-    abs(time_s - runtime.candidate_time_s) <=
-        64.0 * eps(Float64) * max(abs(time_s), abs(runtime.candidate_time_s), 1.0) ||
+    runtime.accepted_state.accepted_step_count == runtime.prepared_from_step ||
+        throw(ArgumentError("transformer candidate has already been consumed"))
+    all(isfinite, terminal_voltage_v) && isfinite(time_s) &&
+        time_s > runtime.accepted_state.accepted_time_s &&
+        time_s == runtime.candidate_time_s ||
         throw(ArgumentError("transformer accepted time does not match the prepared candidate"))
-    network_current, _ = _transformer_event_trial!(runtime, terminal_voltage_v)
-    apparatus_voltage = runtime.candidate_apparatus_terminal_voltage_v
-    if runtime.candidate isa _TransformerTerminalMatrixCandidate
-        _accept_transformer_terminal_state!(runtime, apparatus_voltage)
-    elseif runtime.candidate isa _TransformerMagneticCandidate
-        _accept_transformer_magnetic_state!(runtime, apparatus_voltage)
-    elseif runtime.candidate isa _TransformerWidebandCandidate
-        _accept_transformer_wideband_state!(runtime, apparatus_voltage)
-    else
-        _accept_transformer_network_state!(runtime, apparatus_voltage)
+    length(terminal_voltage_v) == length(runtime.terminal_nodes) ||
+        throw(DimensionMismatch("transformer acceptance terminal count is incompatible"))
+    # Energy and event checks use the updated histories. Roll back both
+    # together on refusal, including the accepted currents in branch groups.
+    previous = _transformer_runtime_state_tuple(runtime.accepted_state)
+    event = _transformer_event_snapshot_state(runtime)
+    try
+        network_current, _ = _transformer_event_trial!(runtime, terminal_voltage_v)
+        apparatus_voltage = runtime.candidate_apparatus_terminal_voltage_v
+        if runtime.candidate isa _TransformerTerminalMatrixCandidate
+            _accept_transformer_terminal_state!(runtime, apparatus_voltage)
+        elseif runtime.candidate isa _TransformerMagneticCandidate
+            _accept_transformer_magnetic_state!(runtime, apparatus_voltage)
+        elseif runtime.candidate isa _TransformerWidebandCandidate
+            _accept_transformer_wideband_state!(runtime, apparatus_voltage)
+        else
+            _accept_transformer_network_state!(runtime, apparatus_voltage)
+        end
+        _accept_transformer_event_state!(runtime, terminal_voltage_v, network_current)
+        runtime.accepted_evaluation_count += 1
+    catch
+        _restore_transformer_state!(runtime.accepted_state,previous)
+        _restore_transformer_event_snapshot!(runtime,(event_state=event,))
+        _sync_transformer_branch_groups!(runtime)
+        rethrow()
     end
-    _accept_transformer_event_state!(runtime, terminal_voltage_v, network_current)
-    runtime.accepted_evaluation_count += 1
     return nothing
 end
 
@@ -3117,8 +3161,10 @@ function transformer_apparatus_runtime_snapshot(runtime::TransformerApparatusRun
     )
 end
 
-function _restore_transformer_event_snapshot!(runtime, snapshot)
-    hasproperty(snapshot, :event_state) || return runtime
+# Verify the destination before any electrical state is overwritten.
+function _check_transformer_event_snapshot(runtime, snapshot)
+    hasproperty(snapshot, :event_state) ||
+        throw(ArgumentError("transformer snapshot is missing event and terminal identity"))
     source = snapshot.event_state
     state = runtime.event_state
     source.terminal_nodes == runtime.terminal_nodes || throw(ArgumentError(
@@ -3132,6 +3178,15 @@ function _restore_transformer_event_snapshot!(runtime, snapshot)
         size(state.terminal_fault_admittance_s) || throw(DimensionMismatch(
             "transformer snapshot event fault admittance is incompatible",
         ))
+    runtime.initial_stored_energy_j == source.initial_stored_energy_j ||
+        throw(ArgumentError("transformer snapshot initial energy identity is incompatible"))
+    return nothing
+end
+
+function _restore_transformer_event_snapshot!(runtime, snapshot)
+    hasproperty(snapshot, :event_state) || return runtime
+    source = snapshot.event_state
+    state = runtime.event_state
     state.terminal_closed .= source.terminal_closed
     state.terminal_transform .= source.terminal_transform
     empty!(state.active_terminal_faults)
@@ -3163,8 +3218,6 @@ function _restore_transformer_event_snapshot!(runtime, snapshot)
     runtime.trial_evaluation_count = source.trial_evaluation_count
     runtime.accepted_evaluation_count = source.accepted_evaluation_count
     runtime.rejected_trial_count = source.rejected_trial_count
-    runtime.initial_stored_energy_j == source.initial_stored_energy_j ||
-        throw(ArgumentError("transformer snapshot initial energy identity is incompatible"))
     runtime.candidate_time_s = source.candidate_time_s
     runtime.candidate_step_s = source.candidate_step_s
     runtime.companion_method = source.companion_method
@@ -3354,8 +3407,13 @@ function restore_transformer_apparatus_runtime_snapshot!(
     )
     snapshot.deterministic_signature_sha256 == expected_signature ||
         throw(ArgumentError("transformer snapshot integrity signature does not match"))
+    _check_transformer_event_snapshot(runtime,snapshot.state)
     _restore_transformer_state!(runtime.accepted_state, snapshot.state)
     _restore_transformer_event_snapshot!(runtime, snapshot.state)
+    return _sync_transformer_branch_groups!(runtime)
+end
+
+function _sync_transformer_branch_groups!(runtime)
     if runtime.candidate isa _TransformerNetworkCandidate
         state = runtime.accepted_state::TransformerNetworkRuntimeState
         for group in runtime.candidate.branch_groups

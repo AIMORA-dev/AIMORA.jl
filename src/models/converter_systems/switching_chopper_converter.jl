@@ -147,6 +147,25 @@ detailed_buck_semiconductor_signatures(
     parameters::DetailedChopperSemiconductorParameters,
 ) = detailed_chopper_semiconductor_signatures(parameters)
 
+function _chopper_pwm_ticks(timing, duty)
+    carrier_steps = inv(timing.carrier_frequency_hz * timing.fixed_step_s)
+    isfinite(carrier_steps) && 1 <= carrier_steps < Float64(typemax(Int)) ||
+        throw(ArgumentError("switching chopper carrier period must fit an integer tick count"))
+    isapprox(carrier_steps, round(carrier_steps); atol=1.0e-10, rtol=1.0e-10) ||
+        throw(ArgumentError("switching chopper carrier period must contain an integer number of fixed steps"))
+    rising_edge_step = carrier_steps * duty / 2.0
+    falling_edge_step = carrier_steps * (1.0 - duty / 2.0)
+    all(edge -> isapprox(edge, round(edge); atol=1.0e-10, rtol=1.0e-10),
+        (rising_edge_step, falling_edge_step)) || throw(ArgumentError(
+        "switching chopper PWM edges must lie exactly on the fixed-step calendar",
+    ))
+    period = round(Int, carrier_steps)
+    half_width = round(Int, rising_edge_step)
+    0 < half_width < period - half_width && round(Int, falling_edge_step) == period - half_width ||
+        throw(ArgumentError("switching chopper PWM edges must resolve to distinct symmetric ticks"))
+    return period, half_width
+end
+
 struct SwitchingChopperConverterStudy{T<:BridgeTopologyDescriptor,D}
     specification::ConverterSystemSpecification
     topology::T
@@ -267,17 +286,11 @@ struct SwitchingChopperConverterStudy{T<:BridgeTopologyDescriptor,D}
             "switching chopper stop time must be later than its nonnegative start time",
         ))
         step_count = (values[8] - values[7]) / timing.fixed_step_s
+        isfinite(step_count) && 1 <= round(step_count) < Float64(typemax(Int)) ||
+            throw(ArgumentError("switching chopper horizon must fit a positive integer tick count"))
         isapprox(step_count, round(step_count); atol=1.0e-10, rtol=1.0e-10) ||
             throw(ArgumentError("switching chopper horizon must contain an integer number of fixed steps"))
-        carrier_steps = inv(timing.carrier_frequency_hz * timing.fixed_step_s)
-        isapprox(carrier_steps, round(carrier_steps); atol=1.0e-10, rtol=1.0e-10) ||
-            throw(ArgumentError("switching chopper carrier period must contain an integer number of fixed steps"))
-        rising_edge_step = carrier_steps * specification.modulation.duty / 2.0
-        falling_edge_step = carrier_steps * (1.0 - specification.modulation.duty / 2.0)
-        all(edge -> isapprox(edge, round(edge); atol=1.0e-10, rtol=1.0e-10),
-            (rising_edge_step, falling_edge_step)) || throw(ArgumentError(
-            "switching chopper PWM edges must lie exactly on the fixed-step calendar",
-        ))
+        _chopper_pwm_ticks(timing, specification.modulation.duty)
         validate_converter_system_event_calendar(
             specification;
             start_time_s=values[7],

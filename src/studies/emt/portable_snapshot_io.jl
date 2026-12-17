@@ -847,10 +847,7 @@ function _read_portable_value(
     _portable_snapshot_fail(:unknown_value_tag, "portable value tag $tag is unsupported")
 end
 
-function _metadata_record(
-    metadata::PortableSnapshotMetadata;
-    schema_minor::UInt16=_PORTABLE_SNAPSHOT_SCHEMA_MINOR,
-)
+function _check_metadata_version(metadata::PortableSnapshotMetadata, schema_minor::UInt16)
     schema_minor <= _PORTABLE_SNAPSHOT_SCHEMA_MINOR || _portable_snapshot_fail(
         :unsupported_minor_version,
         "portable snapshot metadata minor version is unsupported",
@@ -860,6 +857,14 @@ function _metadata_record(
             :reader_version_mismatch,
             "portable snapshot schema 1.1 requires minimum reader version 1.1",
         )
+    return metadata
+end
+
+function _metadata_record(
+    metadata::PortableSnapshotMetadata;
+    schema_minor::UInt16=_PORTABLE_SNAPSHOT_SCHEMA_MINOR,
+)
+    _check_metadata_version(metadata, schema_minor)
     fields = Pair{String,Any}[
         "accepted_step" => metadata.accepted_step,
         "capabilities" => metadata.capabilities,
@@ -924,7 +929,7 @@ function _metadata_from_record(record::PortableSnapshotRecord, schema_minor::UIn
     represented_time = fields["represented_time_s"]
     represented_time isa Rational ||
         _portable_snapshot_fail(:metadata_type, "portable snapshot time has the wrong type")
-    return PortableSnapshotMetadata(
+    metadata = PortableSnapshotMetadata(
         Symbol(fields["profile"]),
         fields["project_signature_sha256"],
         fields["model_signature_sha256"],
@@ -944,6 +949,7 @@ function _metadata_from_record(record::PortableSnapshotRecord, schema_minor::UIn
         compression = get(fields, "compression", "none"),
         minimum_reader_version = get(fields, "minimum_reader_version", "1.1"),
     )
+    return _check_metadata_version(metadata, schema_minor)
 end
 
 function _portable_snapshot_bytes(

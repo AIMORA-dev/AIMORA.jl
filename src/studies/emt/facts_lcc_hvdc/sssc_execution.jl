@@ -856,6 +856,17 @@ function _sssc_reconstruct_changed_devices!(runtime, counts, voltages, time_s)
     return nothing
 end
 
+# An indexed endpoint and a scheduled boundary can round to adjacent floats.
+# Use the configured companion only for a complete scheduler window. Preserve
+# the declared endpoint itself for source jumps and their left-limit probes.
+function _vsc_series_segment_duration(runtime, left, right, start_time_s, endpoint_time_s, tolerance)
+    adjacent = right == prevfloat(endpoint_time_s) && endpoint_time_s - right <= tolerance
+    if left == start_time_s && (right == endpoint_time_s || adjacent)
+        return runtime.study.specification.timing.fixed_step_s
+    end
+    return right - left
+end
+
 function _sssc_network_window!(integrator, start_time_s, endpoint_time_s)
     runtime = integrator.runtime
     current_time = start_time_s
@@ -913,7 +924,9 @@ function _sssc_network_window!(integrator, start_time_s, endpoint_time_s)
             endpoint_time_s,
         )
         segment_endpoint = min(endpoint_time_s, task_time, command_time, boundary_time)
-        segment_step = segment_endpoint - current_time
+        segment_step = _vsc_series_segment_duration(
+            runtime, current_time, segment_endpoint, start_time_s, endpoint_time_s, tolerance,
+        )
         segment_step > tolerance || throw(ArgumentError(
             "SSSC scheduler produced a nonadvancing interval",
         ))
@@ -1025,7 +1038,7 @@ function _advance_switching_detailed_sssc!(integrator)
     recorder_index = integrator.recorder.write_index
     begin_timestep_transaction!(integrator.transaction)
     try
-        residual_j = _sssc_network_window!(integrator, endpoint - step, endpoint)
+        residual_j = _sssc_network_window!(integrator, runtime.time_s, endpoint)
         commit_timestep_transaction!(integrator.transaction)
         integrator.accepted_step_index = next_step
         integrator.completed = next_step == final_step

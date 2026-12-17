@@ -134,6 +134,7 @@ end
 struct ModernMachineRuntimeSnapshot
     schema::Symbol
     deterministic_signature_sha256::String
+    payload_signature_sha256::String
     accepted_state::ModernMachineAcceptedState
     control_state::MachineControlState
     shaft_state::MachineShaftState
@@ -240,6 +241,7 @@ function modern_machine_runtime(
     terminal_nodes=(1, 2, 3, 0);
     events=ModernMachineEvent[],
 )
+    _check_machine_preparation(preparation)
     nodes = Tuple(Int.(terminal_nodes))
     length(nodes) == 4 || throw(DimensionMismatch(
         "modern machine runtime requires four terminal nodes",
@@ -323,14 +325,14 @@ function schedule_machine_event!(runtime::ModernMachineRuntime, event::ModernMac
     event.id in getfield.(runtime.events, :id) && throw(ArgumentError(
         "machine event id is already scheduled",
     ))
-    push!(runtime.events, event)
-    sort!(runtime.events; by=item -> (item.time_s, item.priority, String(item.id)))
-    runtime.next_event_index = findfirst(
-        item -> item.time_s + runtime.preparation.specification.settings.event_time_tolerance_s >=
-            runtime.accepted_state.accepted_time_s,
-        runtime.events,
-    )
-    runtime.next_event_index === nothing && (runtime.next_event_index = length(runtime.events) + 1)
+    runtime.prepared && throw(ArgumentError("cannot reschedule during a machine trial"))
+    # The consumed prefix remains immutable, including events on the
+    # current clock. Scheduling a future event must not rearm that prefix.
+    position = searchsortedfirst(runtime.events,event;
+        by=item -> (item.time_s,item.priority,String(item.id)))
+    position >= runtime.next_event_index ||
+        throw(ArgumentError("machine event would reorder an accepted transition"))
+    insert!(runtime.events,position,event)
     return runtime
 end
 
@@ -414,6 +416,12 @@ function prepare_nonlinear_device_step!(
             "modern machine execution requires trapezoidal stepping or the event-localization backward-Euler companion";
             diagnostics=(companion_method=companion_method,),
         )
+    previous = runtime.accepted_state.accepted_time_s
+    expected = previous + step_s
+    isfinite(expected) && expected > previous && time_s > previous &&
+        abs(time_s-expected) <= 4eps(expected) ||
+        _modern_machine_refusal(:nonforward_candidate_time,:prepare_step,
+            runtime.preparation.specification,"machine candidate interval disagrees with the accepted clock")
     expected_step = runtime.preparation.specification.settings.timestep_s
     step_tolerance = max(64.0 * eps(Float64) * expected_step, 1.0e-15)
     step_valid = normalized_companion_method === :trapezoidal ?
@@ -700,7 +708,9 @@ function nonlinear_current_jacobian!(
     ))
     size(terminal_jacobian_s, 1) >= 4 && size(terminal_jacobian_s, 2) >= 4 ||
         throw(DimensionMismatch("machine Jacobian workspace must be at least 4x4"))
-    isfinite(time_s) || throw(ArgumentError("machine trial time must be finite"))
+    runtime.prepared && time_s == runtime.candidate_time_s &&
+        time_s > runtime.accepted_state.accepted_time_s ||
+        throw(ArgumentError("machine trial endpoint is stale or already accepted"))
     candidate = _solve_machine_electrical_candidate!(runtime, terminal_voltage_v)
     terminal_current_a[1:4] .= candidate.terminal_current_a
     terminal_jacobian_s[1:4, 1:4] .= candidate.terminal_jacobian_s
@@ -829,6 +839,9 @@ function accept_nonlinear_device_state!(
     terminal_jacobian_s::AbstractMatrix{Float64},
     time_s::Float64,
 )
+    runtime.prepared && time_s == runtime.candidate_time_s &&
+        time_s > runtime.accepted_state.accepted_time_s ||
+        throw(ArgumentError("machine candidate is stale or already accepted"))
     candidate = runtime.candidate
     if !candidate.evaluated || candidate.terminal_voltage_v != terminal_voltage_v
         candidate = _solve_machine_electrical_candidate!(runtime, terminal_voltage_v)
@@ -898,7 +911,7 @@ end
 function advance_modern_machine!(
     runtime::ModernMachineRuntime,
     terminal_voltage_v;
-    time_s::Real=runtime.accepted_state.accepted_time_s + runtime.candidate_step_s,
+    time_s::Real=runtime.accepted_state.accepted_time_s + runtime.preparation.specification.settings.timestep_s,
 )
     time = Float64(time_s)
     step = time - runtime.accepted_state.accepted_time_s
@@ -913,59 +926,67 @@ function advance_modern_machine!(
             "machine standalone advance crossed an event boundary; advance exactly to the event first",
         ))
     end
-    if event !== nothing && abs(event.time_s - time) <=
-        runtime.preparation.specification.settings.event_time_tolerance_s
-        _apply_due_machine_events!(runtime, time)
+    inlet = modern_machine_runtime_snapshot(runtime)
+    previous = (runtime.candidate_time_s,runtime.candidate_step_s,runtime.companion_method)
+    try
+        if event !== nothing && abs(event.time_s - time) <=
+            runtime.preparation.specification.settings.event_time_tolerance_s
+            _apply_due_machine_events!(runtime, time)
+        end
+        terminal_voltage = terminal_voltage_v isa AbstractVector{Float64} ?
+            terminal_voltage_v : Float64.(terminal_voltage_v)
+        prepare_nonlinear_device_step!(runtime, time, step, :trapezoidal)
+        candidate = _solve_machine_electrical_candidate!(runtime, terminal_voltage)
+        accept_nonlinear_device_state!(
+            runtime,
+            candidate.terminal_voltage_v,
+            candidate.terminal_current_a,
+            candidate.terminal_jacobian_s,
+            time,
+        )
+        finish_nonlinear_device_step!(runtime)
+    catch
+        restore_modern_machine_runtime_snapshot!(runtime,inlet)
+        runtime.candidate_time_s,runtime.candidate_step_s,runtime.companion_method = previous
+        rethrow()
     end
-    terminal_voltage = terminal_voltage_v isa AbstractVector{Float64} ?
-        terminal_voltage_v : Float64.(terminal_voltage_v)
-    prepare_nonlinear_device_step!(runtime, time, step, :trapezoidal)
-    candidate = _solve_machine_electrical_candidate!(runtime, terminal_voltage)
-    accept_nonlinear_device_state!(
-        runtime,
-        candidate.terminal_voltage_v,
-        candidate.terminal_current_a,
-        candidate.terminal_jacobian_s,
-        time,
-    )
-    finish_nonlinear_device_step!(runtime)
     return runtime
+end
+
+function _machine_checkpoint_identity(runtime)
+    _check_machine_preparation(runtime.preparation)
+    return _machine_signature(runtime.preparation.deterministic_signature_sha256,
+        runtime.terminal_nodes,runtime.events,runtime.initial_stored_energy_j)
 end
 
 function modern_machine_runtime_snapshot(runtime::ModernMachineRuntime)
     runtime.prepared && throw(ArgumentError(
         "machine snapshot is unavailable during an unaccepted trial",
     ))
-    return ModernMachineRuntimeSnapshot(
-        :aimora_modern_machine_snapshot_v1,
-        runtime.preparation.deterministic_signature_sha256,
-        deepcopy(runtime.accepted_state),
-        deepcopy(runtime.control_state),
-        deepcopy(runtime.shaft_state),
-        deepcopy(runtime.inputs),
-        runtime.next_event_index,
-        runtime.preparation_count,
-        runtime.trial_evaluation_count,
-        runtime.accepted_evaluation_count,
-        runtime.rejected_trial_count,
-    )
+    identity = _machine_checkpoint_identity(runtime)
+    payload = (deepcopy(runtime.accepted_state),deepcopy(runtime.control_state),
+        deepcopy(runtime.shaft_state),deepcopy(runtime.inputs),runtime.next_event_index,
+        runtime.preparation_count,runtime.trial_evaluation_count,
+        runtime.accepted_evaluation_count,runtime.rejected_trial_count)
+    return ModernMachineRuntimeSnapshot(:aimora_modern_machine_snapshot_v2,identity,
+        _machine_signature(identity,payload...),payload...)
 end
 
 function restore_modern_machine_runtime_snapshot!(
     runtime::ModernMachineRuntime,
     snapshot::ModernMachineRuntimeSnapshot,
 )
-    snapshot.schema === :aimora_modern_machine_snapshot_v1 || throw(ArgumentError(
-        "machine snapshot schema is unsupported",
+    snapshot.schema === :aimora_modern_machine_snapshot_v2 || throw(ArgumentError(
+        "machine snapshot lacks complete parameter, topology or payload identity",
     ))
-    snapshot.deterministic_signature_sha256 ==
-        runtime.preparation.deterministic_signature_sha256 ||
-        _modern_machine_refusal(
-            :snapshot_identity_mismatch,
-            :restore,
+    identity = _machine_checkpoint_identity(runtime)
+    payload = ntuple(i -> getfield(snapshot,i+3),fieldcount(typeof(snapshot))-3)
+    snapshot.deterministic_signature_sha256 == identity &&
+        snapshot.payload_signature_sha256 == _machine_signature(identity,payload...) &&
+        1 <= snapshot.next_event_index <= length(runtime.events)+1 ||
+        _modern_machine_refusal(:snapshot_identity_mismatch,:restore,
             runtime.preparation.specification,
-            "machine snapshot identity differs from the prepared family/topology/settings",
-        )
+            "machine snapshot parameters, network, event program or state differ")
     runtime.accepted_state = deepcopy(snapshot.accepted_state)
     runtime.control_state = deepcopy(snapshot.control_state)
     runtime.shaft_state = deepcopy(snapshot.shaft_state)
