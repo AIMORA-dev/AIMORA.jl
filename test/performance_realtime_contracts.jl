@@ -66,7 +66,178 @@
         @test unavailable.code == :solver_backend_unavailable
         @test unavailable.requested_mode == performance.ThreadedBatchExecution
         @test !unavailable.cpu_fallback_permitted
+        snap = performance.performance_device_snapshot()
+        @test snap isa performance.PerformanceDeviceSnapshot
+        @test !snap.cuda_available
+        @test snap.cpu_threads == Threads.nthreads()
     end
+end
+
+@testset "adaptive hardware-aware execution selection contracts" begin
+    performance = AIMORA.PerformanceExecution
+    real_bytes = performance.estimate_admittance_batch_device_bytes(128, 512; matrix_value_type=:float64)
+    complex_bytes = performance.estimate_admittance_batch_device_bytes(128, 512; matrix_value_type=:complex_float64)
+    @test real_bytes > 0
+    @test complex_bytes > real_bytes
+    @test_throws ArgumentError performance.estimate_admittance_batch_device_bytes(0, 64)
+    @test_throws ArgumentError performance.estimate_admittance_batch_device_bytes(64, 0)
+    @test_throws ArgumentError performance.estimate_admittance_batch_device_bytes(64, 64; matrix_value_type=:float32)
+
+    @test_throws ArgumentError performance.PerformanceDeviceSnapshot(;
+        cuda_available=true,
+        cuda_free_memory_bytes=200,
+        cuda_total_memory_bytes=100,
+    )
+
+    make_caps = function (; cuda::Bool=true, threads::Int=6, dist::Int=0)
+        return [
+            performance.PerformanceCapability(performance.AutomaticExecution, true, true, max(1, threads, dist), :aimora_production, "Auto available."),
+            performance.PerformanceCapability(performance.SerialCPUExecution, true, true, 1, :aimora_production, "Serial available."),
+            performance.PerformanceCapability(performance.SparseCPUExecution, true, true, 1, :aimora_production, "Sparse available."),
+            performance.PerformanceCapability(performance.ThreadedBatchExecution, threads > 1, true, threads > 1 ? threads : 0, :aimora_production, threads > 1 ? "Threaded available." : "Single thread."),
+            performance.PerformanceCapability(performance.DistributedBatchExecution, dist > 0, true, dist, :aimora_production, dist > 0 ? "Distributed available." : "No workers."),
+            performance.PerformanceCapability(performance.NativeCUDABatchExecution, cuda, true, cuda ? 1 : 0, :aimora_production, cuda ? "CUDA available." : "No CUDA.", 256),
+        ]
+    end
+
+    rtx_snapshot = performance.PerformanceDeviceSnapshot(;
+        cpu_threads=6,
+        distributed_workers=0,
+        cuda_available=true,
+        cuda_device_ordinal=0,
+        cuda_compute_major=8,
+        cuda_compute_minor=6,
+        cuda_multiprocessor_count=28,
+        cuda_free_memory_bytes=10 * 1024^3,
+        cuda_total_memory_bytes=12 * 1024^3,
+        cuda_runtime_version=12040,
+    )
+    large_workload = performance.PerformanceWorkloadProfile(;
+        node_count=128,
+        batch_count=512,
+        matrix_value_type=:complex_float64,
+        fixed_topology=true,
+    )
+    auto_req = performance.PerformanceExecutionRequest(
+        performance.AutomaticExecution;
+        job_count=512,
+        worker_count=1,
+        memory_limit_bytes=14 * 1024^3,
+    )
+
+    # 1. Above crossover + ample VRAM + cc 8.6 -> AutomaticExecution selects NativeCUDABatchExecution.
+    gpu_decision = performance.select_performance_execution(
+        make_caps(; cuda=true, threads=6), auto_req, large_workload, rtx_snapshot,
+    )
+    @test gpu_decision isa performance.PerformanceSelectionDecision
+    @test gpu_decision.preparation.selected_mode == performance.NativeCUDABatchExecution
+    @test gpu_decision.preparation.fallback_reason === nothing
+
+    # 2. CPU-only host -> AutomaticExecution selects ThreadedBatchExecution (multicore) or SparseCPUExecution (1 thread).
+    cpu_multi = performance.PerformanceDeviceSnapshot(; cpu_threads=6, cuda_available=false)
+    cpu_decision = performance.select_performance_execution(
+        make_caps(; cuda=false, threads=6), auto_req, large_workload, cpu_multi,
+    )
+    @test cpu_decision isa performance.PerformanceSelectionDecision
+    @test cpu_decision.preparation.selected_mode == performance.ThreadedBatchExecution
+
+    cpu_single = performance.PerformanceDeviceSnapshot(; cpu_threads=1, cuda_available=false)
+    sparse_decision = performance.select_performance_execution(
+        make_caps(; cuda=false, threads=1), auto_req, large_workload, cpu_single,
+    )
+    @test sparse_decision isa performance.PerformanceSelectionDecision
+    @test sparse_decision.preparation.selected_mode == performance.SparseCPUExecution
+
+    # 3. Distributed workers requested on CPU-only host -> selects DistributedBatchExecution.
+    dist_req = performance.PerformanceExecutionRequest(
+        performance.AutomaticExecution;
+        job_count=64,
+        worker_count=4,
+    )
+    dist_snapshot = performance.PerformanceDeviceSnapshot(; cpu_threads=1, distributed_workers=4, cuda_available=false)
+    dist_decision = performance.select_performance_execution(
+        make_caps(; cuda=false, threads=1, dist=4), dist_req, large_workload, dist_snapshot,
+    )
+    @test dist_decision isa performance.PerformanceSelectionDecision
+    @test dist_decision.preparation.selected_mode == performance.DistributedBatchExecution
+
+    # 4. Explicit CUDA refusal codes (zero silent fallback when allow_pre_execution_cpu_fallback=false).
+    cuda_req = performance.PerformanceExecutionRequest(
+        performance.NativeCUDABatchExecution;
+        job_count=512,
+        worker_count=1,
+        allow_pre_execution_cpu_fallback=false,
+    )
+    # 4a. Low VRAM refusal
+    low_vram_snap = performance.PerformanceDeviceSnapshot(;
+        cpu_threads=6,
+        cuda_available=true,
+        cuda_device_ordinal=0,
+        cuda_compute_major=8,
+        cuda_compute_minor=6,
+        cuda_free_memory_bytes=1024 * 1024,
+        cuda_total_memory_bytes=12 * 1024^3,
+    )
+    oom_refusal = performance.select_performance_execution(
+        make_caps(; cuda=true, threads=6), cuda_req, large_workload, low_vram_snap,
+    )
+    @test oom_refusal isa performance.PerformanceUnavailableResult
+    @test oom_refusal.code == :insufficient_device_memory
+
+    # 4b. Unsupported compute capability (< 6.0)
+    old_arch_snap = performance.PerformanceDeviceSnapshot(;
+        cpu_threads=6,
+        cuda_available=true,
+        cuda_device_ordinal=0,
+        cuda_compute_major=5,
+        cuda_compute_minor=2,
+        cuda_free_memory_bytes=8 * 1024^3,
+        cuda_total_memory_bytes=8 * 1024^3,
+    )
+    arch_refusal = performance.select_performance_execution(
+        make_caps(; cuda=true, threads=6), cuda_req, large_workload, old_arch_snap,
+    )
+    @test arch_refusal isa performance.PerformanceUnavailableResult
+    @test arch_refusal.code == :unsupported_device_architecture
+
+    # 4c. Below measured crossover
+    small_workload = performance.PerformanceWorkloadProfile(; node_count=16, batch_count=32)
+    small_req = performance.PerformanceExecutionRequest(
+        performance.NativeCUDABatchExecution;
+        job_count=32,
+        worker_count=1,
+    )
+    crossover_refusal = performance.select_performance_execution(
+        make_caps(; cuda=true, threads=6), small_req, small_workload, rtx_snapshot,
+    )
+    @test crossover_refusal isa performance.PerformanceUnavailableResult
+    @test crossover_refusal.code == :below_measured_crossover
+
+    # 4d. Non-fixed topology refusal
+    changing_topo = performance.PerformanceWorkloadProfile(;
+        node_count=128,
+        batch_count=512,
+        fixed_topology=false,
+    )
+    topo_refusal = performance.select_performance_execution(
+        make_caps(; cuda=true, threads=6), cuda_req, changing_topo, rtx_snapshot,
+    )
+    @test topo_refusal isa performance.PerformanceUnavailableResult
+    @test topo_refusal.code == :non_fixed_topology_unsupported
+
+    # 4e. Explicit pre-execution CPU fallback when permitted
+    fb_req = performance.PerformanceExecutionRequest(
+        performance.NativeCUDABatchExecution;
+        job_count=512,
+        worker_count=1,
+        allow_pre_execution_cpu_fallback=true,
+    )
+    fb_decision = performance.select_performance_execution(
+        make_caps(; cuda=true, threads=6), fb_req, large_workload, low_vram_snap,
+    )
+    @test fb_decision isa performance.PerformanceSelectionDecision
+    @test fb_decision.preparation.selected_mode == performance.SparseCPUExecution
+    @test fb_decision.preparation.fallback_reason !== nothing
 end
 
 @testset "real-time target, channel, timing, and refusal contracts" begin

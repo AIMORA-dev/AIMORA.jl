@@ -1,6 +1,7 @@
 module PerformanceExecution
 
 export PerformanceExecutionMode,
+       AutomaticExecution,
        SerialCPUExecution,
        SparseCPUExecution,
        ThreadedBatchExecution,
@@ -8,16 +9,23 @@ export PerformanceExecutionMode,
        NativeCUDABatchExecution,
        PerformanceExecutionRequest,
        PerformanceCapability,
+       PerformanceDeviceSnapshot,
+       PerformanceWorkloadProfile,
+       PerformanceSelectionDecision,
        PerformanceUnavailableResult,
        PerformancePreparation,
        PerformanceExecutionReport,
        performance_capabilities,
+       performance_device_snapshot,
        performance_mode_available,
-       prepare_performance_execution
+       estimate_admittance_batch_device_bytes,
+       prepare_performance_execution,
+       select_performance_execution
 
 using ..AIMORA: AbstractAIMORASolverBackend, active_solver_backend
 
 @enum PerformanceExecutionMode begin
+    AutomaticExecution
     SerialCPUExecution
     SparseCPUExecution
     ThreadedBatchExecution
@@ -269,6 +277,408 @@ function prepare_performance_execution(request::PerformanceExecutionRequest)
         request.allow_pre_execution_cpu_fallback,
     )
     return prepare_performance_execution(backend, request)
+end
+
+struct PerformanceDeviceSnapshot
+    cpu_threads::Int
+    distributed_workers::Int
+    cuda_available::Bool
+    cuda_device_ordinal::Int
+    cuda_compute_major::Int
+    cuda_compute_minor::Int
+    cuda_multiprocessor_count::Int
+    cuda_free_memory_bytes::Int
+    cuda_total_memory_bytes::Int
+    cuda_runtime_version::Int
+
+    function PerformanceDeviceSnapshot(;
+        cpu_threads::Integer=Threads.nthreads(),
+        distributed_workers::Integer=0,
+        cuda_available::Bool=false,
+        cuda_device_ordinal::Integer=-1,
+        cuda_compute_major::Integer=0,
+        cuda_compute_minor::Integer=0,
+        cuda_multiprocessor_count::Integer=0,
+        cuda_free_memory_bytes::Integer=0,
+        cuda_total_memory_bytes::Integer=0,
+        cuda_runtime_version::Integer=0,
+    )
+        threads = Int(cpu_threads)
+        workers = Int(distributed_workers)
+        ordinal = Int(cuda_device_ordinal)
+        major = Int(cuda_compute_major)
+        minor = Int(cuda_compute_minor)
+        sms = Int(cuda_multiprocessor_count)
+        free_bytes = Int(cuda_free_memory_bytes)
+        total_bytes = Int(cuda_total_memory_bytes)
+        runtime_version = Int(cuda_runtime_version)
+        threads > 0 || throw(ArgumentError("cpu_threads must be positive"))
+        workers >= 0 || throw(ArgumentError("distributed_workers must be nonnegative"))
+        major >= 0 && minor >= 0 || throw(ArgumentError(
+            "CUDA compute capability components must be nonnegative",
+        ))
+        sms >= 0 || throw(ArgumentError(
+            "CUDA multiprocessor count must be nonnegative",
+        ))
+        free_bytes >= 0 && total_bytes >= 0 || throw(ArgumentError(
+            "CUDA memory sizes must be nonnegative",
+        ))
+        free_bytes <= total_bytes || throw(ArgumentError(
+            "CUDA free memory cannot exceed total device memory",
+        ))
+        runtime_version >= 0 || throw(ArgumentError(
+            "CUDA runtime version must be nonnegative",
+        ))
+        return new(
+            threads,
+            workers,
+            cuda_available,
+            ordinal,
+            major,
+            minor,
+            sms,
+            free_bytes,
+            total_bytes,
+            runtime_version,
+        )
+    end
+end
+
+function estimate_admittance_batch_device_bytes(
+    node_count::Integer,
+    batch_count::Integer;
+    matrix_value_type::Symbol=:float64,
+)
+    n = Int(node_count)
+    b = Int(batch_count)
+    n > 0 || throw(ArgumentError("node_count must be positive"))
+    b > 0 || throw(ArgumentError("batch_count must be positive"))
+    element_bytes = if matrix_value_type === :float64
+        sizeof(Float64)
+    elseif matrix_value_type === :complex_float64
+        sizeof(ComplexF64)
+    else
+        throw(ArgumentError(
+            "matrix_value_type must be :float64 or :complex_float64",
+        ))
+    end
+    # Account for resident LU factor, RHS batch, voltage batch, pivot + info arrays,
+    # and conservative cuSOLVER factorization scratch (~1.5x matrix footprint).
+    factor_bytes = element_bytes * n * n
+    batch_bytes = 2 * element_bytes * n * b
+    metadata_bytes = sizeof(Cint) * (n + 1)
+    scratch_bytes = cld(3 * factor_bytes, 2)
+    return factor_bytes + batch_bytes + metadata_bytes + scratch_bytes
+end
+
+struct PerformanceWorkloadProfile
+    node_count::Int
+    batch_count::Int
+    matrix_value_type::Symbol
+    fixed_topology::Bool
+    estimated_device_bytes::Int
+    minimum_gpu_nodes::Int
+    minimum_gpu_jobs::Int
+    minimum_threaded_jobs::Int
+    minimum_cuda_compute_major::Int
+    gpu_memory_headroom_fraction::Float64
+
+    function PerformanceWorkloadProfile(;
+        node_count::Integer,
+        batch_count::Integer,
+        matrix_value_type::Symbol=:float64,
+        fixed_topology::Bool=true,
+        estimated_device_bytes::Union{Nothing,Integer}=nothing,
+        minimum_gpu_nodes::Integer=64,
+        minimum_gpu_jobs::Integer=256,
+        minimum_threaded_jobs::Integer=4,
+        minimum_cuda_compute_major::Integer=6,
+        gpu_memory_headroom_fraction::Real=0.80,
+    )
+        n = Int(node_count)
+        b = Int(batch_count)
+        n > 0 || throw(ArgumentError("workload node_count must be positive"))
+        b > 0 || throw(ArgumentError("workload batch_count must be positive"))
+        matrix_value_type in (:float64, :complex_float64) || throw(ArgumentError(
+            "workload matrix_value_type must be :float64 or :complex_float64",
+        ))
+        est = estimated_device_bytes === nothing ?
+            estimate_admittance_batch_device_bytes(n, b; matrix_value_type) :
+            Int(estimated_device_bytes)
+        est > 0 || throw(ArgumentError("estimated_device_bytes must be positive"))
+        min_nodes = Int(minimum_gpu_nodes)
+        min_jobs = Int(minimum_gpu_jobs)
+        min_threads = Int(minimum_threaded_jobs)
+        min_major = Int(minimum_cuda_compute_major)
+        headroom = Float64(gpu_memory_headroom_fraction)
+        min_nodes > 0 && min_jobs > 0 && min_threads > 0 || throw(ArgumentError(
+            "workload crossover thresholds must be positive",
+        ))
+        min_major >= 0 || throw(ArgumentError(
+            "minimum_cuda_compute_major must be nonnegative",
+        ))
+        isfinite(headroom) && 0.0 < headroom <= 1.0 || throw(ArgumentError(
+            "gpu_memory_headroom_fraction must be in (0, 1]",
+        ))
+        return new(
+            n,
+            b,
+            matrix_value_type,
+            fixed_topology,
+            est,
+            min_nodes,
+            min_jobs,
+            min_threads,
+            min_major,
+            headroom,
+        )
+    end
+end
+
+struct PerformanceSelectionDecision
+    preparation::PerformancePreparation
+    workload::PerformanceWorkloadProfile
+    device_snapshot::PerformanceDeviceSnapshot
+    selection_reason::String
+end
+
+function performance_device_snapshot(::AbstractAIMORASolverBackend)
+    return PerformanceDeviceSnapshot(; cpu_threads=Threads.nthreads())
+end
+
+function performance_device_snapshot()
+    backend = active_solver_backend()
+    backend === nothing && return PerformanceDeviceSnapshot(; cpu_threads=Threads.nthreads())
+    return performance_device_snapshot(backend)
+end
+
+function _find_capability(
+    capabilities::AbstractVector{PerformanceCapability},
+    mode::PerformanceExecutionMode,
+)
+    index = findfirst(capability -> capability.mode == mode, capabilities)
+    return index === nothing ? nothing : capabilities[index]
+end
+
+function _cuda_admission_check(
+    capabilities::AbstractVector{PerformanceCapability},
+    request::PerformanceExecutionRequest,
+    workload::PerformanceWorkloadProfile,
+    snapshot::PerformanceDeviceSnapshot,
+)
+    cuda_cap = _find_capability(capabilities, NativeCUDABatchExecution)
+    if cuda_cap === nothing || !cuda_cap.available || !snapshot.cuda_available
+        reason = cuda_cap === nothing ?
+            "Native CUDA batch execution is not exposed by the active backend." :
+            cuda_cap.reason
+        return (false, :performance_mode_unavailable, reason)
+    end
+    if !workload.fixed_topology
+        return (
+            false,
+            :non_fixed_topology_unsupported,
+            "Native CUDA batch execution requires a fixed-topology admittance factorization.",
+        )
+    end
+    if snapshot.cuda_compute_major < workload.minimum_cuda_compute_major
+        return (
+            false,
+            :unsupported_device_architecture,
+            "CUDA device compute capability $(snapshot.cuda_compute_major).$(snapshot.cuda_compute_minor) is below the required FP64 minimum $(workload.minimum_cuda_compute_major).0.",
+        )
+    end
+    effective_min_jobs = max(cuda_cap.minimum_jobs, workload.minimum_gpu_jobs)
+    if workload.node_count < workload.minimum_gpu_nodes ||
+       workload.batch_count < effective_min_jobs ||
+       request.job_count < effective_min_jobs
+        return (
+            false,
+            :below_measured_crossover,
+            "Workload ($(workload.node_count) nodes, $(workload.batch_count) batch columns, $(request.job_count) jobs) is below the GPU crossover ($(workload.minimum_gpu_nodes) nodes, $(effective_min_jobs) jobs).",
+        )
+    end
+    admitted_device_bytes = min(
+        request.memory_limit_bytes,
+        floor(Int, workload.gpu_memory_headroom_fraction * snapshot.cuda_free_memory_bytes),
+    )
+    if workload.estimated_device_bytes > admitted_device_bytes
+        return (
+            false,
+            :insufficient_device_memory,
+            "Estimated device footprint ($(workload.estimated_device_bytes) B) exceeds admitted VRAM budget ($(admitted_device_bytes) B from $(snapshot.cuda_free_memory_bytes) B free).",
+        )
+    end
+    return (
+        true,
+        :ok,
+        "Admitted native CUDA execution on device $(snapshot.cuda_device_ordinal) (cc $(snapshot.cuda_compute_major).$(snapshot.cuda_compute_minor), $(workload.estimated_device_bytes) B <= $(admitted_device_bytes) B budget).",
+    )
+end
+
+function select_performance_execution(
+    capabilities::AbstractVector{PerformanceCapability},
+    request::PerformanceExecutionRequest,
+    workload::PerformanceWorkloadProfile,
+    snapshot::PerformanceDeviceSnapshot;
+    backend_symbol::Symbol=:aimora_production,
+)
+    if workload.estimated_device_bytes > request.memory_limit_bytes &&
+       request.mode === NativeCUDABatchExecution && !request.allow_pre_execution_cpu_fallback
+        return PerformanceUnavailableResult(
+            :select_performance_execution,
+            request.mode,
+            :insufficient_device_memory,
+            "Estimated device footprint ($(workload.estimated_device_bytes) B) exceeds request memory_limit_bytes ($(request.memory_limit_bytes) B).",
+            false,
+        )
+    end
+
+    if request.mode === AutomaticExecution
+        cuda_ok, _, cuda_reason = _cuda_admission_check(
+            capabilities, request, workload, snapshot,
+        )
+        if cuda_ok
+            prep = PerformancePreparation(
+                request,
+                NativeCUDABatchExecution,
+                backend_symbol,
+                nothing,
+            )
+            return PerformanceSelectionDecision(prep, workload, snapshot, cuda_reason)
+        end
+        dist_cap = _find_capability(capabilities, DistributedBatchExecution)
+        if dist_cap !== nothing && dist_cap.available &&
+           snapshot.distributed_workers > 0 && request.worker_count > 1 &&
+           request.worker_count <= dist_cap.maximum_workers &&
+           request.job_count >= dist_cap.minimum_jobs
+            reason = "Selected distributed CPU batch execution ($(request.worker_count) workers); GPU not selected: $(cuda_reason)"
+            prep = PerformancePreparation(
+                request, DistributedBatchExecution, backend_symbol, nothing,
+            )
+            return PerformanceSelectionDecision(prep, workload, snapshot, reason)
+        end
+        thread_cap = _find_capability(capabilities, ThreadedBatchExecution)
+        if thread_cap !== nothing && thread_cap.available &&
+           snapshot.cpu_threads > 1 &&
+           request.job_count >= max(thread_cap.minimum_jobs, workload.minimum_threaded_jobs) &&
+           request.worker_count <= thread_cap.maximum_workers
+            reason = "Selected threaded CPU batch execution ($(min(request.worker_count, snapshot.cpu_threads)) threads); GPU not selected: $(cuda_reason)"
+            prep = PerformancePreparation(
+                request, ThreadedBatchExecution, backend_symbol, nothing,
+            )
+            return PerformanceSelectionDecision(prep, workload, snapshot, reason)
+        end
+        sparse_cap = _find_capability(capabilities, SparseCPUExecution)
+        if sparse_cap !== nothing && sparse_cap.available
+            reason = "Selected sparse CPU execution; GPU not selected: $(cuda_reason)"
+            prep = PerformancePreparation(
+                request, SparseCPUExecution, backend_symbol, nothing,
+            )
+            return PerformanceSelectionDecision(prep, workload, snapshot, reason)
+        end
+        serial_cap = _find_capability(capabilities, SerialCPUExecution)
+        if serial_cap !== nothing && serial_cap.available
+            reason = "Selected serial CPU execution; GPU not selected: $(cuda_reason)"
+            prep = PerformancePreparation(
+                request, SerialCPUExecution, backend_symbol, nothing,
+            )
+            return PerformanceSelectionDecision(prep, workload, snapshot, reason)
+        end
+        return PerformanceUnavailableResult(
+            :select_performance_execution,
+            AutomaticExecution,
+            :performance_mode_unavailable,
+            "No execution mode is available for automatic selection.",
+            request.allow_pre_execution_cpu_fallback,
+        )
+    end
+
+    if request.mode === NativeCUDABatchExecution
+        cuda_ok, code, reason = _cuda_admission_check(
+            capabilities, request, workload, snapshot,
+        )
+        if cuda_ok
+            prep = PerformancePreparation(
+                request, NativeCUDABatchExecution, backend_symbol, nothing,
+            )
+            return PerformanceSelectionDecision(prep, workload, snapshot, reason)
+        end
+        if request.allow_pre_execution_cpu_fallback
+            sparse_cap = _find_capability(capabilities, SparseCPUExecution)
+            if sparse_cap !== nothing && sparse_cap.available
+                fb_reason = "NativeCUDABatchExecution was unavailable before execution: $(reason)"
+                prep = PerformancePreparation(
+                    request, SparseCPUExecution, backend_symbol, fb_reason,
+                )
+                return PerformanceSelectionDecision(prep, workload, snapshot, fb_reason)
+            end
+        end
+        return PerformanceUnavailableResult(
+            :select_performance_execution,
+            NativeCUDABatchExecution,
+            code,
+            reason,
+            request.allow_pre_execution_cpu_fallback,
+        )
+    end
+
+    cap = _find_capability(capabilities, request.mode)
+    if cap !== nothing && cap.available &&
+       request.worker_count <= cap.maximum_workers &&
+       request.job_count >= cap.minimum_jobs
+        prep = PerformancePreparation(request, request.mode, backend_symbol, nothing)
+        return PerformanceSelectionDecision(prep, workload, snapshot, cap.reason)
+    end
+    reason = cap === nothing ?
+        "Requested execution mode $(request.mode) is not supported." :
+        !cap.available ? cap.reason :
+        request.job_count < cap.minimum_jobs ?
+        "Requested $(request.job_count) jobs are below the admitted crossover $(cap.minimum_jobs)." :
+        "Requested $(request.worker_count) workers exceed the admitted maximum $(cap.maximum_workers)."
+    if request.allow_pre_execution_cpu_fallback
+        sparse_cap = _find_capability(capabilities, SparseCPUExecution)
+        if sparse_cap !== nothing && sparse_cap.available
+            fb_reason = "$(request.mode) was unavailable before execution: $(reason)"
+            prep = PerformancePreparation(
+                request, SparseCPUExecution, backend_symbol, fb_reason,
+            )
+            return PerformanceSelectionDecision(prep, workload, snapshot, fb_reason)
+        end
+    end
+    return PerformanceUnavailableResult(
+        :select_performance_execution,
+        request.mode,
+        cap === nothing || !cap.available ? :performance_mode_unavailable :
+        request.job_count < cap.minimum_jobs ? :below_measured_crossover :
+        :worker_limit_exceeded,
+        reason,
+        request.allow_pre_execution_cpu_fallback,
+    )
+end
+
+function prepare_performance_execution(
+    request::PerformanceExecutionRequest,
+    workload::PerformanceWorkloadProfile;
+    device_snapshot::Union{Nothing,PerformanceDeviceSnapshot}=nothing,
+)
+    backend = active_solver_backend()
+    backend === nothing && return PerformanceUnavailableResult(
+        :prepare_performance_execution,
+        request.mode,
+        :solver_backend_unavailable,
+        "No AIMORA production solver backend is active.",
+        request.allow_pre_execution_cpu_fallback,
+    )
+    capabilities = performance_capabilities(backend)
+    snapshot = device_snapshot === nothing ?
+        performance_device_snapshot(backend) : device_snapshot
+    return select_performance_execution(
+        capabilities,
+        request,
+        workload,
+        snapshot;
+        backend_symbol=isempty(capabilities) ? :aimora_production : first(capabilities).backend,
+    )
 end
 
 end
