@@ -540,15 +540,34 @@ function coupled_line_scattering_to_admittance(
     ))
     reference = _checked_reference_impedance(reference_impedance_ohm, dimension)
     response = _checked_complex_matrix(scattering, dimension, "scattering response")
-    identity_matrix = Matrix{ComplexF64}(I, dimension, dimension)
-    denominator = identity_matrix + response
-    reciprocal_condition = inv(cond(denominator))
-    reciprocal_condition > 32.0 * eps(Float64) || throw(ArgumentError(
-        "scattering to terminal admittance transformation is singular",
-    ))
-    normalized = denominator \ (identity_matrix - response)
-    inverse_square_root = Diagonal(inv.(sqrt.(reference)))
-    return inverse_square_root * normalized * inverse_square_root
+    denominator = copy(response)
+    numerator = Matrix{ComplexF64}(undef, dimension, dimension)
+    @inbounds for j in 1:dimension, i in 1:dimension
+        if i == j
+            denominator[i, j] += 1.0
+            numerator[i, j] = 1.0 - response[i, j]
+        else
+            numerator[i, j] = -response[i, j]
+        end
+    end
+    denom_norm1 = opnorm(denominator, 1)
+    factors = lu(denominator; check=false)
+    well_conditioned = issuccess(factors) && isfinite(denom_norm1) && denom_norm1 > 0.0 &&
+        LinearAlgebra.LAPACK.gecon!('1', factors.factors, denom_norm1) > 64.0 * dimension * eps(Float64)
+    if !well_conditioned
+        reciprocal_condition = inv(cond(denominator))
+        reciprocal_condition > 32.0 * eps(Float64) || throw(ArgumentError(
+            "scattering to terminal admittance transformation is singular",
+        ))
+    end
+    normalized = issuccess(factors) ? ldiv!(factors, numerator) : (denominator \ numerator)
+    @inbounds for j in 1:dimension
+        inv_rj = inv(sqrt(reference[j]))
+        for i in 1:dimension
+            normalized[i, j] = (inv(sqrt(reference[i])) * normalized[i, j]) * inv_rj
+        end
+    end
+    return normalized
 end
 
 function _coupled_line_port_order(phases)
@@ -1078,20 +1097,34 @@ end
 # The portable model identity covers the real realization. Separately bind
 # every mutable field of the locally constructed realization, including the
 # pole expansion used by frequency evaluation. Never trust a file for this seal.
+@inline function _sha_update_int!(ctx::SHA.SHA2_256_CTX, buf::Vector{Int}, x::Int)
+    @inbounds buf[1] = x
+    SHA.update!(ctx, reinterpret(UInt8, buf))
+    return nothing
+end
+
 function _representation_digest(poles, rates, direct, residues, state, input, output, ports, reference)
-    io = IOBuffer()
+    ctx = SHA.SHA2_256_CTX()
+    ibuf = Vector{Int}(undef, 1)
     for array in (poles, rates, direct, state, input, output, reference)
-        write(io, size(array)..., array)
+        for d in size(array)
+            _sha_update_int!(ctx, ibuf, d)
+        end
+        SHA.update!(ctx, reinterpret(UInt8, vec(array)))
     end
-    write(io, length(residues))
+    _sha_update_int!(ctx, ibuf, length(residues))
     for matrix in residues
-        write(io, size(matrix)..., matrix)
+        for d in size(matrix)
+            _sha_update_int!(ctx, ibuf, d)
+        end
+        SHA.update!(ctx, reinterpret(UInt8, vec(matrix)))
     end
     for port in ports
         label = String(port)
-        write(io, sizeof(label), label)
+        _sha_update_int!(ctx, ibuf, sizeof(label))
+        SHA.update!(ctx, codeunits(label))
     end
-    return Tuple(sha256(take!(io)))
+    return Tuple(SHA.digest!(ctx))
 end
 
 # Portable identities include every diagnostic pair independent of row
@@ -1341,6 +1374,19 @@ function coupled_line_model_value(model::CoupledLineRationalModel, s::Number)
     return _model_value(model, s)
 end
 
+function coupled_line_model_values(model::CoupledLineRationalModel, s_values)
+    _check_realization(model)
+    if model.evaluation === :state_resolvent_v1
+        return Matrix{ComplexF64}[_state_value(model, ComplexF64(s)) for s in s_values]
+    end
+    residue_norms = Float64[norm(r) for r in model.residue_matrices_per_s]
+    direct_norm = norm(model.direct_term)
+    return Matrix{ComplexF64}[
+        _model_value_poles(model, ComplexF64(s), residue_norms, direct_norm)
+        for s in s_values
+    ]
+end
+
 function _state_value(model, frequency)
     # Certify against the same realization as the Hamiltonian and runtime.
     system = frequency * I - model.state_matrix_per_s
@@ -1364,15 +1410,42 @@ function _state_value(model, frequency)
     return value
 end
 
+function _model_value_poles(
+    model::CoupledLineRationalModel,
+    frequency::ComplexF64,
+    residue_norms::Vector{Float64},
+    direct_norm::Float64,
+)
+    value = ComplexF64.(model.direct_term)
+    scale = direct_norm
+    poles = model.poles_per_s
+    residues = model.residue_matrices_per_s
+    @inbounds for index in eachindex(poles)
+        denominator = frequency - poles[index]
+        residue = residues[index]
+        for j in eachindex(value)
+            value[j] += residue[j] / denominator
+        end
+        scale += residue_norms[index] / abs(denominator)
+    end
+    all(isfinite, value) && eps(Float64) * scale <= max(2e-13, 2e-12 * norm(value)) ||
+        throw(ArgumentError("pole expansion is singular or has excessive cancellation at s=$frequency"))
+    return value
+end
+
 function _model_value(model::CoupledLineRationalModel, s::Number)
     frequency = ComplexF64(s)
     model.evaluation === :state_resolvent_v1 && return _state_value(model, frequency)
     value = ComplexF64.(model.direct_term)
     scale = norm(value)
-    for index in eachindex(model.poles_per_s)
-        denominator = frequency - model.poles_per_s[index]
-        residue = model.residue_matrices_per_s[index]
-        value .+= residue ./ denominator
+    poles = model.poles_per_s
+    residues = model.residue_matrices_per_s
+    @inbounds for index in eachindex(poles)
+        denominator = frequency - poles[index]
+        residue = residues[index]
+        for j in eachindex(value)
+            value[j] += residue[j] / denominator
+        end
         scale += norm(residue) / abs(denominator)
     end
     all(isfinite, value) && eps(Float64) * scale <= max(2e-13, 2e-12 * norm(value)) ||
@@ -1493,34 +1566,106 @@ function _bounded_real_hamiltonian(model::CoupledLineRationalModel, gamma::Float
     return [state_shift positive_block; -negative_block -transpose(state_shift)]
 end
 
+# Exact dyadic decomposition of any finite Float64: x == m * 2^e with odd Int64 m (or 0, 0).
+@inline function _exact_binary64_dyadic(x::Float64)
+    isfinite(x) || throw(ArgumentError("nonfinite floating-point entry in exact KYP proof"))
+    x == 0.0 && return Int64(0), 0
+    f, exp2 = frexp(x)
+    m = Int64(ldexp(f, 53))
+    tz = trailing_zeros(m)
+    return m >> tz, (exp2 - 53) + tz
+end
+
 # All finite binary64 entries have power-of-two denominators.
 function _integer_scale(arrays...)
-    rational = map(A -> Rational{BigInt}.(A), arrays)
-    scale = maximum(A -> maximum(denominator, A), rational)
-    return scale, map(rational) do A
-        map(q -> numerator(q) * div(scale, denominator(q)), A)
+    min_exp = 0
+    for A in arrays
+        @inbounds for x in A
+            xf = Float64(x)
+            isfinite(xf) || throw(ArgumentError("nonfinite floating-point entry in exact KYP proof"))
+            xf == 0.0 && continue
+            _, e = _exact_binary64_dyadic(xf)
+            e < min_exp && (min_exp = e)
+        end
+    end
+    scale = min_exp < 0 ? (BigInt(1) << (-min_exp)) : BigInt(1)
+    @static if isdefined(Base.GMP, :MPZ) && isdefined(Base.GMP.MPZ, :mul_2exp!)
+        scaled = map(arrays) do A
+            out = Matrix{BigInt}(undef, size(A))
+            @inbounds for idx in eachindex(A)
+                xf = Float64(A[idx])
+                if xf == 0.0
+                    out[idx] = BigInt(0)
+                else
+                    m, e = _exact_binary64_dyadic(xf)
+                    v = BigInt(m)
+                    shift = e - min_exp
+                    shift > 0 && Base.GMP.MPZ.mul_2exp!(v, v, shift)
+                    out[idx] = v
+                end
+            end
+            out
+        end
+        return scale, scaled
+    else
+        scaled = map(arrays) do A
+            out = Matrix{BigInt}(undef, size(A))
+            @inbounds for idx in eachindex(A)
+                xf = Float64(A[idx])
+                if xf == 0.0
+                    out[idx] = BigInt(0)
+                else
+                    m, e = _exact_binary64_dyadic(xf)
+                    out[idx] = BigInt(m) << (e - min_exp)
+                end
+            end
+            out
+        end
+        return scale, scaled
     end
 end
 
 # Reuse one product and a distinct accumulator per output entry. Inputs
-# are read only, including aliased operands and transposed views. Fall
-# back to ordinary exact arithmetic if Julia lacks the mutating methods.
+# are read only, including aliased operands and transposed views. Pre-index
+# nonzero entries per column of B so sparse/block-diagonal operands skip zeros
+# in O(nnz) instead of O(n^3). Fall back to ordinary exact arithmetic if Julia
+# lacks the mutating GMP methods.
 function _integer_product(A::AbstractMatrix{BigInt}, B::AbstractMatrix{BigInt})
     Base.require_one_based_indexing(A, B)
     size(A, 2) == size(B, 1) || throw(DimensionMismatch("KYP product dimensions differ"))
     @static if isdefined(Base.GMP, :MPZ) &&
             isdefined(Base.GMP.MPZ, :mul!) && isdefined(Base.GMP.MPZ, :add!)
-        result = Matrix{BigInt}(undef, size(A, 1), size(B, 2))
-        term = BigInt(0)
-        for column in axes(B, 2), row in axes(A, 1)
-            total = BigInt(0)
-            for k in axes(A, 2)
-                left, right = A[row, k], B[k, column]
-                (iszero(left) || iszero(right)) && continue
-                Base.GMP.MPZ.mul!(term, left, right)
-                Base.GMP.MPZ.add!(total, total, term)
+        m, kdim = size(A)
+        n = size(B, 2)
+        b_cols = Vector{Vector{Tuple{Int,BigInt}}}(undef, n)
+        @inbounds for col in 1:n
+            nz = Tuple{Int,BigInt}[]
+            for k in 1:kdim
+                val = B[k, col]
+                iszero(val) || push!(nz, (k, val))
             end
-            result[row, column] = total
+            b_cols[col] = nz
+        end
+        result = Matrix{BigInt}(undef, m, n)
+        term = BigInt(0)
+        @inbounds for column in 1:n
+            nz_col = b_cols[column]
+            if isempty(nz_col)
+                for row in 1:m
+                    result[row, column] = BigInt(0)
+                end
+                continue
+            end
+            for row in 1:m
+                total = BigInt(0)
+                for (k, right) in nz_col
+                    left = A[row, k]
+                    iszero(left) && continue
+                    Base.GMP.MPZ.mul!(term, left, right)
+                    Base.GMP.MPZ.add!(total, total, term)
+                end
+                result[row, column] = total
+            end
         end
         return result
     else
@@ -1528,17 +1673,93 @@ function _integer_product(A::AbstractMatrix{BigInt}, B::AbstractMatrix{BigInt})
     end
 end
 
+# Exact lower-triangular congruence proof: T * exact * T' > 0 by strict Gershgorin dominance.
+# Exploits lower-triangular structure of T (k <= row) and symmetry of Z = T * exact * T'
+# (computes only j <= i without allocating Z), yielding a 4x reduction in exact GMP products.
+function _positive_congruence_triangular(exact::Matrix{BigInt}, basis::Matrix{Float64})
+    n = size(exact, 1)
+    _, (T,) = _integer_scale(basis)
+    @static if isdefined(Base.GMP, :MPZ) &&
+            isdefined(Base.GMP.MPZ, :mul!) &&
+            isdefined(Base.GMP.MPZ, :add!) &&
+            isdefined(Base.GMP.MPZ, :sub!) &&
+            isdefined(Base.GMP.MPZ, :set_si!) &&
+            isdefined(Base.GMP.MPZ, :set!) &&
+            isdefined(Base.GMP.MPZ, :cmp_si)
+        t_rows = Vector{Vector{Tuple{Int,BigInt}}}(undef, n)
+        @inbounds for row in 1:n
+            nz = Tuple{Int,BigInt}[]
+            for k in 1:row
+                val = T[row, k]
+                iszero(val) || push!(nz, (k, val))
+            end
+            t_rows[row] = nz
+        end
+        W = Matrix{BigInt}(undef, n, n)
+        term = BigInt(0)
+        @inbounds for col in 1:n, row in 1:n
+            total = BigInt(0)
+            for (k, tval) in t_rows[row]
+                eval = exact[k, col]
+                iszero(eval) && continue
+                Base.GMP.MPZ.mul!(term, tval, eval)
+                Base.GMP.MPZ.add!(total, total, term)
+            end
+            W[row, col] = total
+        end
+        diag_z = [BigInt(0) for _ in 1:n]
+        offdiag_abs = [BigInt(0) for _ in 1:n]
+        val = BigInt(0)
+        @inbounds for j in 1:n
+            tj = t_rows[j]
+            for i in j:n
+                Base.GMP.MPZ.set_si!(val, 0)
+                for (k, tval) in tj
+                    wval = W[i, k]
+                    iszero(wval) && continue
+                    Base.GMP.MPZ.mul!(term, wval, tval)
+                    Base.GMP.MPZ.add!(val, val, term)
+                end
+                if i == j
+                    Base.GMP.MPZ.cmp_si(val, 0) > 0 || return false
+                    Base.GMP.MPZ.set!(diag_z[i], val)
+                elseif Base.GMP.MPZ.cmp_si(val, 0) < 0
+                    Base.GMP.MPZ.sub!(offdiag_abs[i], offdiag_abs[i], val)
+                    Base.GMP.MPZ.sub!(offdiag_abs[j], offdiag_abs[j], val)
+                else
+                    Base.GMP.MPZ.add!(offdiag_abs[i], offdiag_abs[i], val)
+                    Base.GMP.MPZ.add!(offdiag_abs[j], offdiag_abs[j], val)
+                end
+            end
+        end
+        @inbounds for i in 1:n
+            diag_z[i] > offdiag_abs[i] || return false
+        end
+        return true
+    else
+        Z = _integer_product(_integer_product(T, exact), transpose(T))
+        return all(i -> 2 * Z[i, i] > sum(abs, @view(Z[i, :])), axes(Z, 1))
+    end
+end
+
 # A strict Gershgorin lower bound for T*M*T' proves both M > 0 and
-# rank(T)=n. The floating factor only proposes a basis for this proof.
+# rank(T)=n. The floating factor only proposes a basis for this proof:
+# try a narrower exact binary32 dyadic basis first (smaller exact GMP limbs)
+# and fall back to the full binary64 Cholesky basis if needed.
 function _positive_congruence(exact, approx)
     issymmetric(exact) || return false
     factor = cholesky(Symmetric(approx); check=false)
     issuccess(factor) || return false
     basis = factor.L \ Matrix{Float64}(I, size(exact))
     all(isfinite, basis) || return false
-    _, (T,) = _integer_scale(basis)
-    Z = _integer_product(_integer_product(T, exact), transpose(T))
-    return all(i -> 2 * Z[i, i] > sum(abs, @view(Z[i, :])), axes(Z, 1))
+    cond_est = opnorm(basis, 1) * opnorm(approx, 1)
+    if isfinite(cond_est) && cond_est < 1.0e5
+        basis_fast = Float64.(Float32.(basis))
+        if all(isfinite, basis_fast) && _positive_congruence_triangular(exact, basis_fast)
+            return true
+        end
+    end
+    return _positive_congruence_triangular(exact, basis)
 end
 
 # Strict dissipation for γ*u'u - y'y/γ - d(x'Y*x)/dt. Both Y and
@@ -1579,14 +1800,19 @@ function _strict_storage(model, gamma, H)
             N = P * B + C' * D
             K = R \ N'
             F = A + B * K
-            maximum(real, eigvals(F)) < 0 || break
+            sch_F = schur!(Matrix(F'))
+            maximum(real, sch_F.values) < 0 || break
             Q = A' * P + P * A + C' * C + N * K
             weights = diag(abs.(P) * abs.(A) + abs.(C') * abs.(C) + abs.(N) * abs.(K))
             residual = Q + margin * Diagonal(weights)
             current = norm(residual)
             current < previous || break
             previous = current
-            correction = lyap(Matrix(F'), residual)
+            R_lyap, Q_lyap = sch_F.T, sch_F.Z
+            D_lyap = Q_lyap' * residual * Q_lyap
+            D_lyap .= .-D_lyap
+            Y_lyap, scale_lyap = LinearAlgebra.LAPACK.trsyl!('N', 'T', R_lyap, R_lyap, D_lyap)
+            correction = rmul!(Q_lyap * Y_lyap * Q_lyap', inv(scale_lyap))
             updated = P + (correction + correction') / 2
             updated == P && break
             P = updated
@@ -1654,14 +1880,30 @@ function _compute_passivity(
     worst_frequency = 0.0
     worst_direction = ComplexF64[]
     minimum_loss = Inf
+    use_poles = model.evaluation !== :state_resolvent_v1
+    residue_norms = use_poles ? Float64[norm(r) for r in model.residue_matrices_per_s] : Float64[]
+    direct_norm = use_poles ? norm(model.direct_term) : 0.0
+    n_ports = size(model.direct_term, 1)
+    gram_buf = Matrix{ComplexF64}(undef, n_ports, n_ports)
+    herm_buf = Matrix{ComplexF64}(undef, n_ports, n_ports)
     for frequency in diagnostic_grid
-        response = _model_value(model, 2.0im * pi * frequency)
-        decomposition = svd(response)
-        gain = isempty(decomposition.S) ? 0.0 : first(decomposition.S)
-        if gain > worst_gain
-            worst_gain = gain
-            worst_frequency = frequency
-            worst_direction = Vector{ComplexF64}(decomposition.V[:, 1])
+        response = use_poles ?
+            _model_value_poles(model, 2.0im * pi * frequency, residue_norms, direct_norm) :
+            _state_value(model, 2.0im * pi * frequency)
+        est_gain = if n_ports == 0
+            0.0
+        else
+            mul!(gram_buf, adjoint(response), response)
+            sqrt(max(eigmax(Hermitian(gram_buf)), 0.0))
+        end
+        if est_gain > worst_gain - 1.0e-11 || est_gain > gamma - 1.0e-11
+            decomposition = svd(response)
+            gain = isempty(decomposition.S) ? 0.0 : first(decomposition.S)
+            if gain > worst_gain
+                worst_gain = gain
+                worst_frequency = frequency
+                worst_direction = Vector{ComplexF64}(decomposition.V[:, 1])
+            end
         end
         admittance = try
             coupled_line_scattering_to_admittance(
@@ -1674,10 +1916,10 @@ function _compute_passivity(
         if admittance === nothing
             minimum_loss = -Inf
         elseif minimum_loss != -Inf
-            minimum_loss = min(
-                minimum_loss,
-                eigmin(Hermitian((admittance + adjoint(admittance)) / 2.0)),
-            )
+            @inbounds for j in 1:n_ports, i in 1:n_ports
+                herm_buf[i, j] = 0.5 * (admittance[i, j] + conj(admittance[j, i]))
+            end
+            minimum_loss = min(minimum_loss, eigmin(Hermitian(herm_buf)))
         end
     end
     # Reproduce historical diagnostics, but never let grouping hide an
