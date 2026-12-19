@@ -7,6 +7,41 @@ export PerformanceExecutionMode,
        ThreadedBatchExecution,
        DistributedBatchExecution,
        NativeCUDABatchExecution,
+       GPUResidentExecution,
+       HybridCPUGPUExecution,
+       MultiGPUExecution,
+       ExplicitDeviceExecution,
+       ComputeBackendKind,
+       CPUBackend,
+       CUDABackend,
+       ROCmBackend,
+       OneAPIBackend,
+       MetalBackend,
+       VulkanComputeBackend,
+       OpenCLBackend,
+       CustomComputeBackend,
+       ComputeDeviceKind,
+       CPUDevice,
+       DiscreteGPUDevice,
+       IntegratedGPUDevice,
+       AcceleratorDevice,
+       BackendQualificationStatus,
+       BackendUnqualified,
+       BackendImplemented,
+       BackendExperimentallyTested,
+       BackendIndependentlyVerified,
+       BackendIntegrated,
+       BackendPublished,
+       ComputeDeviceDescriptor,
+       HardwareDiscoverySnapshot,
+       AbstractComputeBackendProvider,
+       CPUComputeBackendProvider,
+       DeviceCalibrationMetrics,
+       HardwareCalibrationProfile,
+       ComputeWorkloadProfile,
+       ComputeExecutionRequest,
+       ComputeDeviceEvaluation,
+       ComputeExecutionDecision,
        PerformanceExecutionRequest,
        PerformanceCapability,
        PerformanceDeviceSnapshot,
@@ -20,7 +55,20 @@ export PerformanceExecutionMode,
        performance_mode_available,
        estimate_admittance_batch_device_bytes,
        prepare_performance_execution,
-       select_performance_execution
+       select_performance_execution,
+       backend_kind,
+       backend_qualification_status,
+       discover_backend_devices,
+       register_compute_backend_provider!,
+       unregister_compute_backend_provider!,
+       registered_compute_backend_providers,
+       discover_compute_hardware,
+       calibration_profile_valid,
+       save_hardware_calibration_profile,
+       load_hardware_calibration_profile,
+       calibrate_compute_hardware,
+       select_compute_execution,
+       hardware_settings_summary
 
 using ..AIMORA: AbstractAIMORASolverBackend, active_solver_backend
 
@@ -31,6 +79,10 @@ using ..AIMORA: AbstractAIMORASolverBackend, active_solver_backend
     ThreadedBatchExecution
     DistributedBatchExecution
     NativeCUDABatchExecution
+    GPUResidentExecution
+    HybridCPUGPUExecution
+    MultiGPUExecution
+    ExplicitDeviceExecution
 end
 
 struct PerformanceExecutionRequest
@@ -680,5 +732,7 @@ function prepare_performance_execution(
         backend_symbol=isempty(capabilities) ? :aimora_production : first(capabilities).backend,
     )
 end
+
+include("hardware_abstraction.jl")
 
 end

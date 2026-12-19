@@ -100,7 +100,7 @@ end
         ]
     end
 
-    rtx_snapshot = performance.PerformanceDeviceSnapshot(;
+    discrete_gpu_snapshot = performance.PerformanceDeviceSnapshot(;
         cpu_threads=6,
         distributed_workers=0,
         cuda_available=true,
@@ -127,7 +127,7 @@ end
 
     # 1. Above crossover + ample VRAM + cc 8.6 -> AutomaticExecution selects NativeCUDABatchExecution.
     gpu_decision = performance.select_performance_execution(
-        make_caps(; cuda=true, threads=6), auto_req, large_workload, rtx_snapshot,
+        make_caps(; cuda=true, threads=6), auto_req, large_workload, discrete_gpu_snapshot,
     )
     @test gpu_decision isa performance.PerformanceSelectionDecision
     @test gpu_decision.preparation.selected_mode == performance.NativeCUDABatchExecution
@@ -208,7 +208,7 @@ end
         worker_count=1,
     )
     crossover_refusal = performance.select_performance_execution(
-        make_caps(; cuda=true, threads=6), small_req, small_workload, rtx_snapshot,
+        make_caps(; cuda=true, threads=6), small_req, small_workload, discrete_gpu_snapshot,
     )
     @test crossover_refusal isa performance.PerformanceUnavailableResult
     @test crossover_refusal.code == :below_measured_crossover
@@ -220,7 +220,7 @@ end
         fixed_topology=false,
     )
     topo_refusal = performance.select_performance_execution(
-        make_caps(; cuda=true, threads=6), cuda_req, changing_topo, rtx_snapshot,
+        make_caps(; cuda=true, threads=6), cuda_req, changing_topo, discrete_gpu_snapshot,
     )
     @test topo_refusal isa performance.PerformanceUnavailableResult
     @test topo_refusal.code == :non_fixed_topology_unsupported
@@ -238,6 +238,255 @@ end
     @test fb_decision isa performance.PerformanceSelectionDecision
     @test fb_decision.preparation.selected_mode == performance.SparseCPUExecution
     @test fb_decision.preparation.fallback_reason !== nothing
+end
+
+@testset "vendor-independent hardware abstraction, calibration invalidation, and multi-backend policy" begin
+    performance = AIMORA.PerformanceExecution
+
+    # 1. Built-in CPU discovery and Studio-ready summary work with zero GPU dependencies
+    host_snap = performance.discover_compute_hardware(; include_portable_probes=false)
+    @test !isempty(host_snap.devices)
+    @test any(d -> d.backend_kind === performance.CPUBackend && d.supports_fp64, host_snap.devices)
+    @test occursin(r"^[0-9a-f]{64}$", host_snap.environment_fingerprint_sha256)
+    summary = performance.hardware_settings_summary(host_snap)
+    @test summary.environment_fingerprint_sha256 == host_snap.environment_fingerprint_sha256
+    @test !summary.calibration_valid
+
+    # 2. Bounded CPU calibration + TOML persistence + automatic invalidation on driver/hardware change
+    cal = performance.calibrate_compute_hardware(; budget_seconds=2.0, snapshot=host_snap)
+    @test performance.calibration_profile_valid(cal, host_snap)
+    @test !isempty(cal.device_metrics)
+    mktempdir() do dir
+        cal_path = joinpath(dir, "hardware_calibration.toml")
+        performance.save_hardware_calibration_profile(cal_path, cal)
+        loaded = performance.load_hardware_calibration_profile(cal_path, host_snap)
+        @test loaded !== nothing
+        @test loaded.environment_fingerprint_sha256 == host_snap.environment_fingerprint_sha256
+        @test performance.hardware_settings_summary(host_snap; calibration=loaded).calibration_valid
+
+        # Simulate a driver/hardware change -> fingerprint shifts -> profile automatically invalidates
+        changed_dev = performance.ComputeDeviceDescriptor(;
+            device_id="cpu:0",
+            backend_kind=performance.CPUBackend,
+            device_kind=performance.CPUDevice,
+            vendor=:amd,
+            architecture="x86_64",
+            name="Upgraded CPU",
+            physical_cores=16,
+            logical_threads=32,
+            total_memory_bytes=host_snap.system_total_memory_bytes,
+            free_memory_bytes=host_snap.system_free_memory_bytes,
+            unified_memory=true,
+            supports_fp64=true,
+            supports_complex_fp64=true,
+            supports_dense_linalg=true,
+            supports_sparse_linalg=true,
+            driver_version="native-os-v2",
+            runtime_version="julia-next",
+            qualification_status=performance.BackendPublished,
+        )
+        changed_snap = performance.HardwareDiscoverySnapshot(;
+            devices=[changed_dev],
+        )
+        @test changed_snap.environment_fingerprint_sha256 != host_snap.environment_fingerprint_sha256
+        @test !performance.calibration_profile_valid(cal, changed_snap)
+        @test performance.load_hardware_calibration_profile(cal_path, changed_snap) === nothing
+    end
+
+    # 3. Synthetic heterogeneous host: CPU + Apple Silicon Metal (no FP64) + unqualified AMD ROCm
+    cpu_dev = performance.ComputeDeviceDescriptor(;
+        device_id="cpu:0",
+        backend_kind=performance.CPUBackend,
+        device_kind=performance.CPUDevice,
+        vendor=:apple,
+        architecture="aarch64",
+        name="Apple Silicon CPU",
+        physical_cores=10,
+        logical_threads=10,
+        total_memory_bytes=32 * 1024^3,
+        free_memory_bytes=24 * 1024^3,
+        unified_memory=true,
+        supports_fp64=true,
+        supports_complex_fp64=true,
+        supports_dense_linalg=true,
+        supports_sparse_linalg=true,
+        qualification_status=performance.BackendPublished,
+    )
+    metal_dev = performance.ComputeDeviceDescriptor(;
+        device_id="metal:0",
+        backend_kind=performance.MetalBackend,
+        device_kind=performance.IntegratedGPUDevice,
+        vendor=:apple,
+        architecture="apple_silicon_metal",
+        name="Apple Silicon Integrated GPU (Metal)",
+        total_memory_bytes=32 * 1024^3,
+        free_memory_bytes=24 * 1024^3,
+        unified_memory=true,
+        supports_fp64=false,
+        supports_complex_fp64=false,
+        supports_dense_linalg=false,
+        supports_sparse_linalg=false,
+        qualification_status=performance.BackendIndependentlyVerified,
+        limitations=["No native IEEE-754 Float64 hardware support."],
+    )
+    rocm_unqual = performance.ComputeDeviceDescriptor(;
+        device_id="rocm:0",
+        backend_kind=performance.ROCmBackend,
+        device_kind=performance.DiscreteGPUDevice,
+        vendor=:amd,
+        architecture="gfx1100",
+        name="AMD Radeon Pro",
+        total_memory_bytes=16 * 1024^3,
+        free_memory_bytes=14 * 1024^3,
+        supports_fp64=true,
+        supports_complex_fp64=true,
+        supports_dense_linalg=true,
+        qualification_status=performance.BackendImplemented,
+    )
+    het_snap = performance.HardwareDiscoverySnapshot(;
+        os_family=:macos,
+        cpu_architecture=:aarch64,
+        cpu_physical_cores=10,
+        cpu_logical_threads=10,
+        julia_threads=4,
+        system_total_memory_bytes=32 * 1024^3,
+        system_free_memory_bytes=24 * 1024^3,
+        devices=[cpu_dev, metal_dev, rocm_unqual],
+    )
+    fp64_wl = performance.ComputeWorkloadProfile(;
+        domain=:emt_network,
+        node_count=128,
+        batch_count=512,
+        resident_step_count=50,
+        matrix_value_type=:float64,
+        fixed_topology=true,
+        requires_fp64=true,
+    )
+    # Explicit FP64 request on Apple Metal must refuse without silent precision downgrade
+    metal_req = performance.ComputeExecutionRequest(
+        performance.ExplicitDeviceExecution;
+        selected_device_id="metal:0",
+        job_count=512,
+        allow_pre_execution_cpu_fallback=false,
+    )
+    metal_refusal = performance.select_compute_execution(metal_req, fp64_wl, het_snap)
+    @test metal_refusal isa performance.PerformanceUnavailableResult
+    @test metal_refusal.code === :fp64_unsupported
+
+    # Explicit request on unqualified ROCm backend must refuse when require_qualified_backend=true
+    rocm_req = performance.ComputeExecutionRequest(
+        performance.ExplicitDeviceExecution;
+        selected_device_id="rocm:0",
+        job_count=512,
+        allow_pre_execution_cpu_fallback=false,
+        require_qualified_backend=true,
+    )
+    rocm_refusal = performance.select_compute_execution(rocm_req, fp64_wl, het_snap)
+    @test rocm_refusal isa performance.PerformanceUnavailableResult
+    @test rocm_refusal.code === :backend_not_qualified
+
+    # Automatic execution transparently routes FP64 physics to qualified CPU
+    auto_req = performance.ComputeExecutionRequest(
+        performance.AutomaticExecution;
+        job_count=512,
+        worker_count=4,
+    )
+    auto_dec = performance.select_compute_execution(auto_req, fp64_wl, het_snap)
+    @test auto_dec isa performance.ComputeExecutionDecision
+    @test auto_dec.selected_device_ids == ["cpu:0"]
+    @test auto_dec.selected_mode === performance.ThreadedBatchExecution
+
+    # 4. Calibrated end-to-end cost model & multi-GPU selection (vendor-agnostic, no hardcoded device names)
+    qual_gpu0 = performance.ComputeDeviceDescriptor(;
+        device_id="rocm:0",
+        backend_kind=performance.ROCmBackend,
+        device_kind=performance.DiscreteGPUDevice,
+        vendor=:amd,
+        architecture="gfx90a",
+        name="Qualified GPU 0",
+        ordinal=0,
+        total_memory_bytes=32 * 1024^3,
+        free_memory_bytes=28 * 1024^3,
+        supports_fp64=true,
+        supports_complex_fp64=true,
+        supports_dense_linalg=true,
+        supports_sparse_linalg=true,
+        supports_async_execution=true,
+        qualification_status=performance.BackendIndependentlyVerified,
+    )
+    qual_gpu1 = performance.ComputeDeviceDescriptor(;
+        device_id="rocm:1",
+        backend_kind=performance.ROCmBackend,
+        device_kind=performance.DiscreteGPUDevice,
+        vendor=:amd,
+        architecture="gfx90a",
+        name="Qualified GPU 1",
+        ordinal=1,
+        total_memory_bytes=32 * 1024^3,
+        free_memory_bytes=28 * 1024^3,
+        supports_fp64=true,
+        supports_complex_fp64=true,
+        supports_dense_linalg=true,
+        supports_sparse_linalg=true,
+        supports_async_execution=true,
+        qualification_status=performance.BackendIndependentlyVerified,
+    )
+    multi_snap = performance.HardwareDiscoverySnapshot(;
+        julia_threads=8,
+        devices=[cpu_dev, qual_gpu0, qual_gpu1],
+    )
+    multi_cal = performance.HardwareCalibrationProfile(;
+        environment_fingerprint_sha256=multi_snap.environment_fingerprint_sha256,
+        device_metrics=[
+            performance.DeviceCalibrationMetrics(;
+                device_id="cpu:0",
+                dense_fp64_gflops=40.0,
+                sparse_fp64_gflops=25.0,
+            ),
+            performance.DeviceCalibrationMetrics(;
+                device_id="rocm:0",
+                host_to_device_gb_per_s=24.0,
+                device_to_host_gb_per_s=24.0,
+                kernel_launch_overhead_us=15.0,
+                dense_fp64_gflops=1200.0,
+                sparse_fp64_gflops=400.0,
+                measured_crossover_nodes=64,
+                measured_crossover_batch=128,
+            ),
+            performance.DeviceCalibrationMetrics(;
+                device_id="rocm:1",
+                host_to_device_gb_per_s=24.0,
+                device_to_host_gb_per_s=24.0,
+                kernel_launch_overhead_us=15.0,
+                dense_fp64_gflops=1200.0,
+                sparse_fp64_gflops=400.0,
+                measured_crossover_nodes=64,
+                measured_crossover_batch=128,
+            ),
+        ],
+    )
+    # Without calibration, automatic stays conservatively on CPU
+    uncal_dec = performance.select_compute_execution(auto_req, fp64_wl, multi_snap)
+    @test uncal_dec.selected_device_ids == ["cpu:0"]
+    @test !uncal_dec.used_calibration_profile
+
+    # With valid calibration and low switching density, automatic selects MultiGPUExecution
+    cal_dec = performance.select_compute_execution(auto_req, fp64_wl, multi_snap; calibration=multi_cal)
+    @test cal_dec.selected_mode === performance.MultiGPUExecution
+    @test cal_dec.selected_device_ids == ["rocm:0", "rocm:1"]
+    @test cal_dec.used_calibration_profile
+
+    # Under extreme switching-event sync pressure on a tiny batch, calibrated e2e stays on CPU
+    tiny_switching_wl = performance.ComputeWorkloadProfile(;
+        domain=:emt_converter,
+        node_count=16,
+        batch_count=8,
+        resident_step_count=100,
+        switching_event_density=0.9,
+        fixed_topology=true,
+    )
+    tiny_dec = performance.select_compute_execution(auto_req, tiny_switching_wl, multi_snap; calibration=multi_cal)
+    @test tiny_dec.selected_device_ids == ["cpu:0"]
 end
 
 @testset "real-time target, channel, timing, and refusal contracts" begin
