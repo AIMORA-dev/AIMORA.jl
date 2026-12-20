@@ -482,3 +482,89 @@ if AIMORA.solver_available()
         @test emt._statcom_non_observer_native_score(integ, worsened_pi) > 1.0e4
     end
 end
+
+@testset "series-converter receiving-line current and signed power measurements" begin
+    if AIMORA.solver_available()
+        emt = AIMORA.EMTStudy
+
+        # SSSC regression at both 10-step (50 us) and 20-step (100 us) checkpoints
+        sssc_study = _vsc_facts_test_sssc_study(
+            island_start_s=1.5e-3,
+            reconnect_time_s=1.6e-3,
+            scenario_end_time_s=2.0e-3,
+        )
+        sssc_integ = AIMORA.prepare_facts_lcc_system(sssc_study)
+        prev_sssc_rec_i = nothing
+        for ckpt in 1:2
+            AIMORA.advance_facts_lcc_system!(sssc_integ, 10)
+            live = emt._extended_vsc_measurement(sssc_integ.runtime, sssc_integ.runtime.time_s)
+            rec_idx = sssc_integ.recorder.write_index
+            load_i = ntuple(p -> sssc_integ.runtime.load_branches[p].i_last, 3)
+            rec_i = ntuple(p -> sssc_integ.recorder.line_current_a[p, rec_idx], 3)
+            conv_i = ntuple(p -> sssc_integ.runtime.filter_branches[p].i_last, 3)
+            @test all(isapprox.(live.grid_current_a, load_i; atol=1.0e-12, rtol=1.0e-12))
+            @test all(isapprox.(live.grid_current_a, rec_i; atol=1.0e-12, rtol=1.0e-12))
+            @test all(isapprox.(live.converter_current_a, conv_i; atol=1.0e-12, rtol=1.0e-12))
+            @test maximum(abs.(collect(live.grid_current_a) .- collect(live.converter_current_a))) > 0.1
+            p_grid = sum(live.phase_voltage_v .* live.grid_current_a)
+            p_rec = sum(live.phase_voltage_v .* rec_i)
+            p_conv = sum(live.phase_voltage_v .* live.converter_current_a)
+            @test isapprox(p_grid, p_rec; atol=1.0e-9, rtol=1.0e-12)
+            @test abs(p_grid - p_conv) > 10.0
+            @test p_grid > 0.0
+            @test p_conv < 0.0
+            if ckpt == 2 && prev_sssc_rec_i !== nothing
+                hm = sssc_integ.runtime.held_measurement
+                @test all(isapprox.(hm.grid_current_a, prev_sssc_rec_i; atol=1.0e-12, rtol=1.0e-12))
+                @test maximum(abs.(collect(hm.grid_current_a) .- collect(hm.converter_current_a))) > 0.1
+                @test sum(hm.phase_voltage_v .* hm.grid_current_a) > 0.0
+                @test sum(hm.phase_voltage_v .* hm.converter_current_a) < 0.0
+            end
+            prev_sssc_rec_i = rec_i
+        end
+
+        # Verify shared-DC series mapping on UPFC series unit and both IPFC series lines
+        for kind in (
+            AIMORA.FACTSLCCSystems.TwoLevelUnifiedPowerFlowControllerSystem,
+            AIMORA.FACTSLCCSystems.TwoLineInterlinePowerFlowControllerSystem,
+        )
+            shared_study = _vsc_facts_test_shared_dc_study(
+                kind;
+                island_start_s=1.5e-3,
+                reconnect_time_s=1.6e-3,
+                scenario_end_time_s=2.0e-3,
+            )
+            shared_integ = AIMORA.prepare_facts_lcc_system(shared_study)
+            prev_unit_rec_i = Dict{Int,NTuple{3,Float64}}()
+            for ckpt in 1:2
+                AIMORA.advance_facts_lcc_system!(shared_integ, 10)
+                rec_idx = shared_integ.recorder.write_index
+                for (uidx, unit) in enumerate(shared_integ.runtime.units)
+                    live = emt._extended_vsc_measurement(unit, shared_integ.runtime.time_s)
+                    conv_i = ntuple(p -> unit.filter_branches[p].i_last, 3)
+                    @test all(isapprox.(live.converter_current_a, conv_i; atol=1.0e-12, rtol=1.0e-12))
+                    if unit.placement === AIMORA.FACTSLCCSystems.SeriesVSCFACTSPlacement
+                        line_i = ntuple(p -> unit.line_branches[p].i_last, 3)
+                        rec_i = ntuple(p -> shared_integ.recorder.line_current_a[p, unit.line_index, rec_idx], 3)
+                        @test all(isapprox.(live.grid_current_a, line_i; atol=1.0e-12, rtol=1.0e-12))
+                        @test all(isapprox.(live.grid_current_a, rec_i; atol=1.0e-12, rtol=1.0e-12))
+                        @test maximum(abs.(collect(live.grid_current_a) .- collect(live.converter_current_a))) > 0.1
+                        p_grid = sum(live.phase_voltage_v .* live.grid_current_a)
+                        p_rec = sum(live.phase_voltage_v .* rec_i)
+                        @test isapprox(p_grid, p_rec; atol=1.0e-9, rtol=1.0e-12)
+                        if ckpt == 2 && haskey(prev_unit_rec_i, uidx)
+                            hm = unit.held_measurement
+                            @test all(isapprox.(hm.grid_current_a, prev_unit_rec_i[uidx]; atol=1.0e-12, rtol=1.0e-12))
+                            @test maximum(abs.(collect(hm.grid_current_a) .- collect(hm.converter_current_a))) > 0.1
+                        end
+                        prev_unit_rec_i[uidx] = rec_i
+                    else
+                        shunt_i = emt._shared_dc_vsc_facts_shunt_current(unit)
+                        @test all(isapprox.(live.grid_current_a, shunt_i; atol=1.0e-12, rtol=1.0e-12))
+                    end
+                end
+            end
+        end
+    end
+end
+

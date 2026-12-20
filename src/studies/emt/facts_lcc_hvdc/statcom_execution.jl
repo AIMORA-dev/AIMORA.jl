@@ -1328,15 +1328,20 @@ function _statcom_network_window!(
             boundary_time,
             subtick_time,
         )
-        segment_step = segment_endpoint - current_time
+        segment_step = _vsc_series_segment_duration(
+            runtime,
+            current_time,
+            segment_endpoint,
+            start_time_s,
+            endpoint_time_s,
+            tolerance,
+        )
         configured_step = runtime.study.specification.timing.fixed_step_s
         representation_tolerance = 64eps(Float64) * max(
             abs(segment_endpoint),
             abs(current_time),
             1.0,
         )
-        abs(segment_step - configured_step) <= representation_tolerance &&
-            (segment_step = configured_step)
         segment_step > tolerance || throw(ArgumentError(
             "STATCOM scheduler produced a nonadvancing interval",
         ))
@@ -1556,7 +1561,7 @@ function _advance_switching_detailed_statcom!(integrator)
             try
                 residual_j = _statcom_network_window!(
                     integrator,
-                    endpoint - step,
+                    runtime.time_s,
                     endpoint;
                     conduction_correction,
                 )

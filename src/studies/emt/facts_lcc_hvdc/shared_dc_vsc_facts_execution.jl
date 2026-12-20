@@ -211,7 +211,7 @@ function _extended_vsc_measurement(
     )
     grid_current = unit.placement === FACTSLCCSystems.ShuntVSCFACTSPlacement ?
         _shared_dc_vsc_facts_shunt_current(unit) :
-        converter_current
+        ntuple(phase -> unit.line_branches[phase].i_last, 3)
     dc_voltage = linear.v[unit.dc_positive_node] - linear.v[unit.dc_negative_node]
     return SwitchDetailedVSC.ExtendedVSCMeasurement(
         sending_voltage,

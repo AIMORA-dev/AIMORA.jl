@@ -185,12 +185,16 @@ function _extended_vsc_measurement(runtime::SSSCRuntime, time_s)
         phase -> runtime.filter_branches[phase].i_last,
         3,
     )
+    line_current = ntuple(
+        phase -> runtime.load_branches[phase].i_last,
+        3,
+    )
     dc_voltage = linear.v[runtime.dc_positive_node] -
         linear.v[runtime.dc_negative_node]
     return SwitchDetailedVSC.ExtendedVSCMeasurement(
         sending_voltage,
         converter_current,
-        converter_current,
+        line_current,
         converter_voltage,
         0.0,
         dc_voltage,

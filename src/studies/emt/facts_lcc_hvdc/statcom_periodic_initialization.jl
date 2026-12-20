@@ -480,18 +480,28 @@ function _statcom_normalize_periodic_integrator!(integrator::STATCOMIntegrator, 
         fid.companion_energy_residual_j = 0.0
         fid.accepted_topology_transition_count = 0
         if fid.recovered_charge !== nothing
-            fid.recovered_charge.recovery_start_time_s = _statcom_canonical_past_time(
-                _statcom_shift_time(fid.recovered_charge.recovery_start_time_s, period_s),
+            rc = fid.recovered_charge
+            rc.recovery_start_time_s = _statcom_canonical_past_time(
+                _statcom_shift_time(rc.recovery_start_time_s, period_s),
                 rt.time_s,
                 period_s,
             )
-            fid.recovered_charge.last_recovery_zero_time_s = _statcom_canonical_past_time(
-                _statcom_shift_time(fid.recovered_charge.last_recovery_zero_time_s, period_s),
+            rc.last_recovery_zero_time_s = _statcom_canonical_past_time(
+                _statcom_shift_time(rc.last_recovery_zero_time_s, period_s),
                 rt.time_s,
                 period_s,
             )
-            fid.recovered_charge.cumulative_recovered_charge_c = 0.0
-            fid.recovered_charge.recovery_zero_event_count = 0
+            rc.cumulative_recovered_charge_c = 0.0
+            rc.recovery_zero_event_count = 0
+            if rc.stored_charge_c > 0.0
+                fid.candidate_recovery_charge_c = rc.stored_charge_c
+                rc.episode = rc.recovery_active ?
+                    Nonlinear._power_semiconductor_recovery_episode(:active, rc.recovery_start_time_s, rt.time_s) :
+                    nothing
+            else
+                fid.candidate_recovery_charge_c = 0.0
+                rc.episode = nothing
+            end
         end
         if fid.turn_off_tail !== nothing
             fid.turn_off_tail.turn_off_time_s = _statcom_canonical_past_time(
@@ -537,6 +547,8 @@ function _statcom_normalize_periodic_integrator!(integrator::STATCOMIntegrator, 
     xst = rt.coupling_transformer.accepted_state
     xst.accepted_time_s = rt.time_s
     xst.accepted_step_count = 0
+    rt.coupling_transformer.prepared = false
+    rt.coupling_transformer.prepared_from_step = 0
     _statcom_reset_transformer_energy_accounting!(rt.coupling_transformer)
     rt.next_boundary_index = 1
     rt.next_command_index = 1
@@ -565,7 +577,9 @@ function _statcom_normalize_periodic_integrator!(integrator::STATCOMIntegrator, 
                     pv.negative_sequence_voltage_v, pv.zero_sequence_voltage_v,
                     pv.sequence_extractor_settled, pv.limited, pv.mode, pv.request_disposition,
                 )
-                task.pending[i] = typeof(p)(p.release_tick - ticks, p.sample_tick - ticks, pv2)
+                task.pending[i] = hasproperty(p, :sample_index) ?
+                    typeof(p)(p.release_tick - ticks, p.sample_tick - ticks, p.sample_index, pv2) :
+                    typeof(p)(p.release_tick - ticks, p.sample_tick - ticks, pv2)
             end
         elseif task isa ExactPWMTask
             task.next_carrier_tick -= ticks
