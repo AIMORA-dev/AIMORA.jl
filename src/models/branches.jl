@@ -1760,4 +1760,14 @@ update!(
     ::Val{TrapezoidalCompanion},
 ) = update!(branch, voltage, dt)
 
+import ..PhysicalParameters
+
+"""Initialize a single phase at t=0 from a converged, signed, RMS series-cable solution."""
+function sinusoidal_series_branch(c,result,id,phase::Int,a::Int,b::Int)
+    phase in 1:3 && a>=0 && b>=0 && a!=b || throw(ArgumentError("invalid branch terminals"))
+    s = PhysicalParameters.phasor_seed(c,result,id)
+    i = sqrt(2)*real(s.current_a[phase])
+    v = sqrt(2)*real(s.drop_v[phase])
+    SeriesRLBranch(a,b,s.rl.r_ohm,s.rl.l_h,i,v,i)
+end
 end

@@ -459,6 +459,17 @@ function _matrix_diagnostics(matrix::AbstractMatrix{<:Complex})
     return symmetry, minimum_resistance
 end
 
+"""Series leakage on the three-phase test base for a positive inductive test."""
+function series_test_pu(loss_kw, test_mva, uk_ratio)
+    all(isfinite,(loss_kw,test_mva,uk_ratio,1000*test_mva)) && test_mva > 0 && loss_kw >= 0 ||
+        throw(ArgumentError("invalid short circuit test"))
+    r = loss_kw / (1000*test_mva)
+    uk_ratio > r || throw(ArgumentError("positive leakage required"))
+    x = sqrt((uk_ratio-r)*(uk_ratio+r))
+    isfinite(x) && x > 0 || throw(ArgumentError("unrepresentable leakage"))
+    return complex(r,x)
+end
+
 function _short_circuit_two_winding(case::TransformerShortCircuitCase)
     voltage_1, voltage_2 = case.winding_voltages_kv
     rating = only(case.pair_ratings_mva)

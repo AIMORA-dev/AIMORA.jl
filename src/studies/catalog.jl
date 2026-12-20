@@ -1,7 +1,7 @@
 module StudyCatalog
 
 using ..StudyCore
-using ..PowerFlowStudy: POWER_FLOW_STUDY
+using ..PowerFlowStudy: POWER_FLOW_STUDY, FOUR_WIRE_STUDY
 
 export available_studies,
        implemented_studies,
@@ -14,7 +14,7 @@ export available_studies,
 const STUDIES = [
     StudyDescriptor(:emt, "Electromagnetic transient", :dynamic, :implemented, "src/studies/emt.jl"),
     POWER_FLOW_STUDY,
-    StudyDescriptor(:unbalanced_power_flow, "AC unbalanced multiphase power flow", :static, :planned, "planned"),
+    FOUR_WIRE_STUDY,
     StudyDescriptor(:dc_power_flow, "DC power flow", :static, :planned, "planned"),
     StudyDescriptor(:voltage_drop, "Voltage drop", :static, :planned, "planned"),
     StudyDescriptor(:load_allocation, "Load allocation", :static, :planned, "planned"),

@@ -37,6 +37,26 @@ const PROFILES = Dict{Symbol,StudyInputProfile}(
         notes = "Radial ABC prototype with fixed grids, PQ loads, ideal switches, series cables and series-only nominal Yy0 transformers.",
     ),
 
+    :unbalanced_power_flow => StudyInputProfile(
+        :unbalanced_power_flow,
+        [
+            spec(:source_v, "Source", "Earth-referenced RMS phasors with a solid neutral.", unit = "V"),
+            spec(:spans, "Radial spans", "Directed buses, conductor order, nominal π primitives and receiving neutral conditions."),
+            spec(:loads, "Leg demands", "Named phase and local return for each demand. An empty list denotes no demand.", unit = "W/var per leg"),
+            spec(:grounds, "Neutral grounds", "Explicit passive impedances for bonded receiving neutrals. Use an empty list if none.", unit = "Ω"),
+        ],
+        [
+            spec(:profiles, "ZIP fractions", "Nominal leg RMS voltage and separate active and reactive fractions."),
+            spec(:banks, "Capacitors", "Fixed or explicitly switched legs.", unit = "F per leg"),
+            spec(:generators, "Fixed generation", "Signed injection and dispatch limits.", unit = "W/var per leg"),
+            spec(:regulators, "Fixed regulators", "One declared LN ratio and polarity per phase on a common neutral."),
+            spec(:controls, "Steady-state tap controls", "Priority, positions, sensing pair, target, half-band and low-voltage direction."),
+            spec(:ratings, "Conductor ratings", "RMS ampacity for reporting at both ends.", unit = "A"),
+            spec(:bases, "Leg bases", "Nominal RMS voltage for signed magnitude drop.", unit = "V"),
+        ];
+        notes = "Use PowerFlowStudy.run_power_flow on a conductor tree with one fixed source. Report loading separately with conductor_loading. Static discrete tap regulation only. No timing model or slack sharing.",
+    ),
+
     :short_circuit => StudyInputProfile(
         :short_circuit,
         [

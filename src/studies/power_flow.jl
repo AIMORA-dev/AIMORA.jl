@@ -318,4 +318,6 @@ function run_power_flow(c::BalancedCase)
     return AIMORA.execute_study!(prepared)
 end
 
+include("four_wire.jl")
+
 end
