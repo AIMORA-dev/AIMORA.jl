@@ -1,4 +1,3 @@
-"""Conductor constants in SI with explicit ground and frequency inputs, independent of EMT activation."""
 module LineParameters
 using LinearAlgebra
 include("lines/conductor_types.jl")
@@ -19,3 +18,5 @@ function overhead_wire(phase::Integer; resistance_ohm_m, gmr_m, diameter_m, x_m,
         2,gmr_m/LINE_INCH_LENGTH_M,diameter_m,x_m,height_m;name)
 end
 end
+
+@doc """Conductor constants in SI with explicit ground and frequency inputs, independent of EMT activation.""" LineParameters

@@ -1,4 +1,3 @@
-"""Engineering equations shared by equipment editors and study realizations."""
 module PhysicalParameters
 
 using LinearAlgebra
@@ -117,3 +116,5 @@ include("physical_parameters/electrical.jl")
 include("physical_parameters/editor.jl")
 include("physical_parameters/conductors.jl")
 end
+
+@doc """Engineering equations shared by equipment editors and study realizations.""" PhysicalParameters

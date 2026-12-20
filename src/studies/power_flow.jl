@@ -319,5 +319,18 @@ function run_power_flow(c::BalancedCase)
 end
 
 include("four_wire.jl")
+include("conductor_tree.jl")
+include("zip_loads.jl")
+include("capacitor_banks.jl")
+include("pq_generation.jl")
+include("regulators.jl")
+include("tap_control.jl")
+include("winding_tree.jl")
+include("conductor_ties.jl")
+include("dispatch_control.jl")
+include("terminal_network.jl")
+include("conductor_study.jl")
+include("conductor_loading.jl")
+include("voltage_unbalance.jl")
 
 end
