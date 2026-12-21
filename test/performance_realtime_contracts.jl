@@ -691,6 +691,21 @@ end
         @test reloaded.multi_device_metrics[1].device_ids == ["rocm:0", "rocm:1"]
     end
 
+    # 4g-neg. Post-construction mutation introducing duplicate device IDs invalidates the profile
+    # at consumption time and falls back deterministically to CPU (allunique preserved).
+    mutated_cal = deepcopy(multi_cal)
+    mutated_cal.multi_device_metrics[1].device_ids[2] = "rocm:0"
+    @test !performance.calibration_profile_valid(mutated_cal, multi_snap)
+    bad_dec = performance.select_compute_execution(auto_req, fp64_wl, multi_snap; calibration=mutated_cal)
+    @test allunique(bad_dec.selected_device_ids)
+    @test !bad_dec.used_calibration_profile
+    @test bad_dec.selected_device_ids == ["cpu:0"]
+    # Positive control remains intact on unmutated multi_cal
+    pos_dec = performance.select_compute_execution(auto_req, fp64_wl, multi_snap; calibration=multi_cal)
+    @test pos_dec.selected_mode === performance.MultiGPUExecution
+    @test pos_dec.selected_device_ids == ["rocm:0", "rocm:1"]
+    @test pos_dec.used_calibration_profile
+
     # 4h. Explicit device request remains preserved subject to eligibility checks even without calibration
     explicit_gpu_req = performance.ComputeExecutionRequest(
         performance.ExplicitDeviceExecution;

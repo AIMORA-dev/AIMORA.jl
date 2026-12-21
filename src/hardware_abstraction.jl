@@ -643,9 +643,12 @@ function calibration_profile_valid(
     profile.schema_version == HARDWARE_CALIBRATION_SCHEMA_VERSION || return false
     profile.environment_fingerprint_sha256 == snapshot.environment_fingerprint_sha256 || return false
     known_ids = Set(d.device_id for d in snapshot.devices)
-    all(m -> m.device_id in known_ids, profile.device_metrics) || return false
+    all(m -> !isempty(m.device_id) && m.device_id in known_ids, profile.device_metrics) || return false
+    allunique(m.device_id for m in profile.device_metrics) || return false
     return all(
-        combo -> length(combo.device_ids) >= 2 && all(id -> id in known_ids, combo.device_ids),
+        combo -> length(combo.device_ids) >= 2 &&
+            all(id -> !isempty(id) && id in known_ids, combo.device_ids) &&
+            allunique(combo.device_ids),
         profile.multi_device_metrics,
     )
 end
@@ -1234,6 +1237,7 @@ function select_compute_execution(
                     for combo in valid_cal.multi_device_metrics
                         (required_key in combo.calibrated_workloads) || continue
                         length(combo.device_ids) >= 2 || continue
+                        allunique(combo.device_ids) || continue
                         request.job_count >= 2 * length(combo.device_ids) || continue
                         all(id -> id in winning_ids, combo.device_ids) || continue
                         combo.measured_end_to_end_speedup_vs_best_single > 1.0 || continue
