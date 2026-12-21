@@ -1375,15 +1375,16 @@ function coupled_line_model_value(model::CoupledLineRationalModel, s::Number)
 end
 
 function coupled_line_model_values(model::CoupledLineRationalModel, s_values)
+    frequencies = ComplexF64[ComplexF64(s) for s in s_values]
     _check_realization(model)
     if model.evaluation === :state_resolvent_v1
-        return Matrix{ComplexF64}[_state_value(model, ComplexF64(s)) for s in s_values]
+        return Matrix{ComplexF64}[_state_value(model, s) for s in frequencies]
     end
     residue_norms = Float64[norm(r) for r in model.residue_matrices_per_s]
     direct_norm = norm(model.direct_term)
     return Matrix{ComplexF64}[
-        _model_value_poles(model, ComplexF64(s), residue_norms, direct_norm)
-        for s in s_values
+        _model_value_poles(model, s, residue_norms, direct_norm)
+        for s in frequencies
     ]
 end
 

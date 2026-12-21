@@ -232,3 +232,29 @@ end
     @test_throws ArgumentError check(state(Diagonal(-collect(1.:81.)), ones(81), ones(81)))
     @test !fitting._simple_denominator(Rational{BigInt}[1,2,1])
 end
+
+@testset "Batched coupled_line_model_values parity and mutating-iterator consistency" begin
+    model = coupled_line_rational_model_from_poles(
+        [-1.0, -100.0],
+        zeros(2, 2),
+        [0.1 * Matrix{Float64}(I, 2, 2), 0.1 * Matrix{Float64}(I, 2, 2)];
+        port_order=[:a, :b],
+        reference_impedance_ohm=[50.0, 50.0],
+    )
+    freqs = ComplexF64[0.0im, 10.0im, 1000.0im]
+    batch = AIMORA.CoupledLineFitting.coupled_line_model_values(model, freqs)
+    scalar = [coupled_line_model_value(model, s) for s in freqs]
+    @test length(batch) == length(scalar)
+    @test all(isapprox.(batch, scalar; atol=1e-14, rtol=1e-14))
+
+    mutating = (begin
+        if s == 10.0im
+            model.residue_matrices_per_s[1] .= 2.0 * Matrix{Float64}(I, 2, 2)
+            model.residue_matrices_per_s[2] .= -200.0 * Matrix{Float64}(I, 2, 2)
+        end
+        s
+    end for s in freqs)
+    @test_throws ArgumentError AIMORA.CoupledLineFitting.coupled_line_model_values(model, mutating)
+    @test_throws ArgumentError coupled_line_model_value(model, 10.0im)
+end
+
