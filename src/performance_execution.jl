@@ -37,6 +37,7 @@ export PerformanceExecutionMode,
        AbstractComputeBackendProvider,
        CPUComputeBackendProvider,
        DeviceCalibrationMetrics,
+       MultiDeviceCalibrationMetrics,
        HardwareCalibrationProfile,
        ComputeWorkloadProfile,
        ComputeExecutionRequest,
@@ -573,6 +574,8 @@ function select_performance_execution(
     workload::PerformanceWorkloadProfile,
     snapshot::PerformanceDeviceSnapshot;
     backend_symbol::Symbol=:aimora_production,
+    discovery=nothing,
+    calibration=nothing,
 )
     if workload.estimated_device_bytes > request.memory_limit_bytes &&
        request.mode === NativeCUDABatchExecution && !request.allow_pre_execution_cpu_fallback
@@ -590,13 +593,57 @@ function select_performance_execution(
             capabilities, request, workload, snapshot,
         )
         if cuda_ok
-            prep = PerformancePreparation(
-                request,
-                NativeCUDABatchExecution,
-                backend_symbol,
-                nothing,
-            )
-            return PerformanceSelectionDecision(prep, workload, snapshot, cuda_reason)
+            if calibration === nothing || discovery === nothing
+                cuda_reason = "No valid hardware calibration profile and discovery snapshot were provided to prove end-to-end CUDA advantage for this workload and precision."
+            elseif !calibration_profile_valid(calibration, discovery)
+                cuda_reason = "Provided hardware calibration profile is stale or mismatched for the active host discovery snapshot."
+            else
+                compute_req = ComputeExecutionRequest(
+                    AutomaticExecution;
+                    job_count=request.job_count,
+                    worker_count=request.worker_count,
+                    memory_limit_bytes=request.memory_limit_bytes,
+                    deterministic=request.deterministic,
+                    allow_pre_execution_cpu_fallback=request.allow_pre_execution_cpu_fallback,
+                    require_qualified_backend=true,
+                )
+                compute_wl = ComputeWorkloadProfile(;
+                    domain=:admittance_batch,
+                    node_count=workload.node_count,
+                    batch_count=workload.batch_count,
+                    resident_step_count=1,
+                    matrix_value_type=workload.matrix_value_type,
+                    matrix_structure=:dense,
+                    fixed_topology=workload.fixed_topology,
+                    switching_event_density=0.0,
+                    requires_fp64=true,
+                    estimated_device_bytes=workload.estimated_device_bytes,
+                    memory_headroom_fraction=workload.gpu_memory_headroom_fraction,
+                )
+                compute_dec = select_compute_execution(
+                    compute_req,
+                    compute_wl,
+                    discovery;
+                    calibration=calibration,
+                )
+                expected_cuda_id = "cuda:$(snapshot.cuda_device_ordinal)"
+                if compute_dec isa ComputeExecutionDecision &&
+                   compute_dec.used_calibration_profile &&
+                   compute_dec.selected_mode === NativeCUDABatchExecution &&
+                   compute_dec.selected_device_ids == [expected_cuda_id]
+                    prep = PerformancePreparation(
+                        request,
+                        NativeCUDABatchExecution,
+                        backend_symbol,
+                        nothing,
+                    )
+                    return PerformanceSelectionDecision(
+                        prep, workload, snapshot, compute_dec.selection_reason,
+                    )
+                end
+                cuda_reason = compute_dec isa ComputeExecutionDecision ?
+                    compute_dec.selection_reason : compute_dec.reason
+            end
         end
         dist_cap = _find_capability(capabilities, DistributedBatchExecution)
         if dist_cap !== nothing && dist_cap.available &&
@@ -712,6 +759,8 @@ function prepare_performance_execution(
     request::PerformanceExecutionRequest,
     workload::PerformanceWorkloadProfile;
     device_snapshot::Union{Nothing,PerformanceDeviceSnapshot}=nothing,
+    discovery=nothing,
+    calibration=nothing,
 )
     backend = active_solver_backend()
     backend === nothing && return PerformanceUnavailableResult(
@@ -724,12 +773,16 @@ function prepare_performance_execution(
     capabilities = performance_capabilities(backend)
     snapshot = device_snapshot === nothing ?
         performance_device_snapshot(backend) : device_snapshot
+    effective_discovery = discovery === nothing && calibration !== nothing ?
+        discover_compute_hardware(; backend) : discovery
     return select_performance_execution(
         capabilities,
         request,
         workload,
         snapshot;
         backend_symbol=isempty(capabilities) ? :aimora_production : first(capabilities).backend,
+        discovery=effective_discovery,
+        calibration=calibration,
     )
 end
 

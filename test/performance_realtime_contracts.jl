@@ -125,9 +125,131 @@ end
         memory_limit_bytes=14 * 1024^3,
     )
 
-    # 1. Above crossover + ample VRAM + cc 8.6 -> AutomaticExecution selects NativeCUDABatchExecution.
-    gpu_decision = performance.select_performance_execution(
+    # 1. Unified measured-calibration policy: AutomaticExecution stays on CPU without
+    # valid calibration, with stale calibration, or with precision-mismatched calibration.
+    uncal_auto = performance.select_performance_execution(
         make_caps(; cuda=true, threads=6), auto_req, large_workload, discrete_gpu_snapshot,
+    )
+    @test uncal_auto isa performance.PerformanceSelectionDecision
+    @test uncal_auto.preparation.selected_mode == performance.ThreadedBatchExecution
+
+    cpu_disc_dev = performance.ComputeDeviceDescriptor(;
+        device_id="cpu:0",
+        backend_kind=performance.CPUBackend,
+        device_kind=performance.CPUDevice,
+        vendor=:generic,
+        architecture="x86_64",
+        name="Host CPU",
+        supports_fp64=true,
+        supports_complex_fp64=true,
+        supports_dense_linalg=true,
+        supports_sparse_linalg=true,
+        qualification_status=performance.BackendPublished,
+    )
+    cuda_disc_dev = performance.ComputeDeviceDescriptor(;
+        device_id="cuda:0",
+        backend_kind=performance.CUDABackend,
+        device_kind=performance.DiscreteGPUDevice,
+        vendor=:nvidia,
+        architecture="sm_86",
+        name="Qualified CUDA Device #0",
+        ordinal=0,
+        total_memory_bytes=12 * 1024^3,
+        free_memory_bytes=10 * 1024^3,
+        supports_fp64=true,
+        supports_complex_fp64=true,
+        supports_dense_linalg=true,
+        supports_sparse_linalg=false,
+        supports_async_execution=true,
+        qualification_status=performance.BackendIndependentlyVerified,
+    )
+    cuda_disc_snap = performance.HardwareDiscoverySnapshot(;
+        julia_threads=6,
+        devices=[cpu_disc_dev, cuda_disc_dev],
+    )
+    stale_cal = performance.HardwareCalibrationProfile(;
+        environment_fingerprint_sha256="0"^64,
+        device_metrics=[
+            performance.DeviceCalibrationMetrics(;
+                device_id="cpu:0",
+                dense_fp64_gflops=30.0,
+                calibrated_workloads=Symbol[:admittance_batch_complex_float64],
+            ),
+            performance.DeviceCalibrationMetrics(;
+                device_id="cuda:0",
+                host_to_device_gb_per_s=24.0,
+                device_to_host_gb_per_s=24.0,
+                kernel_launch_overhead_us=12.0,
+                dense_fp64_gflops=800.0,
+                calibrated_workloads=Symbol[:admittance_batch_complex_float64],
+            ),
+        ],
+    )
+    stale_auto = performance.select_performance_execution(
+        make_caps(; cuda=true, threads=6),
+        auto_req,
+        large_workload,
+        discrete_gpu_snapshot;
+        discovery=cuda_disc_snap,
+        calibration=stale_cal,
+    )
+    @test stale_auto isa performance.PerformanceSelectionDecision
+    @test stale_auto.preparation.selected_mode == performance.ThreadedBatchExecution
+
+    wrong_prec_cal = performance.HardwareCalibrationProfile(;
+        environment_fingerprint_sha256=cuda_disc_snap.environment_fingerprint_sha256,
+        device_metrics=[
+            performance.DeviceCalibrationMetrics(;
+                device_id="cpu:0",
+                dense_fp64_gflops=30.0,
+                calibrated_workloads=Symbol[:admittance_batch_float64],
+            ),
+            performance.DeviceCalibrationMetrics(;
+                device_id="cuda:0",
+                host_to_device_gb_per_s=24.0,
+                device_to_host_gb_per_s=24.0,
+                kernel_launch_overhead_us=12.0,
+                dense_fp64_gflops=800.0,
+                calibrated_workloads=Symbol[:admittance_batch_float64],
+            ),
+        ],
+    )
+    wrong_prec_auto = performance.select_performance_execution(
+        make_caps(; cuda=true, threads=6),
+        auto_req,
+        large_workload,
+        discrete_gpu_snapshot;
+        discovery=cuda_disc_snap,
+        calibration=wrong_prec_cal,
+    )
+    @test wrong_prec_auto isa performance.PerformanceSelectionDecision
+    @test wrong_prec_auto.preparation.selected_mode == performance.ThreadedBatchExecution
+
+    valid_cuda_cal = performance.HardwareCalibrationProfile(;
+        environment_fingerprint_sha256=cuda_disc_snap.environment_fingerprint_sha256,
+        device_metrics=[
+            performance.DeviceCalibrationMetrics(;
+                device_id="cpu:0",
+                dense_fp64_gflops=30.0,
+                calibrated_workloads=Symbol[:admittance_batch_complex_float64],
+            ),
+            performance.DeviceCalibrationMetrics(;
+                device_id="cuda:0",
+                host_to_device_gb_per_s=24.0,
+                device_to_host_gb_per_s=24.0,
+                kernel_launch_overhead_us=12.0,
+                dense_fp64_gflops=800.0,
+                calibrated_workloads=Symbol[:admittance_batch_complex_float64],
+            ),
+        ],
+    )
+    gpu_decision = performance.select_performance_execution(
+        make_caps(; cuda=true, threads=6),
+        auto_req,
+        large_workload,
+        discrete_gpu_snapshot;
+        discovery=cuda_disc_snap,
+        calibration=valid_cuda_cal,
     )
     @test gpu_decision isa performance.PerformanceSelectionDecision
     @test gpu_decision.preparation.selected_mode == performance.NativeCUDABatchExecution
@@ -435,13 +557,14 @@ end
         julia_threads=8,
         devices=[cpu_dev, qual_gpu0, qual_gpu1],
     )
-    multi_cal = performance.HardwareCalibrationProfile(;
+    multi_cal_single_only = performance.HardwareCalibrationProfile(;
         environment_fingerprint_sha256=multi_snap.environment_fingerprint_sha256,
         device_metrics=[
             performance.DeviceCalibrationMetrics(;
                 device_id="cpu:0",
                 dense_fp64_gflops=40.0,
                 sparse_fp64_gflops=25.0,
+                calibrated_workloads=Symbol[:sparse_admittance_batch_float64],
             ),
             performance.DeviceCalibrationMetrics(;
                 device_id="rocm:0",
@@ -452,6 +575,7 @@ end
                 sparse_fp64_gflops=400.0,
                 measured_crossover_nodes=64,
                 measured_crossover_batch=128,
+                calibrated_workloads=Symbol[:sparse_admittance_batch_float64],
             ),
             performance.DeviceCalibrationMetrics(;
                 device_id="rocm:1",
@@ -462,19 +586,121 @@ end
                 sparse_fp64_gflops=400.0,
                 measured_crossover_nodes=64,
                 measured_crossover_batch=128,
+                calibrated_workloads=Symbol[:sparse_admittance_batch_float64],
             ),
         ],
     )
-    # Without calibration, automatic stays conservatively on CPU
+    # 4a. Without calibration, automatic stays conservatively on CPU
     uncal_dec = performance.select_compute_execution(auto_req, fp64_wl, multi_snap)
     @test uncal_dec.selected_device_ids == ["cpu:0"]
     @test !uncal_dec.used_calibration_profile
 
-    # With valid calibration and low switching density, automatic selects MultiGPUExecution
+    # 4b. With a stale (mismatched fingerprint) profile, automatic stays on CPU
+    stale_multi_cal = performance.HardwareCalibrationProfile(;
+        environment_fingerprint_sha256="f"^64,
+        device_metrics=multi_cal_single_only.device_metrics,
+    )
+    stale_dec = performance.select_compute_execution(auto_req, fp64_wl, multi_snap; calibration=stale_multi_cal)
+    @test stale_dec.selected_device_ids == ["cpu:0"]
+    @test !stale_dec.used_calibration_profile
+
+    # 4c. Precision mismatch (:complex_float64 requested with :float64-only calibration) stays on CPU
+    cplx_wl = performance.ComputeWorkloadProfile(;
+        domain=:harmonic_sweep,
+        node_count=128,
+        batch_count=512,
+        resident_step_count=50,
+        matrix_value_type=:complex_float64,
+        matrix_structure=:sparse,
+        fixed_topology=true,
+        requires_fp64=true,
+    )
+    prec_dec = performance.select_compute_execution(auto_req, cplx_wl, multi_snap; calibration=multi_cal_single_only)
+    @test prec_dec.selected_device_ids == ["cpu:0"]
+
+    # 4d. Fast single GPU paired with an UNMEASURED second GPU restricts selection to the measured GPU only
+    one_measured_cal = performance.HardwareCalibrationProfile(;
+        environment_fingerprint_sha256=multi_snap.environment_fingerprint_sha256,
+        device_metrics=multi_cal_single_only.device_metrics[1:2],
+    )
+    one_measured_dec = performance.select_compute_execution(auto_req, fp64_wl, multi_snap; calibration=one_measured_cal)
+    @test one_measured_dec.selected_mode === performance.GPUResidentExecution
+    @test one_measured_dec.selected_device_ids == ["rocm:0"]
+
+    # 4e. Fast single GPU paired with a SLOW second GPU restricts selection to the winning GPU only
+    # even if a multi-device entry mentions both devices
+    slow_second_cal = performance.HardwareCalibrationProfile(;
+        environment_fingerprint_sha256=multi_snap.environment_fingerprint_sha256,
+        device_metrics=[
+            multi_cal_single_only.device_metrics[1],
+            multi_cal_single_only.device_metrics[2],
+            performance.DeviceCalibrationMetrics(;
+                device_id="rocm:1",
+                host_to_device_gb_per_s=4.0,
+                device_to_host_gb_per_s=4.0,
+                kernel_launch_overhead_us=200.0,
+                dense_fp64_gflops=10.0,
+                sparse_fp64_gflops=5.0,
+                calibrated_workloads=Symbol[:sparse_admittance_batch_float64],
+            ),
+        ],
+        multi_device_metrics=[
+            performance.MultiDeviceCalibrationMetrics(;
+                device_ids=["rocm:0", "rocm:1"],
+                calibrated_workloads=Symbol[:sparse_admittance_batch_float64],
+                coordination_overhead_ms=0.2,
+                measured_end_to_end_speedup_vs_best_single=1.4,
+            ),
+        ],
+    )
+    slow_second_dec = performance.select_compute_execution(auto_req, fp64_wl, multi_snap; calibration=slow_second_cal)
+    @test slow_second_dec.selected_mode === performance.GPUResidentExecution
+    @test slow_second_dec.selected_device_ids == ["rocm:0"]
+
+    # 4f. Two individually fast GPUs WITHOUT multi-device combination evidence restrict to single best GPU
+    no_combo_dec = performance.select_compute_execution(auto_req, fp64_wl, multi_snap; calibration=multi_cal_single_only)
+    @test no_combo_dec.selected_mode === performance.GPUResidentExecution
+    @test no_combo_dec.selected_device_ids == ["rocm:0"]
+
+    # 4g. With valid single-device AND multi-device end-to-end calibration (including coordination),
+    # automatic selects MultiGPUExecution across the exact calibrated device set
+    multi_cal = performance.HardwareCalibrationProfile(;
+        environment_fingerprint_sha256=multi_snap.environment_fingerprint_sha256,
+        device_metrics=multi_cal_single_only.device_metrics,
+        multi_device_metrics=[
+            performance.MultiDeviceCalibrationMetrics(;
+                device_ids=["rocm:0", "rocm:1"],
+                calibrated_workloads=Symbol[:sparse_admittance_batch_float64],
+                coordination_overhead_ms=0.25,
+                measured_end_to_end_speedup_vs_best_single=1.75,
+            ),
+        ],
+    )
     cal_dec = performance.select_compute_execution(auto_req, fp64_wl, multi_snap; calibration=multi_cal)
     @test cal_dec.selected_mode === performance.MultiGPUExecution
     @test cal_dec.selected_device_ids == ["rocm:0", "rocm:1"]
     @test cal_dec.used_calibration_profile
+
+    # Multi-device calibration persists cleanly across TOML round-trip
+    mktempdir() do dir
+        p = joinpath(dir, "multi_cal.toml")
+        performance.save_hardware_calibration_profile(p, multi_cal)
+        reloaded = performance.load_hardware_calibration_profile(p, multi_snap)
+        @test reloaded !== nothing
+        @test length(reloaded.multi_device_metrics) == 1
+        @test reloaded.multi_device_metrics[1].device_ids == ["rocm:0", "rocm:1"]
+    end
+
+    # 4h. Explicit device request remains preserved subject to eligibility checks even without calibration
+    explicit_gpu_req = performance.ComputeExecutionRequest(
+        performance.ExplicitDeviceExecution;
+        selected_device_id="rocm:1",
+        job_count=512,
+        allow_pre_execution_cpu_fallback=false,
+    )
+    explicit_dec = performance.select_compute_execution(explicit_gpu_req, fp64_wl, multi_snap)
+    @test explicit_dec isa performance.ComputeExecutionDecision
+    @test explicit_dec.selected_device_ids == ["rocm:1"]
 
     # Under extreme switching-event sync pressure on a tiny batch, calibrated e2e stays on CPU
     tiny_switching_wl = performance.ComputeWorkloadProfile(;

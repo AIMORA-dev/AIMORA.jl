@@ -574,12 +574,45 @@ struct DeviceCalibrationMetrics
     end
 end
 
+struct MultiDeviceCalibrationMetrics
+    device_ids::Vector{String}
+    calibrated_workloads::Vector{Symbol}
+    coordination_overhead_ms::Float64
+    measured_end_to_end_speedup_vs_best_single::Float64
+
+    function MultiDeviceCalibrationMetrics(;
+        device_ids::AbstractVector{<:AbstractString},
+        calibrated_workloads::AbstractVector{Symbol}=Symbol[],
+        coordination_overhead_ms::Real=0.0,
+        measured_end_to_end_speedup_vs_best_single::Real=1.0,
+    )
+        ids = String[strip(String(id)) for id in device_ids]
+        length(ids) >= 2 || throw(ArgumentError(
+            "multi-device calibration requires at least two device_ids",
+        ))
+        all(!isempty, ids) || throw(ArgumentError("multi-device calibration device_ids must not be empty"))
+        length(unique(ids)) == length(ids) || throw(ArgumentError(
+            "multi-device calibration contains duplicate device_ids",
+        ))
+        coord = Float64(coordination_overhead_ms)
+        speedup = Float64(measured_end_to_end_speedup_vs_best_single)
+        isfinite(coord) && coord >= 0.0 || throw(ArgumentError(
+            "coordination_overhead_ms must be finite and nonnegative",
+        ))
+        isfinite(speedup) && speedup > 0.0 || throw(ArgumentError(
+            "measured_end_to_end_speedup_vs_best_single must be finite and positive",
+        ))
+        return new(ids, Symbol[w for w in calibrated_workloads], coord, speedup)
+    end
+end
+
 struct HardwareCalibrationProfile
     schema_version::String
     environment_fingerprint_sha256::String
     created_utc::String
     calibration_budget_seconds::Float64
     device_metrics::Vector{DeviceCalibrationMetrics}
+    multi_device_metrics::Vector{MultiDeviceCalibrationMetrics}
 
     function HardwareCalibrationProfile(;
         schema_version::AbstractString=HARDWARE_CALIBRATION_SCHEMA_VERSION,
@@ -587,6 +620,7 @@ struct HardwareCalibrationProfile
         created_utc::AbstractString=Dates.format(Dates.now(Dates.UTC), dateformat"yyyy-mm-ddTHH:MM:SSZ"),
         calibration_budget_seconds::Real=5.0,
         device_metrics::AbstractVector{DeviceCalibrationMetrics}=DeviceCalibrationMetrics[],
+        multi_device_metrics::AbstractVector{MultiDeviceCalibrationMetrics}=MultiDeviceCalibrationMetrics[],
     )
         fp = lowercase(String(environment_fingerprint_sha256))
         occursin(r"^[0-9a-f]{64}$", fp) ||
@@ -597,7 +631,8 @@ struct HardwareCalibrationProfile
         metrics = DeviceCalibrationMetrics[m for m in device_metrics]
         length(unique(getfield.(metrics, :device_id))) == length(metrics) ||
             throw(ArgumentError("calibration profile contains duplicate device_id entries"))
-        return new(String(schema_version), fp, String(created_utc), budget, metrics)
+        multi = MultiDeviceCalibrationMetrics[m for m in multi_device_metrics]
+        return new(String(schema_version), fp, String(created_utc), budget, metrics, multi)
     end
 end
 
@@ -608,7 +643,11 @@ function calibration_profile_valid(
     profile.schema_version == HARDWARE_CALIBRATION_SCHEMA_VERSION || return false
     profile.environment_fingerprint_sha256 == snapshot.environment_fingerprint_sha256 || return false
     known_ids = Set(d.device_id for d in snapshot.devices)
-    return all(m -> m.device_id in known_ids, profile.device_metrics)
+    all(m -> m.device_id in known_ids, profile.device_metrics) || return false
+    return all(
+        combo -> length(combo.device_ids) >= 2 && all(id -> id in known_ids, combo.device_ids),
+        profile.multi_device_metrics,
+    )
 end
 
 function save_hardware_calibration_profile(
@@ -634,6 +673,15 @@ function save_hardware_calibration_profile(
                 "calibrated_workloads" => String[string(w) for w in m.calibrated_workloads],
             )
             for m in profile.device_metrics
+        ],
+        "multi_devices" => [
+            Dict{String,Any}(
+                "device_ids" => copy(m.device_ids),
+                "calibrated_workloads" => String[string(w) for w in m.calibrated_workloads],
+                "coordination_overhead_ms" => m.coordination_overhead_ms,
+                "measured_end_to_end_speedup_vs_best_single" => m.measured_end_to_end_speedup_vs_best_single,
+            )
+            for m in profile.multi_device_metrics
         ],
     )
     tmp = String(path) * ".tmp.$(getpid())"
@@ -675,12 +723,24 @@ function load_hardware_calibration_profile(
             calibrated_workloads=Symbol[Symbol(s) for s in get(row, "calibrated_workloads", String[])],
         ))
     end
+    raw_multi = get(parsed, "multi_devices", Any[])
+    multi_metrics = MultiDeviceCalibrationMetrics[]
+    for row in raw_multi
+        row isa AbstractDict || return nothing
+        push!(multi_metrics, MultiDeviceCalibrationMetrics(;
+            device_ids=String[String(id) for id in get(row, "device_ids", String[])],
+            calibrated_workloads=Symbol[Symbol(s) for s in get(row, "calibrated_workloads", String[])],
+            coordination_overhead_ms=Float64(get(row, "coordination_overhead_ms", 0.0)),
+            measured_end_to_end_speedup_vs_best_single=Float64(get(row, "measured_end_to_end_speedup_vs_best_single", 1.0)),
+        ))
+    end
     profile = HardwareCalibrationProfile(;
         schema_version=HARDWARE_CALIBRATION_SCHEMA_VERSION,
         environment_fingerprint_sha256=fp,
         created_utc=String(get(parsed, "created_utc", "")),
         calibration_budget_seconds=Float64(get(parsed, "calibration_budget_seconds", 5.0)),
         device_metrics=metrics,
+        multi_device_metrics=multi_metrics,
     )
     return calibration_profile_valid(profile, snapshot) ? profile : nothing
 end
@@ -886,30 +946,53 @@ function _find_device_metrics(
     return idx === nothing ? nothing : calibration.device_metrics[idx]
 end
 
+function _workload_calibration_key(
+    matrix_structure::Symbol,
+    matrix_value_type::Symbol,
+)::Symbol
+    if matrix_structure === :sparse
+        return matrix_value_type === :complex_float64 ?
+            :sparse_admittance_batch_complex_float64 :
+            :sparse_admittance_batch_float64
+    end
+    return matrix_value_type === :complex_float64 ?
+        :admittance_batch_complex_float64 :
+        :admittance_batch_float64
+end
+
 function _estimate_device_e2e_ms(
     dev::ComputeDeviceDescriptor,
     workload::ComputeWorkloadProfile,
     metrics::Union{Nothing,DeviceCalibrationMetrics},
 )::Union{Nothing,Float64}
     metrics === nothing && return nothing
+    required_key = _workload_calibration_key(
+        workload.matrix_structure,
+        workload.matrix_value_type,
+    )
+    (required_key in metrics.calibrated_workloads) || return nothing
     elem_bytes = workload.matrix_value_type === :complex_float64 ? 16 : 8
     flop_mult = workload.matrix_value_type === :complex_float64 ? 4.0 : 1.0
     solve_flops = flop_mult * 2.0 * workload.node_count * workload.node_count *
         workload.batch_count * workload.resident_step_count
-    gflops = workload.matrix_structure === :sparse && metrics.sparse_fp64_gflops > 0.0 ?
+    gflops = workload.matrix_structure === :sparse ?
         metrics.sparse_fp64_gflops : metrics.dense_fp64_gflops
     gflops > 0.0 || return nothing
     solve_ms = (solve_flops / (gflops * 1.0e9)) * 1.0e3
     if dev.backend_kind === CPUBackend
         return solve_ms
     end
+    if !dev.unified_memory &&
+       (metrics.host_to_device_gb_per_s <= 0.0 || metrics.device_to_host_gb_per_s <= 0.0)
+        return nothing
+    end
     transfer_bytes = Float64(elem_bytes * workload.node_count * workload.batch_count)
     # Switching-event density increases host-device synchronization frequency.
     sync_trips = 1.0 + workload.switching_event_density * workload.resident_step_count
-    h2d_ms = dev.unified_memory ? 0.0 : (metrics.host_to_device_gb_per_s > 0.0 ?
-        (sync_trips * transfer_bytes / (metrics.host_to_device_gb_per_s * 1.0e9)) * 1.0e3 : 0.0)
-    d2h_ms = dev.unified_memory ? 0.0 : (metrics.device_to_host_gb_per_s > 0.0 ?
-        (sync_trips * transfer_bytes / (metrics.device_to_host_gb_per_s * 1.0e9)) * 1.0e3 : 0.0)
+    h2d_ms = dev.unified_memory ? 0.0 :
+        (sync_trips * transfer_bytes / (metrics.host_to_device_gb_per_s * 1.0e9)) * 1.0e3
+    d2h_ms = dev.unified_memory ? 0.0 :
+        (sync_trips * transfer_bytes / (metrics.device_to_host_gb_per_s * 1.0e9)) * 1.0e3
     launch_ms = (metrics.kernel_launch_overhead_us * workload.resident_step_count) * 1.0e-3
     return solve_ms + h2d_ms + d2h_ms + launch_ms
 end
@@ -1128,37 +1211,62 @@ function select_compute_execution(
     end
 
     if request.mode === AutomaticExecution
-        # Only dispatch automatically to an accelerator when it is admitted AND either
-        # calibrated end-to-end faster than CPU or high-residency multi-step batching applies.
-        if !isempty(accel_evals)
-            sort!(accel_evals; by=e -> e.estimated_end_to_end_ms === nothing ? Inf : e.estimated_end_to_end_ms)
-            best = first(accel_evals)
-            calibrated_win = valid_cal !== nothing &&
-                best.estimated_end_to_end_ms !== nothing &&
-                cpu_ms !== nothing &&
-                best.estimated_end_to_end_ms < cpu_ms
-            if calibrated_win
-                if length(accel_evals) >= 2 && request.job_count >= 2 * length(accel_evals) &&
-                   workload.switching_event_density <= 0.1
-                    ids = [e.device_id for e in accel_evals]
+        # Automatic offload strictly requires valid, fresh end-to-end calibration
+        # covering the exact workload, structure, precision, backend, and selected
+        # device set (including transfers and multi-device coordination).
+        if valid_cal !== nothing && cpu_ms !== nothing && !isempty(accel_evals)
+            winning_accels = filter(
+                e -> e.estimated_end_to_end_ms !== nothing && e.estimated_end_to_end_ms < cpu_ms,
+                accel_evals,
+            )
+            if !isempty(winning_accels)
+                sort!(winning_accels; by=e -> e.estimated_end_to_end_ms::Float64)
+                best = first(winning_accels)
+                best_ms = best.estimated_end_to_end_ms::Float64
+                winning_ids = Set(e.device_id for e in winning_accels)
+                required_key = _workload_calibration_key(
+                    workload.matrix_structure,
+                    workload.matrix_value_type,
+                )
+                best_combo = nothing
+                best_combo_ms = best_ms
+                if workload.switching_event_density <= 0.1
+                    for combo in valid_cal.multi_device_metrics
+                        (required_key in combo.calibrated_workloads) || continue
+                        length(combo.device_ids) >= 2 || continue
+                        request.job_count >= 2 * length(combo.device_ids) || continue
+                        all(id -> id in winning_ids, combo.device_ids) || continue
+                        combo.measured_end_to_end_speedup_vs_best_single > 1.0 || continue
+                        est_combo_ms = best_ms / combo.measured_end_to_end_speedup_vs_best_single +
+                            combo.coordination_overhead_ms
+                        if est_combo_ms < best_combo_ms && est_combo_ms < cpu_ms
+                            best_combo = combo
+                            best_combo_ms = est_combo_ms
+                        end
+                    end
+                end
+                if best_combo !== nothing
+                    ids = copy(best_combo.device_ids)
                     return ComputeExecutionDecision(
                         request, MultiGPUExecution, ids, workload, discovery, evaluations,
                         unsupported, true, nothing,
-                        "Calibrated end-to-end cost favors multi-GPU execution across $(length(ids)) qualified devices ($(round(best.estimated_end_to_end_ms; digits=3)) ms < CPU $(round(cpu_ms; digits=3)) ms).",
+                        "Calibrated multi-device end-to-end cost favors $(join(ids, ", ")) ($(round(best_combo_ms; digits=3)) ms < single $(round(best_ms; digits=3)) ms < CPU $(round(cpu_ms; digits=3)) ms).",
                     )
                 end
                 sel_mode = best.backend_kind === CUDABackend ? NativeCUDABatchExecution : GPUResidentExecution
                 return ComputeExecutionDecision(
                     request, sel_mode, [best.device_id], workload, discovery, evaluations,
                     unsupported, true, nothing,
-                    "Calibrated end-to-end cost favors $(best.device_id) ($(round(best.estimated_end_to_end_ms; digits=3)) ms < CPU $(round(cpu_ms; digits=3)) ms).",
+                    "Calibrated single-device end-to-end cost favors $(best.device_id) ($(round(best_ms; digits=3)) ms < CPU $(round(cpu_ms; digits=3)) ms).",
                 )
             end
         end
         cpu_mode = _cpu_fallback_mode()
         cpu_reason = valid_cal === nothing ?
             "Selected qualified CPU execution ($(cpu_mode)); no valid hardware calibration profile is loaded to prove end-to-end accelerator advantage." :
-            "Selected qualified CPU execution ($(cpu_mode)); calibrated end-to-end cost did not favor accelerator offload."
+            cpu_ms === nothing ?
+            "Selected qualified CPU execution ($(cpu_mode)); calibration profile does not contain matched baseline measurements for $(_workload_calibration_key(workload.matrix_structure, workload.matrix_value_type))." :
+            "Selected qualified CPU execution ($(cpu_mode)); calibrated end-to-end cost did not prove an accelerator advantage for this workload and precision."
         return ComputeExecutionDecision(
             request, cpu_mode, [cpu_id], workload, discovery, evaluations,
             unsupported, valid_cal !== nothing, nothing, cpu_reason,
