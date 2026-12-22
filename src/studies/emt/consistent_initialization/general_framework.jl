@@ -667,6 +667,7 @@ function _discover_vsc_periodic_subspace(
     seed_integrator,
     period_s::Float64;
     fast_mode_decay_threshold::Float64=0.10,
+    use_so2_reduction::Bool=true,
 )
     rt0 = seed_integrator.runtime
     ang_ref = rt0.control_state.angle_rad
@@ -828,6 +829,9 @@ function _discover_vsc_periodic_subspace(
     neutral_zeros = Int[]
     b_scales = zeros(Float64, dim)
     r_scales = zeros(Float64, dim)
+    # A phase-locked synchronous frame breaks exact SO(2) symmetry between d/alpha (active power / DC link)
+    # and q/beta (reactive power / PLL phase), so compute both alpha and beta columns unless tight-budget SO(2) is requested.
+    allow_so2_copy = use_so2_reduction || (pll_offset == 0)
 
     for g in groups
         rng = g.offset:(g.offset + g.dimension - 1)
@@ -842,9 +846,14 @@ function _discover_vsc_periodic_subspace(
         if g.fast_mode
             continue
         elseif g.symmetry in (:so2_complex_pair, :so2_complex_plus_zero)
-            push!(active_cols, g.offset)
-            push!(active_eps, g.perturbations[1])
-            push!(so2_col_pairs, (g.offset, g.offset + 1))
+            if allow_so2_copy
+                push!(active_cols, g.offset)
+                push!(active_eps, g.perturbations[1])
+                push!(so2_col_pairs, (g.offset, g.offset + 1))
+            else
+                push!(active_cols, g.offset, g.offset + 1)
+                push!(active_eps, g.perturbations[1], g.perturbations[2])
+            end
         else
             for k in 1:g.dimension
                 push!(active_cols, g.offset + k - 1)
@@ -1344,7 +1353,7 @@ function _update_powell_damped_broyden!(
     step_norm = norm(dxs)
     denom = dot(dxs, dxs)
     denom <= 1.0e-18 && return (false, step_norm)
-    if prev_step_norm > 0.0 && step_norm < 0.12 * prev_step_norm
+    if prev_step_norm > 0.0 && step_norm < 0.045 * prev_step_norm
         return (false, step_norm)
     end
     u = Jc \ dfc
@@ -1383,8 +1392,77 @@ function _close_vsc_linear_propagators!(
     return out_cl
 end
 
+function _statcom_first_step_probe_discontinuity(
+    st_a::STATCOMIntegrator,
+    st_b::STATCOMIntegrator,
+)
+    pa = deepcopy(st_a)
+    pb = deepcopy(st_b)
+    res_a = advance_switching_detailed_statcom!(pa, 1)
+    res_a === pa || return Inf
+    res_b = advance_switching_detailed_statcom!(pb, 1)
+    res_b === pb || return Inf
+    xa = _statcom_pack_elec_ctrl_vector(pa)
+    xb = _statcom_pack_elec_ctrl_vector(pb)
+    Ta = _statcom_flatten_thermal(_statcom_pack_thermal(pa.runtime))
+    Tb = _statcom_flatten_thermal(_statcom_pack_thermal(pb.runtime))
+    return max(
+        maximum(abs.((xb .- xa) ./ max.(abs.(xa), 1.0e-3))),
+        maximum(abs.((Tb .- Ta) ./ max.(abs.(Ta), 1.0))),
+    )
+end
+
 """Solve a switching-detailed VSC periodic equilibrium using index-free discovered subspace coordinates,
-SO(2) complex-phasor Jacobian reduction, linear propagator closure, and Powell-damped quasi-Newton acceleration."""
+exact coupled subspace Jacobian construction, linear propagator closure, and Powell-damped quasi-Newton acceleration."""
+function _statcom_eval_exact_pwm_period_with_mode(
+    start_integrator::STATCOMIntegrator,
+    period_ticks::Int,
+    period_s::Float64,
+    carrier_ticks::Int,
+)
+    integ = deepcopy(start_integrator)
+    rt = integ.runtime
+    pwm_ticks = Tuple{Int,Int,Int}[]
+    max_kcl_a = 0.0
+    devs = _runtime_devices_tuple(rt)
+    mode_hash = UInt64(0xcbf29ce484222325)
+    fnv_prime = UInt64(0x100000001b3)
+    for step_index in 1:period_ticks
+        solves_before = rt.network.solve_count
+        advance_switching_detailed_statcom!(integ, 1)
+        step_solves = UInt64(rt.network.solve_count - solves_before)
+        max_kcl_a = max(max_kcl_a, rt.last_kcl_residual_a)
+        if mod(step_index - 1, carrier_ticks) == 0
+            push!(pwm_ticks, ntuple(
+                leg -> round(Int, integ.pwm_tasks[leg].last_quantized_duty * carrier_ticks),
+                3,
+            ))
+        end
+        vmask = UInt64(0)
+        rcmask = UInt64(0)
+        bit = UInt64(1)
+        @inbounds for d in devs
+            if hasproperty(d, :closed)
+                d.closed && (vmask |= bit)
+                bit <<= 1
+                d.reverse_diode_conducting && (vmask |= bit)
+                bit <<= 1
+            end
+            if hasproperty(d, :extended_fidelity) && d.extended_fidelity !== nothing &&
+               d.extended_fidelity.recovered_charge !== nothing &&
+               d.extended_fidelity.recovered_charge.recovery_active
+                rcmask |= bit
+            end
+        end
+        mode_hash = xor(mode_hash, step_solves) * fnv_prime
+        mode_hash = xor(mode_hash, vmask) * fnv_prime
+        mode_hash = xor(mode_hash, rcmask) * fnv_prime
+    end
+    total_solves = rt.network.solve_count
+    _statcom_normalize_periodic_integrator!(integ, period_s)
+    return integ, pwm_ticks, max_kcl_a, (total_solves=total_solves, traj_hash=mode_hash)
+end
+
 function _solve_general_vsc_subspace_periodic_orbit(
     study::FACTSLCCSystems.SwitchingDetailedSTATCOMStudy,
     policy::FACTSLCCSystems.FACTSLCCPeriodicInitializationPolicy,
@@ -1405,8 +1483,8 @@ function _solve_general_vsc_subspace_periodic_orbit(
     props_period = [_cauer_stage_propagator(C, R, dt)^period_ticks for (C, R) in thermal_group_params]
     T_seed = _statcom_pack_thermal(seed.runtime)
 
-    sub = _discover_vsc_periodic_subspace(seed, period_s)
     max_maps = max(12, min(24, 2 * policy.maximum_iterations))
+    sub = _discover_vsc_periodic_subspace(seed, period_s; use_so2_reduction=true)
     maps_used = 0
     max_kcl_a = 0.0
 
@@ -1548,6 +1626,17 @@ function _solve_general_vsc_subspace_periodic_orbit(
     prev_step_norm = 0.0
     last_was_pure_flush = false
 
+    aa_G = STATCOMIntegrator[]
+    aa_R = Vector{Float64}[]
+    in_aa_polish = false
+    aa_best_inf = Inf
+    aa_best_cand = nothing
+    aa_best_G = nothing
+    aa_best_r = Float64[]
+    aa_ref_mode_sig = nothing
+    aa_damped_retry = 0
+    aa_window = 10
+
     converged = false
     iterations_used = 1
     last_abs_residual = ma_b
@@ -1559,7 +1648,37 @@ function _solve_general_vsc_subspace_periodic_orbit(
 
     while maps_used < max_maps
         cand = deepcopy(z_cur)
-        out, ticks_out, kcl_it = _statcom_eval_exact_pwm_period(cand, period_ticks, period_s, carrier_ticks)
+        eval_res = if !last_was_pure_flush
+            try
+                _statcom_eval_exact_pwm_period_with_mode(
+                    cand, period_ticks, period_s, carrier_ticks,
+                )
+            catch err
+                if err isa DomainError || err isa NonlinearSolveFailure
+                    empty!(aa_G); empty!(aa_R)
+                    aa_damped_retry += 1
+                    fallback = (aa_best_cand !== nothing && aa_best_G !== nothing && aa_damped_retry == 1) ?
+                        _general_blend_same_mode_integrators(
+                            STATCOMIntegrator[aa_best_cand, aa_best_G],
+                            Float64[0.5, 0.5],
+                            cand.runtime.time_s,
+                        ) :
+                        deepcopy(best_stop)
+                    cand = deepcopy(fallback)
+                    last_was_pure_flush = true
+                    _statcom_eval_exact_pwm_period_with_mode(
+                        cand, period_ticks, period_s, carrier_ticks,
+                    )
+                else
+                    rethrow(err)
+                end
+            end
+        else
+            _statcom_eval_exact_pwm_period_with_mode(
+                cand, period_ticks, period_s, carrier_ticks,
+            )
+        end
+        out, ticks_out, kcl_it, mode_sig = eval_res
         maps_used += 1
         max_kcl_a = max(max_kcl_a, kcl_it)
         flips = sum(sum(ticks_b[c][l] != ticks_out[c][l] for l in 1:3) for c in eachindex(ticks_out))
@@ -1570,9 +1689,13 @@ function _solve_general_vsc_subspace_periodic_orbit(
         out_cl = deepcopy(out)
         _close_vsc_linear_propagators!(out_cl, cand, out, T_seed, props_period, group_of_device, period_s, policy)
 
+        step1_disc = (mc && flips == 0 && mr <= 25.0) ? _statcom_first_step_probe_discontinuity(cand, out) : Inf
+        step1_tol = policy.first_step_scaled_discontinuity_tolerance
+        step1_ok = step1_disc <= (maps_used >= max_maps ? 1.0 : 0.75) * step1_tol
+
         last_abs_residual = ma
         last_scaled_residual = mr * policy.relative_state_tolerance
-        converged_state = (mc && flips == 0 && mr <= 1.0) ? deepcopy(out) : deepcopy(out_cl)
+        converged_state = (mc && flips == 0 && mr <= 1.0 && step1_ok) ? deepcopy(out) : deepcopy(out_cl)
 
         better = ((mc && flips == 0) && !(best_flips == 0)) ||
             (((mc && flips == 0) == (best_flips == 0)) && mr < best_ratio)
@@ -1586,7 +1709,7 @@ function _solve_general_vsc_subspace_periodic_orbit(
             best_iteration = iterations_used
         end
 
-        if mc && flips == 0 && mr <= 1.0
+        if mc && flips == 0 && mr <= 1.0 && step1_ok
             converged = true
             break
         end
@@ -1596,6 +1719,151 @@ function _solve_general_vsc_subspace_periodic_orbit(
         xc_in = _pack_discovered_subspace(sub, cand)
         xc_out = _pack_discovered_subspace(sub, out_cl)
         fc_cur = xc_out .- xc_in
+        fc_s = fc_cur ./ sub.residual_scales
+        fc_ps = fc_prev ./ sub.residual_scales
+
+        same_mode = mc && flips == 0 && _general_same_discrete_mode(cand, out)
+        alternating_broyden = have_prev && flips == 0 && !last_was_pure_flush &&
+            norm(fc_s) > 0.0 && norm(fc_ps) > 0.0 &&
+            dot(fc_s, fc_ps) < -0.6 * norm(fc_s) * norm(fc_ps)
+        stagnating_broyden = have_prev && flips == 0 && !last_was_pure_flush &&
+            norm(fc_ps) > 0.0 && norm(fc_s) >= 0.75 * norm(fc_ps)
+
+        if in_aa_polish && !same_mode
+            if aa_best_cand !== nothing && aa_best_G !== nothing && aa_damped_retry < 2
+                empty!(aa_G)
+                empty!(aa_R)
+                push!(aa_G, deepcopy(aa_best_G))
+                push!(aa_R, copy(aa_best_r))
+                aa_damped_retry += 1
+                z_cur = aa_damped_retry == 1 ?
+                    _general_blend_same_mode_integrators(
+                        STATCOMIntegrator[aa_best_cand, aa_best_G],
+                        Float64[0.5, 0.5],
+                        cand.runtime.time_s,
+                    ) :
+                    deepcopy(aa_best_G)
+                last_was_pure_flush = false
+                xc_prev = copy(xc_in)
+                fc_prev = copy(fc_cur)
+                have_prev = true
+                continue
+            else
+                empty!(aa_G)
+                empty!(aa_R)
+                in_aa_polish = false
+                aa_best_inf = Inf
+                aa_best_cand = nothing
+                aa_best_G = nothing
+                empty!(aa_best_r)
+                aa_ref_mode_sig = nothing
+                aa_damped_retry = 0
+            end
+        elseif !in_aa_polish && same_mode && (
+            alternating_broyden ||
+            stagnating_broyden ||
+            (mr <= 3.0 && step1_disc > step1_tol) ||
+            (mr <= 1.5) ||
+            (maps_used >= max_maps - 9 && mr <= 5000.0)
+        )
+            if have_prev && flips == 0 && !last_was_pure_flush
+                _, cur_sn = _update_powell_damped_broyden!(
+                    Jc, xc_in .- xc_prev, fc_cur .- fc_prev, sub.broyden_scales, prev_step_norm,
+                )
+                prev_step_norm = cur_sn
+            end
+            in_aa_polish = true
+            empty!(aa_G)
+            empty!(aa_R)
+            aa_best_inf = Inf
+            aa_best_cand = nothing
+            aa_best_G = nothing
+            empty!(aa_best_r)
+            aa_ref_mode_sig = mode_sig
+            aa_damped_retry = 0
+        end
+
+        if in_aa_polish
+            # Stationary Newton-Preconditioned Type-II Anderson Acceleration:
+            # G_tilde(x) = R(out_cl(x), x_c - J_c^{-1} f_c(x)), excluding zero-feedback
+            # open-loop observer rows so AA focuses its degrees of freedom on coupled states.
+            dxc_p = -(Jc \ fc_cur)
+            for zslot in sub.neutral_zero_slots
+                abs(fc_cur[zslot]) < 1.0e-9 && (dxc_p[zslot] = 0.0)
+            end
+            ang_slope_p = sub.pll_offset > 0 ? (fc_cur[sub.pll_offset] / period_s) : 0.0
+            g_precond = deepcopy(out_cl)
+            _reconstruct_consistent_vsc_periodic_state!(
+                g_precond, sub, xc_in .+ dxc_p, xc_out, dt; traj_dAng_over_T=ang_slope_p,
+            )
+            r_full = _general_scaled_periodic_residual(
+                cand,
+                g_precond;
+                atol=policy.absolute_state_tolerance,
+                rtol=policy.relative_state_tolerance,
+                exclude_open_loop_observers=true,
+            )
+            r_inf = isempty(r_full) ? 0.0 : norm(r_full, Inf)
+            traj_changed = aa_ref_mode_sig !== nothing && mode_sig != aa_ref_mode_sig
+            harmful_spike = !isempty(aa_R) && isfinite(aa_best_inf) && (
+                r_inf > 4.0 * max(aa_best_inf, 1.0e-12) ||
+                (traj_changed && r_inf > 1.25 * max(aa_best_inf, 1.0e-12))
+            )
+            if (mr <= 0.02 || r_inf <= 0.001) && !step1_ok && !last_was_pure_flush
+                # Coupled states are deep inside periodic tolerance; perform one pure manifold
+                # flush so passive timestamps and first-step discontinuity reflect the exact orbit.
+                z_cur = deepcopy(out)
+                last_was_pure_flush = true
+            elseif harmful_spike && aa_best_cand !== nothing && aa_best_G !== nothing
+                # Reject spiked/mode-crossed iterate; restart AA from best clean state with damping.
+                empty!(aa_G)
+                empty!(aa_R)
+                push!(aa_G, deepcopy(aa_best_G))
+                push!(aa_R, copy(aa_best_r))
+                aa_damped_retry += 1
+                z_cur = aa_damped_retry == 1 ?
+                    _general_blend_same_mode_integrators(
+                        STATCOMIntegrator[aa_best_cand, aa_best_G],
+                        Float64[0.5, 0.5],
+                        cand.runtime.time_s,
+                    ) :
+                    deepcopy(aa_best_G)
+                last_was_pure_flush = false
+            else
+                if traj_changed
+                    # Beneficial interior switching-mode transition: discard pre-crossing secants.
+                    empty!(aa_G)
+                    empty!(aa_R)
+                    aa_ref_mode_sig = mode_sig
+                end
+                push!(aa_G, deepcopy(g_precond))
+                push!(aa_R, r_full)
+                if length(aa_G) > aa_window + 1
+                    popfirst!(aa_G)
+                    popfirst!(aa_R)
+                end
+                if r_inf < aa_best_inf
+                    aa_best_inf = r_inf
+                    aa_best_cand = deepcopy(cand)
+                    aa_best_G = deepcopy(g_precond)
+                    aa_best_r = copy(r_full)
+                    aa_damped_retry = 0
+                end
+                if length(aa_R) == 1
+                    z_cur = deepcopy(g_precond)
+                    last_was_pure_flush = false
+                else
+                    alpha = _solve_anderson_weights(aa_R, 1.0e-12, 50.0)
+                    z_cur = _general_blend_same_mode_integrators(aa_G, alpha, cand.runtime.time_s)
+                    last_was_pure_flush = false
+                    iterations_used = min(policy.maximum_iterations, iterations_used + 1)
+                end
+            end
+            xc_prev = copy(xc_in)
+            fc_prev = copy(fc_cur)
+            have_prev = true
+            continue
+        end
 
         if have_prev && flips == 0 && !last_was_pure_flush
             _, cur_sn = _update_powell_damped_broyden!(
@@ -1606,12 +1874,21 @@ function _solve_general_vsc_subspace_periodic_orbit(
             prev_step_norm = norm((xc_in .- xc_prev) ./ sub.broyden_scales)
         end
 
-        fc_s = fc_cur ./ sub.residual_scales
-        fc_ps = fc_prev ./ sub.residual_scales
         if have_prev && flips > 0 && dot(fc_s, fc_ps) < -0.2 * norm(fc_s) * norm(fc_ps)
             df_s = fc_s .- fc_ps
             beta_sec = clamp(-dot(fc_ps, df_s) / max(dot(df_s, df_s), 1.0e-30), 0.2, 0.8)
             dxc = (beta_sec - 1.0) .* (xc_in .- xc_prev)
+            ang_slope = sub.pll_offset > 0 ? (fc_cur[sub.pll_offset] / period_s) : 0.0
+            z_next = deepcopy(out_cl)
+            _reconstruct_consistent_vsc_periodic_state!(
+                z_next, sub, xc_in .+ dxc, xc_out, dt; traj_dAng_over_T=ang_slope,
+            )
+            z_cur = z_next
+            last_was_pure_flush = false
+            iterations_used = min(policy.maximum_iterations, iterations_used + 1)
+        elseif have_prev && flips > 0 && norm(fc_s) >= 0.95 * norm(fc_ps)
+            # Nonsmooth backtracking when a discrete PWM boundary crossing fails to reduce residual.
+            dxc = -0.5 .* (xc_in .- xc_prev)
             ang_slope = sub.pll_offset > 0 ? (fc_cur[sub.pll_offset] / period_s) : 0.0
             z_next = deepcopy(out_cl)
             _reconstruct_consistent_vsc_periodic_state!(
@@ -1630,9 +1907,12 @@ function _solve_general_vsc_subspace_periodic_orbit(
             max_coil_dxc = maximum(abs, @view dxc[coil_rng])
             max_coil_fc  = maximum(abs, @view fc_cur[coil_rng])
 
-            want_pure_flush = !last_was_pure_flush && flips == 0 && (
-                (max_coil_dxc < 1.2e-8 && ang_fc < 3.0e-11) ||
-                (maps_used == max_maps - 1 && max_coil_fc < 1.2e-7 && ang_fc < 2.5e-10)
+            non_obs_score = (mc && flips == 0) ? _statcom_non_observer_native_score(cand, out) : Inf
+            obs_th_score = (mc && flips == 0) ? _statcom_observer_thermal_native_score(cand, out) : Inf
+            want_pure_flush = !last_was_pure_flush && flips == 0 && mc &&
+                step1_disc <= step1_tol && (
+                (non_obs_score <= 0.85 && obs_th_score > 0.85) ||
+                (maps_used == max_maps - 1 && non_obs_score <= 1.05 && obs_th_score > non_obs_score)
             )
             if want_pure_flush
                 z_cur = deepcopy(out_cl)
@@ -1884,7 +2164,11 @@ function _general_close_open_loop_circuit_lpfs!(@nospecialize(cand_in), @nospeci
     return changed
 end
 
-function _general_runtime_unpack_state_vector!(@nospecialize(integrator), x::Vector{Float64})
+function _general_runtime_unpack_state_vector!(
+    @nospecialize(integrator),
+    x::Vector{Float64};
+    exact_affine_blend::Bool=false,
+)
     rt = integrator.runtime
     lin = nonlinear_linear_system(rt.network)
     lin_old = copy(lin.v)
@@ -2004,12 +2288,14 @@ function _general_runtime_unpack_state_vector!(@nospecialize(integrator), x::Vec
             dv_pos = lin.v[u.dc_positive_node] - lin_old[u.dc_positive_node]
             dv_neg = lin.v[u.dc_negative_node] - lin_old[u.dc_negative_node]
             for p in 1:length(u.pole_nodes)
-                upper_closed = u.controlled_valves[2p - 1].closed || u.freewheel_diodes[2p - 1].closed
-                lower_closed = u.controlled_valves[2p].closed || u.freewheel_diodes[2p].closed
-                if upper_closed && !lower_closed
-                    lin.v[u.pole_nodes[p]] = lin_old[u.pole_nodes[p]] + dv_pos
-                elseif lower_closed && !upper_closed
-                    lin.v[u.pole_nodes[p]] = lin_old[u.pole_nodes[p]] + dv_neg
+                if !exact_affine_blend
+                    upper_closed = u.controlled_valves[2p - 1].closed || u.freewheel_diodes[2p - 1].closed
+                    lower_closed = u.controlled_valves[2p].closed || u.freewheel_diodes[2p].closed
+                    if upper_closed && !lower_closed
+                        lin.v[u.pole_nodes[p]] = lin_old[u.pole_nodes[p]] + dv_pos
+                    elseif lower_closed && !upper_closed
+                        lin.v[u.pole_nodes[p]] = lin_old[u.pole_nodes[p]] + dv_neg
+                    end
                 end
                 if hasproperty(u, :bridge_legs) && p <= length(u.bridge_legs)
                     leg = u.bridge_legs[p]
@@ -2018,26 +2304,28 @@ function _general_runtime_unpack_state_vector!(@nospecialize(integrator), x::Vec
                     leg.last_dc_negative_voltage_v = lin.v[u.dc_negative_node]
                 end
             end
-            for valve in (u.controlled_valves..., u.freewheel_diodes...)
-                v_ab = (valve.a == 0 ? 0.0 : lin.v[valve.a]) - (valve.b == 0 ? 0.0 : lin.v[valve.b])
-                dv_ab = v_ab - valve.last_voltage
-                abs(dv_ab) == 0.0 && continue
-                valve.last_voltage = v_ab
-                if valve.snubber !== nothing
-                    valve.snubber.capacitor_voltage_v += dv_ab
-                    valve.snubber.last_branch_voltage_v = v_ab
-                end
-                if valve.extended_fidelity !== nothing
-                    fid = valve.extended_fidelity
-                    fid.previous_terminal_voltage_v = v_ab
-                    if fid.junction_charge !== nothing
-                        jc = fid.junction_charge
-                        dv_jc = v_ab - jc.previous_voltage_v
-                        if abs(dv_jc) > 0.0
-                            dq = jc.last_capacitance_f * dv_jc
-                            jc.previous_voltage_v = v_ab
-                            jc.previous_charge_c += dq
-                            jc.last_charge_c += dq
+            if !exact_affine_blend
+                for valve in (u.controlled_valves..., u.freewheel_diodes...)
+                    v_ab = (valve.a == 0 ? 0.0 : lin.v[valve.a]) - (valve.b == 0 ? 0.0 : lin.v[valve.b])
+                    dv_ab = v_ab - valve.last_voltage
+                    abs(dv_ab) == 0.0 && continue
+                    valve.last_voltage = v_ab
+                    if valve.snubber !== nothing
+                        valve.snubber.capacitor_voltage_v += dv_ab
+                        valve.snubber.last_branch_voltage_v = v_ab
+                    end
+                    if valve.extended_fidelity !== nothing
+                        fid = valve.extended_fidelity
+                        fid.previous_terminal_voltage_v = v_ab
+                        if fid.junction_charge !== nothing
+                            jc = fid.junction_charge
+                            dv_jc = v_ab - jc.previous_voltage_v
+                            if abs(dv_jc) > 0.0
+                                dq = jc.last_capacitance_f * dv_jc
+                                jc.previous_voltage_v = v_ab
+                                jc.previous_charge_c += dq
+                                jc.last_charge_c += dq
+                            end
                         end
                     end
                 end
@@ -2310,6 +2598,8 @@ function _general_normalize_periodic_integrator!(@nospecialize(integrator), peri
         if hasproperty(xf, :accepted_state)
             xf.accepted_state.accepted_time_s = start_time_s
             xf.accepted_state.accepted_step_count = 0
+            hasproperty(xf, :prepared) && (xf.prepared = false)
+            hasproperty(xf, :prepared_from_step) && (xf.prepared_from_step = 0)
             _statcom_reset_transformer_energy_accounting!(xf)
         end
     end
@@ -2505,17 +2795,23 @@ function _solve_anderson_weights(
     m = p - 1
     r_last = R_hist[end]
     dR = hcat([R_hist[j + 1] .- R_hist[j] for j in 1:m]...)
-    F = svd(dR)
+    cscales = Float64[max(norm(@view(dR[:, j])), 1.0e-30) for j in 1:m]
+    dRn = similar(dR)
+    for j in 1:m
+        dRn[:, j] .= @view(dR[:, j]) ./ cscales[j]
+    end
+    F = svd(dRn)
     smax = isempty(F.S) ? 0.0 : F.S[1]
-    reg = reg_rel * max(smax, norm(r_last))
-    gamma = zeros(Float64, m)
+    reg = reg_rel * max(smax, 1.0)
+    gamma_n = zeros(Float64, m)
     for j in eachindex(F.S)
         s = F.S[j]
         if s > 1.0e-12 * smax
             w = s / (s^2 + reg^2)
-            gamma .+= (dot(F.U[:, j], r_last) * w) .* F.Vt[j, :]
+            gamma_n .+= (dot(F.U[:, j], r_last) * w) .* F.Vt[j, :]
         end
     end
+    gamma = gamma_n ./ cscales
     if sum(abs, gamma) > max_gamma_l1
         gamma .*= (max_gamma_l1 / sum(abs, gamma))
     end
@@ -3084,6 +3380,209 @@ function _general_apply_circulating_zero_sequence_shift!(
     return integrator
 end
 
+function _general_same_discrete_mode(@nospecialize(integ_a), @nospecialize(integ_b))::Bool
+    rta = integ_a.runtime
+    rtb = integ_b.runtime
+    da = _runtime_devices_tuple(rta)
+    db = _runtime_devices_tuple(rtb)
+    length(da) == length(db) || return false
+    for i in eachindex(da)
+        va = da[i]
+        vb = db[i]
+        va isa TransformerApparatus.TransformerApparatusRuntime && continue
+        hasproperty(va, :closed) && va.closed != vb.closed && return false
+        if hasproperty(va, :gate_driver) && va.gate_driver !== nothing && vb.gate_driver !== nothing
+            va.gate_driver.applied_on != vb.gate_driver.applied_on && return false
+        end
+        if hasproperty(va, :extended_fidelity) && va.extended_fidelity !== nothing && vb.extended_fidelity !== nothing
+            fa = va.extended_fidelity
+            fb = vb.extended_fidelity
+            if fa.recovered_charge !== nothing && fb.recovered_charge !== nothing
+                fa.recovered_charge.recovery_active != fb.recovered_charge.recovery_active && return false
+            end
+            if fa.turn_off_tail !== nothing && fb.turn_off_tail !== nothing
+                fa.turn_off_tail.active != fb.turn_off_tail.active && return false
+            end
+        end
+    end
+    ua = _runtime_vsc_units_tuple(rta)
+    ub = _runtime_vsc_units_tuple(rtb)
+    length(ua) == length(ub) || return false
+    for i in eachindex(ua)
+        if hasproperty(ua[i], :held_command) && hasproperty(ub[i], :held_command)
+            hca = ua[i].held_command
+            hcb = ub[i].held_command
+            hca.mode == hcb.mode || return false
+            hca.limited == hcb.limited || return false
+        end
+    end
+    if hasproperty(rta, :commutation_active) && hasproperty(rtb, :commutation_active)
+        rta.commutation_active == rtb.commutation_active || return false
+    end
+    return true
+end
+
+function _general_scaled_periodic_residual(
+    @nospecialize(cand_in),
+    @nospecialize(out_ref);
+    atol::Float64=1.0e-6,
+    rtol::Float64=1.0e-8,
+    exclude_open_loop_observers::Bool=false,
+)::Vector{Float64}
+    x_in, ang_idx = _general_runtime_pack_state_vector_with_angle(cand_in)
+    x_out, _ = _general_runtime_pack_state_vector_with_angle(out_ref)
+    r = Float64[]
+    ang_set = isempty(ang_idx) ? nothing : Set(ang_idx)
+
+    # Identify open-loop observer slots (filtered P/Q and previous virtual-impedance currents)
+    # when the controller is grid-following so AA focuses its degrees of freedom on coupled states.
+    open_obs_set = nothing
+    if exclude_open_loop_observers
+        u_obs = _runtime_vsc_units_tuple(cand_in.runtime)
+        if !isempty(u_obs)
+            # In _general_runtime_pack_state_vector_with_angle, each VSC unit appends 10 scalars:
+            # angle, freq, pll_int, id_int, iq_int, i0_int, filt_P, filt_Q, prev_ia, prev_ib
+            # right after the angle index ang_idx[k] for that unit.
+            vsc_unit_idx = 0
+            obs_indices = Int[]
+            for u in u_obs
+                hasproperty(u.control_state, :angle_rad) || continue
+                vsc_unit_idx += 1
+                vsc_unit_idx <= length(ang_idx) || break
+                if hasproperty(u, :parameters) && hasproperty(u.parameters, :controller) &&
+                   u.parameters.controller.family === SwitchDetailedVSC.SynchronousPLLGridFollowing
+                    base_a = ang_idx[vsc_unit_idx]
+                    push!(obs_indices, base_a + 6, base_a + 7, base_a + 8, base_a + 9)
+                end
+            end
+            !isempty(obs_indices) && (open_obs_set = Set(obs_indices))
+        end
+    end
+
+    # Block 1: electrical / transformer / semiconductor / controller differential-algebraic vector
+    nx = length(x_in)
+    wx = nx > 0 ? inv(sqrt(Float64(nx))) : 1.0
+    for k in eachindex(x_in)
+        if open_obs_set !== nothing && (k in open_obs_set)
+            push!(r, 0.0)
+            continue
+        end
+        is_ang = ang_set !== nothing && (k in ang_set)
+        d = is_ang ? rem(x_out[k] - x_in[k], 2.0 * pi, RoundNearest) : (x_out[k] - x_in[k])
+        allow = is_ang ? (atol + rtol) : (atol + rtol * max(abs(x_in[k]), abs(x_out[k]), 1.0))
+        push!(r, wx * (d / allow))
+    end
+
+    # Block 2: delay-ring / sequence-extractor histories (block-balanced so large rings do not drown physical states)
+    seq_in = _pack_all_vsc_sequences(cand_in.runtime)
+    seq_out = _pack_all_vsc_sequences(out_ref.runtime)
+    nseq = length(seq_in)
+    if nseq > 0
+        wseq = inv(sqrt(Float64(nseq)))
+        for k in eachindex(seq_in)
+            allow = atol + rtol * max(abs(seq_in[k]), abs(seq_out[k]), 1.0)
+            push!(r, wseq * ((seq_out[k] - seq_in[k]) / allow))
+        end
+    end
+
+    # Block 3: auxiliary controller integrators, resonant states, held commands, and latched PWM task duties
+    ctrl_r = Float64[]
+    u_in = _runtime_vsc_units_tuple(cand_in.runtime)
+    u_out = _runtime_vsc_units_tuple(out_ref.runtime)
+    for i in eachindex(u_in)
+        csa = u_in[i].control_state
+        csb = u_out[i].control_state
+        is_open_obs = exclude_open_loop_observers &&
+            hasproperty(u_in[i], :parameters) && hasproperty(u_in[i].parameters, :controller) &&
+            u_in[i].parameters.controller.family === SwitchDetailedVSC.SynchronousPLLGridFollowing
+        if hasproperty(csa, :direct_voltage_integral_a)
+            for (va, vb) in (
+                (csa.direct_voltage_integral_a, csb.direct_voltage_integral_a),
+                (csa.quadrature_voltage_integral_a, csb.quadrature_voltage_integral_a),
+            )
+                push!(ctrl_r, (vb - va) / (atol + rtol * max(abs(va), abs(vb), 1.0)))
+            end
+        end
+        if hasproperty(csa, :resonant_alpha)
+            for (ga, gb) in (
+                (csa.resonant_alpha, csb.resonant_alpha),
+                (csa.resonant_beta, csb.resonant_beta),
+                (csa.resonant_zero, csb.resonant_zero),
+            )
+                for j in eachindex(ga)
+                    for (va, vb) in (
+                        (ga[j].derivative_state, gb[j].derivative_state),
+                        (ga[j].integral_state, gb[j].integral_state),
+                    )
+                        push!(ctrl_r, (vb - va) / (atol + rtol * max(abs(va), abs(vb), 1.0)))
+                    end
+                end
+            end
+        end
+        if hasproperty(u_in[i], :held_command) && hasproperty(u_out[i], :held_command)
+            hca = u_in[i].held_command
+            hcb = u_out[i].held_command
+            push!(ctrl_r, rem(hcb.angle_rad - hca.angle_rad, 2.0 * pi, RoundNearest) / (atol + rtol))
+            for (is_obs_field, va, vb) in (
+                (false, hca.frequency_hz, hcb.frequency_hz),
+                (true, hca.active_power_w, hcb.active_power_w),
+                (true, hca.reactive_power_var, hcb.reactive_power_var),
+                (false, hca.positive_sequence_voltage_v, hcb.positive_sequence_voltage_v),
+                (false, hca.negative_sequence_voltage_v, hcb.negative_sequence_voltage_v),
+                (false, hca.zero_sequence_voltage_v, hcb.zero_sequence_voltage_v),
+            )
+                push!(ctrl_r, (is_open_obs && is_obs_field) ? 0.0 : (vb - va) / (atol + rtol * max(abs(va), abs(vb), 1.0)))
+            end
+            for j in 1:3
+                va, vb = hca.phase_current_reference_a[j], hcb.phase_current_reference_a[j]
+                push!(ctrl_r, (vb - va) / (atol + rtol * max(abs(va), abs(vb), 1.0)))
+            end
+            for j in 1:4
+                for (va, vb) in (
+                    (hca.duties[j], hcb.duties[j]),
+                    (hca.pole_voltage_reference_v[j], hcb.pole_voltage_reference_v[j]),
+                )
+                    push!(ctrl_r, (vb - va) / (atol + rtol * max(abs(va), abs(vb), 1.0)))
+                end
+            end
+        end
+    end
+    scheds_a = _integrator_schedulers_tuple(cand_in)
+    scheds_b = _integrator_schedulers_tuple(out_ref)
+    for ui in eachindex(scheds_a, scheds_b)
+        for (ta, tb) in zip(scheds_a[ui].tasks, scheds_b[ui].tasks)
+            if ta isa ExactPWMTask && tb isa ExactPWMTask
+                for (va, vb) in (
+                    (ta.last_requested_duty, tb.last_requested_duty),
+                    (ta.last_quantized_duty, tb.last_quantized_duty),
+                )
+                    push!(ctrl_r, (vb - va) / (atol + rtol * max(abs(va), abs(vb), 1.0)))
+                end
+            end
+        end
+    end
+    if !isempty(ctrl_r)
+        wctrl = inv(sqrt(Float64(length(ctrl_r))))
+        for v in ctrl_r
+            push!(r, wctrl * v)
+        end
+    end
+
+    # Block 4: multi-stage Cauer thermal states
+    T_in = _general_runtime_pack_thermal(cand_in.runtime)
+    T_out = _general_runtime_pack_thermal(out_ref.runtime)
+    if !isempty(T_in)
+        Tf_in = _statcom_flatten_thermal(T_in)
+        Tf_out = _statcom_flatten_thermal(T_out)
+        wth = inv(sqrt(Float64(length(Tf_in))))
+        for k in eachindex(Tf_in)
+            allow = atol + rtol * max(abs(Tf_in[k]), abs(Tf_out[k]), 1.0)
+            push!(r, wth * ((Tf_out[k] - Tf_in[k]) / allow))
+        end
+    end
+    return r
+end
+
 function _general_blend_same_mode_integrators(
     snaps::Vector,
     alpha::Vector{Float64},
@@ -3104,7 +3603,7 @@ function _general_blend_same_mode_integrators(
         end
         x_blend .+= alpha[i] .* xi
     end
-    _general_runtime_unpack_state_vector!(cand, x_blend)
+    _general_runtime_unpack_state_vector!(cand, x_blend; exact_affine_blend=true)
 
     seqs = [_pack_all_vsc_sequences(s.runtime) for s in snaps]
     if !isempty(seqs[end])
@@ -3118,17 +3617,41 @@ function _general_blend_same_mode_integrators(
         _general_runtime_unpack_thermal!(cand.runtime, _statcom_unflatten_thermal(T_flat, Ts[end]))
     end
 
+    blend_time(getter) = begin
+        all(i -> isfinite(getter(i)), 1:p) || return getter(p)
+        return sum(alpha[i] * getter(i) for i in 1:p)
+    end
+
     devs_all = [_runtime_devices_tuple(s.runtime) for s in snaps]
     devs_c = _runtime_devices_tuple(cand.runtime)
     for d_idx in eachindex(devs_c)
         dv = devs_c[d_idx]
         dv isa TransformerApparatus.TransformerApparatusRuntime && continue
+        dv.last_conductance = max(0.0, sum(alpha[i] * devs_all[i][d_idx].last_conductance for i in 1:p))
         dv.last_voltage = sum(alpha[i] * devs_all[i][d_idx].last_voltage for i in 1:p)
         dv.last_current = sum(alpha[i] * devs_all[i][d_idx].last_current for i in 1:p)
-        dv.last_forward_current_a = sum(alpha[i] * devs_all[i][d_idx].last_forward_current_a for i in 1:p)
-        dv.last_reverse_diode_current_a = sum(alpha[i] * devs_all[i][d_idx].last_reverse_diode_current_a for i in 1:p)
+        dv.last_forward_current_a = max(0.0, sum(alpha[i] * devs_all[i][d_idx].last_forward_current_a for i in 1:p))
+        dv.last_reverse_diode_current_a = max(0.0, sum(alpha[i] * devs_all[i][d_idx].last_reverse_diode_current_a for i in 1:p))
         dv.last_snubber_current_a = sum(alpha[i] * devs_all[i][d_idx].last_snubber_current_a for i in 1:p)
         dv.last_history_current_a = sum(alpha[i] * devs_all[i][d_idx].last_history_current_a for i in 1:p)
+        if hasproperty(dv, :last_semiconductor_loss_w)
+            dv.last_semiconductor_loss_w = max(0.0, sum(alpha[i] * devs_all[i][d_idx].last_semiconductor_loss_w for i in 1:p))
+        end
+        if hasproperty(dv, :previous_semiconductor_loss_w)
+            dv.previous_semiconductor_loss_w = max(0.0, sum(alpha[i] * devs_all[i][d_idx].previous_semiconductor_loss_w for i in 1:p))
+        end
+        if hasproperty(dv, :last_transition_time_s)
+            dv.last_transition_time_s = blend_time(i -> devs_all[i][d_idx].last_transition_time_s)
+        end
+        if hasproperty(dv, :gate_driver) && dv.gate_driver !== nothing
+            drv = dv.gate_driver
+            drv.last_command_time_s = blend_time(i -> devs_all[i][d_idx].gate_driver.last_command_time_s)
+            drv.last_turn_on_time_s = blend_time(i -> devs_all[i][d_idx].gate_driver.last_turn_on_time_s)
+            drv.last_turn_off_time_s = blend_time(i -> devs_all[i][d_idx].gate_driver.last_turn_off_time_s)
+        end
+        if dv.snubber !== nothing && hasproperty(dv.snubber, :last_resistor_loss_w)
+            dv.snubber.last_resistor_loss_w = max(0.0, sum(alpha[i] * devs_all[i][d_idx].snubber.last_resistor_loss_w for i in 1:p))
+        end
         if dv.extended_fidelity !== nothing
             fid = dv.extended_fidelity
             fid.previous_terminal_voltage_v = sum(
@@ -3137,15 +3660,75 @@ function _general_blend_same_mode_integrators(
             fid.previous_terminal_current_a = sum(
                 alpha[i] * devs_all[i][d_idx].extended_fidelity.previous_terminal_current_a for i in 1:p
             )
+            if fid.junction_charge !== nothing
+                jc = fid.junction_charge
+                jc.last_capacitance_f = max(0.0, sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.junction_charge.last_capacitance_f for i in 1:p))
+                jc.last_displacement_current_a = sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.junction_charge.last_displacement_current_a for i in 1:p)
+            end
+            if fid.switching_energy !== nothing
+                fid.switching_energy.last_event_energy_j = max(0.0, sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.switching_energy.last_event_energy_j for i in 1:p))
+            end
             if fid.recovered_charge !== nothing &&
                all(i -> devs_all[i][d_idx].extended_fidelity.recovered_charge.recovery_active ==
                         fid.recovered_charge.recovery_active, 1:p)
+                rc = fid.recovered_charge
                 q_bl = max(
                     0.0,
                     sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.recovered_charge.stored_charge_c for i in 1:p),
                 )
-                fid.recovered_charge.stored_charge_c = q_bl
+                rc.stored_charge_c = q_bl
                 fid.candidate_recovery_charge_c = q_bl
+                rc.previous_stored_charge_c = max(0.0, sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.recovered_charge.previous_stored_charge_c for i in 1:p))
+                rc.last_recovery_current_a = min(0.0, sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.recovered_charge.last_recovery_current_a for i in 1:p))
+                rc.peak_reverse_current_a = min(0.0, sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.recovered_charge.peak_reverse_current_a for i in 1:p))
+                rc.last_recovery_duration_s = max(0.0, sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.recovered_charge.last_recovery_duration_s for i in 1:p))
+                rc.recovery_start_time_s = blend_time(i -> devs_all[i][d_idx].extended_fidelity.recovered_charge.recovery_start_time_s)
+                rc.last_recovery_zero_time_s = blend_time(i -> devs_all[i][d_idx].extended_fidelity.recovered_charge.last_recovery_zero_time_s)
+            end
+            if fid.turn_off_tail !== nothing &&
+               all(i -> devs_all[i][d_idx].extended_fidelity.turn_off_tail.active ==
+                        fid.turn_off_tail.active, 1:p)
+                tl = fid.turn_off_tail
+                tl.last_cutoff_time_s = blend_time(i -> devs_all[i][d_idx].extended_fidelity.turn_off_tail.last_cutoff_time_s)
+                if tl.active
+                    tl.initial_current_a = max(0.0, sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.turn_off_tail.initial_current_a for i in 1:p))
+                    t_off = blend_time(i -> devs_all[i][d_idx].extended_fidelity.turn_off_tail.turn_off_time_s)
+                    if isfinite(t_off)
+                        dur = max(0.0, start_time_s - t_off)
+                        tl.turn_off_time_s = t_off
+                        tl.last_duration_s = dur
+                        tl.current_a = tl.initial_current_a * exp(-dur / tl.decay_time_s)
+                    else
+                        tl.current_a = max(0.0, sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.turn_off_tail.current_a for i in 1:p))
+                    end
+                else
+                    tl.current_a = 0.0
+                    tl.initial_current_a = max(0.0, sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.turn_off_tail.initial_current_a for i in 1:p))
+                    tl.turn_off_time_s = blend_time(i -> devs_all[i][d_idx].extended_fidelity.turn_off_tail.turn_off_time_s)
+                    tl.last_duration_s = max(0.0, sum(alpha[i] * devs_all[i][d_idx].extended_fidelity.turn_off_tail.last_duration_s for i in 1:p))
+                end
+            end
+        end
+    end
+
+    if hasproperty(cand.runtime, :bridge_legs)
+        for lidx in eachindex(cand.runtime.bridge_legs)
+            leg = cand.runtime.bridge_legs[lidx]
+            leg.last_dc_positive_voltage_v = sum(alpha[i] * snaps[i].runtime.bridge_legs[lidx].last_dc_positive_voltage_v for i in 1:p)
+            leg.last_ac_terminal_voltage_v = sum(alpha[i] * snaps[i].runtime.bridge_legs[lidx].last_ac_terminal_voltage_v for i in 1:p)
+            leg.last_dc_negative_voltage_v = sum(alpha[i] * snaps[i].runtime.bridge_legs[lidx].last_dc_negative_voltage_v for i in 1:p)
+            leg.last_command_time_s = blend_time(i -> snaps[i].runtime.bridge_legs[lidx].last_command_time_s)
+        end
+    end
+    for uidx in eachindex(_runtime_vsc_units_tuple(cand.runtime))
+        uc = _runtime_vsc_units_tuple(cand.runtime)[uidx]
+        if uc !== cand.runtime && hasproperty(uc, :bridge_legs)
+            for lidx in eachindex(uc.bridge_legs)
+                leg = uc.bridge_legs[lidx]
+                leg.last_dc_positive_voltage_v = sum(alpha[i] * _runtime_vsc_units_tuple(snaps[i].runtime)[uidx].bridge_legs[lidx].last_dc_positive_voltage_v for i in 1:p)
+                leg.last_ac_terminal_voltage_v = sum(alpha[i] * _runtime_vsc_units_tuple(snaps[i].runtime)[uidx].bridge_legs[lidx].last_ac_terminal_voltage_v for i in 1:p)
+                leg.last_dc_negative_voltage_v = sum(alpha[i] * _runtime_vsc_units_tuple(snaps[i].runtime)[uidx].bridge_legs[lidx].last_dc_negative_voltage_v for i in 1:p)
+                leg.last_command_time_s = blend_time(i -> _runtime_vsc_units_tuple(snaps[i].runtime)[uidx].bridge_legs[lidx].last_command_time_s)
             end
         end
     end
@@ -3154,6 +3737,7 @@ function _general_blend_same_mode_integrators(
     units_c = _runtime_vsc_units_tuple(cand.runtime)
     ctasks_all = [_integrator_controller_tasks_tuple(s) for s in snaps]
     ctasks_c = _integrator_controller_tasks_tuple(cand)
+    scheds_all = [_integrator_schedulers_tuple(s) for s in snaps]
     scheds_c = _integrator_schedulers_tuple(cand)
     merge_tol = 1.0e-12
 
@@ -3194,6 +3778,21 @@ function _general_blend_same_mode_integrators(
                 alpha[i] * units_all[i][uidx].control_state.quadrature_voltage_integral_a for i in 1:p
             )
         end
+        if hasproperty(uc.control_state, :resonant_alpha)
+            for fname in (:resonant_alpha, :resonant_beta, :resonant_zero)
+                grp_c = getproperty(uc.control_state, fname)
+                for j in eachindex(grp_c)
+                    grp_c[j].derivative_state = sum(
+                        alpha[i] * getproperty(units_all[i][uidx].control_state, fname)[j].derivative_state
+                        for i in 1:p
+                    )
+                    grp_c[j].integral_state = sum(
+                        alpha[i] * getproperty(units_all[i][uidx].control_state, fname)[j].integral_state
+                        for i in 1:p
+                    )
+                end
+            end
+        end
         if hasproperty(uc, :held_measurement)
             hms = [units_all[i][uidx].held_measurement for i in 1:p]
             hm_last = hms[end]
@@ -3219,7 +3818,9 @@ function _general_blend_same_mode_integrators(
                     if all(i -> k <= length(ctasks_all[i][uidx].pending), 1:p)
                         p_cmds = [ctasks_all[i][uidx].pending[k].value for i in 1:p]
                         new_pv = blend_cmd(p_cmds, uc, vdc_hm)
-                        ct.pending[k] = typeof(pend)(pend.release_tick, pend.sample_tick, pend.sample_index, new_pv)
+                        ct.pending[k] = hasproperty(pend, :sample_index) ?
+                            typeof(pend)(pend.release_tick, pend.sample_tick, pend.sample_index, new_pv) :
+                            typeof(pend)(pend.release_tick, pend.sample_tick, new_pv)
                     end
                 end
             end
@@ -3227,19 +3828,31 @@ function _general_blend_same_mode_integrators(
                 sched = scheds_c[uidx]
                 subtick_on = hasproperty(uc, :subtick_pwm_enabled) && uc.subtick_pwm_enabled
                 leg_k = 0
-                for t in sched.tasks
+                for (tidx, t) in enumerate(sched.tasks)
                     if t isa ExactPWMTask
                         leg_k += 1
-                        if leg_k <= length(new_hc.duties)
-                            d_req = new_hc.duties[leg_k]
+                        if all(i -> uidx <= length(scheds_all[i]) && tidx <= length(scheds_all[i][uidx].tasks), 1:p)
+                            d_req = clamp(
+                                sum(alpha[i] * scheds_all[i][uidx].tasks[tidx].last_requested_duty for i in 1:p),
+                                uc.parameters.minimum_duty,
+                                uc.parameters.maximum_duty,
+                            )
                             t.last_requested_duty = d_req
                             if subtick_on
-                                t.last_quantized_duty = d_req
+                                d_quant = clamp(
+                                    sum(alpha[i] * scheds_all[i][uidx].tasks[tidx].last_quantized_duty for i in 1:p),
+                                    uc.parameters.minimum_duty,
+                                    uc.parameters.maximum_duty,
+                                )
+                                t.last_quantized_duty = d_quant
                                 if hasproperty(uc, :subtick_pwm_fall_time_s) &&
                                    leg_k <= length(uc.subtick_pwm_fall_time_s) &&
                                    all(i -> isfinite(units_all[i][uidx].subtick_pwm_fall_time_s[leg_k]), 1:p)
                                     carrier_period_s = t.carrier_period_ticks * sched.tick_s
-                                    raw_fall_s = start_time_s + d_req * carrier_period_s
+                                    raw_fall_s = sum(
+                                        alpha[i] * units_all[i][uidx].subtick_pwm_fall_time_s[leg_k]
+                                        for i in 1:p
+                                    )
                                     nearest_grid_s = sched.origin_s +
                                         round(Int, (raw_fall_s - sched.origin_s) / sched.tick_s) * sched.tick_s
                                     snapped_fall_s = abs(raw_fall_s - nearest_grid_s) <= merge_tol ?
@@ -3270,6 +3883,15 @@ function _general_blend_same_mode_integrators(
     for bt in _runtime_bridge_topologies_tuple(cand.runtime)
         Branches.refresh_accepted_dependents!(bt, lin.v, dt)
     end
+    for xf in _runtime_transformers_tuple(cand.runtime)
+        hasproperty(xf, :prepared) && (xf.prepared = false)
+        hasproperty(xf, :prepared_from_step) && (xf.prepared_from_step = 0)
+    end
+    hasproperty(cand, :transaction) && (cand.transaction = TimestepTransaction(cand.runtime))
+    cand.runtime.network.transaction = TimestepTransaction(cand.runtime.network.accepted_state)
+    nn_mod = parentmodule(typeof(cand.runtime.network))
+    isdefined(nn_mod, :_invalidate_system_scratch!) &&
+        nn_mod._invalidate_system_scratch!(cand.runtime.network)
     return cand
 end
 
@@ -3752,7 +4374,7 @@ function _solve_general_periodic_facts_study(
     for aidx in angle_indices
         scales_aa[aidx] = 1.0
     end
-    seq_cur = (!use_vsc_diff && has_seq) ? _pack_all_vsc_sequences(cur.runtime) : Float64[]
+    seq_cur = has_seq ? _pack_all_vsc_sequences(cur.runtime) : Float64[]
     template = deepcopy(cur)
     x_template = copy(x_cur)
 
@@ -3760,13 +4382,16 @@ function _solve_general_periodic_facts_study(
     X_hist = Vector{Vector{Float64}}()
     T_hist = Vector{Vector{Float64}}()
     S_hist = Vector{Vector{Float64}}()
+    G_hist = Any[]
     aa_window = policy.slow_state_anderson_acceleration ? 6 : 1
 
     best_cand = deepcopy(cur)
     best_out_next = nothing
     best_x_out_next = Float64[]
     best_g_vec = Float64[]
+    best_seq_out = Float64[]
     best_T_target_flat = Float64[]
+    last_pure_template = deepcopy(cur)
     best_abs = Inf
     best_scaled = Inf
     prev_scaled = Inf
@@ -3796,6 +4421,9 @@ function _solve_general_periodic_facts_study(
                 cand_is_pure_output = false
                 _general_apply_differential_delta!(cand, dx_apply)
             end
+            if has_seq && !isempty(seq_cur) && any(!iszero, dx_apply)
+                _unpack_all_vsc_sequences!(cand.runtime, seq_cur)
+            end
         else
             _general_runtime_unpack_state_vector!(cand, x_cur)
             has_seq && _unpack_all_vsc_sequences!(cand.runtime, seq_cur)
@@ -3805,6 +4433,21 @@ function _solve_general_periodic_facts_study(
 
         out, kcl_it, dx_dc_iter = if use_vsc_diff && !has_seq && iter == 1
             eval_period_measuring_ac_dc(cand)
+        elseif !cand_is_pure_output
+            try
+                (eval_one_period(cand)..., Float64[])
+            catch err
+                if err isa DomainError || err isa ArgumentError ||
+                   err isa NonlinearSolveFailure
+                    empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist); empty!(G_hist)
+                    cand = deepcopy(best_out_next !== nothing ? best_out_next : last_pure_template)
+                    has_thermal && _general_runtime_unpack_thermal!(cand.runtime, T_in)
+                    cand_is_pure_output = true
+                    (eval_one_period(cand)..., Float64[])
+                else
+                    rethrow(err)
+                end
+            end
         else
             (eval_one_period(cand)..., Float64[])
         end
@@ -3911,7 +4554,7 @@ function _solve_general_periodic_facts_study(
         end
 
         if !use_vsc_diff && cur_closed != prev_closed
-            empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist)
+            empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist); empty!(G_hist)
         end
         prev_closed = cur_closed
 
@@ -3954,14 +4597,17 @@ function _solve_general_periodic_facts_study(
             best_out_next = deepcopy(out_next)
             best_x_out_next = copy(x_out)
             best_g_vec = copy(x_out)
+            has_seq && (best_seq_out = copy(seq_out))
             has_thermal && (best_T_target_flat = copy(T_target_flat))
         end
 
         if use_vsc_diff && length(R_hist) >= 2 && scaled_res > 1.60 * best_scaled && best_out_next !== nothing
-            empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist)
+            empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist); empty!(G_hist)
             template = deepcopy(best_out_next)
+            last_pure_template = deepcopy(template)
             x_template = copy(best_x_out_next)
             x_cur = copy(best_g_vec)
+            has_seq && !isempty(best_seq_out) && (seq_cur = copy(best_seq_out))
             has_thermal && (T_cur_flat = copy(best_T_target_flat))
             prev_scaled = best_scaled
             next_cand_is_pure_output = true
@@ -3970,21 +4616,33 @@ function _solve_general_periodic_facts_study(
         end
 
         template = deepcopy(out_next)
+        last_pure_template = deepcopy(out_next)
         x_template = copy(x_out)
         prev_scaled = scaled_res
 
         if dc_shifted || circ_shifted || circ_hold_natural
-            empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist)
+            empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist); empty!(G_hist)
             x_cur = copy(x_out)
+            has_seq && (seq_cur = copy(seq_out))
             has_thermal && (T_cur_flat = copy(T_target_flat))
             next_cand_is_pure_output = !(dc_shifted || circ_shifted)
             prev_natural_r = nothing
             continue
         end
 
+        if use_vsc_diff && !isempty(G_hist) && !_general_same_discrete_mode(G_hist[end], out_next)
+            empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist); empty!(G_hist)
+        end
+
         r_vec = use_vsc_diff ? (dx ./ scales_aa) : (dx ./ scales_x)
         if use_vsc_diff && !isempty(obs_lpf_indices)
             r_vec[obs_lpf_indices] .= 0.0
+        end
+        if use_vsc_diff && has_seq && !isempty(seq_out)
+            seq_in_aa = _pack_all_vsc_sequences(cand.runtime)
+            seq_denom_aa = max(20.0, maximum(abs, seq_in_aa; init=20.0), maximum(abs, seq_out; init=20.0))
+            r_seq = (seq_out .- seq_in_aa) ./ (seq_denom_aa * sqrt(Float64(length(seq_out))))
+            r_vec = vcat(r_vec, r_seq)
         end
 
         if use_vsc_diff && cand_is_pure_output && prev_natural_r !== nothing &&
@@ -4002,8 +4660,9 @@ function _solve_general_periodic_facts_study(
             template = mid_snap
             x_template, _, _ = _general_pack_differential_subspace(template)
             x_cur = copy(x_template)
-            empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist)
-            next_cand_is_pure_output = true
+            has_seq && (seq_cur = _pack_all_vsc_sequences(template.runtime))
+            empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist); empty!(G_hist)
+            next_cand_is_pure_output = false
             prev_natural_r = nothing
             continue
         end
@@ -4011,43 +4670,58 @@ function _solve_general_periodic_facts_study(
         push!(R_hist, r_vec)
         push!(X_hist, g_vec)
         has_thermal && push!(T_hist, T_target_flat)
-        (!use_vsc_diff && has_seq) && push!(S_hist, seq_out)
+        has_seq && push!(S_hist, seq_out)
+        use_vsc_diff && push!(G_hist, deepcopy(out_next))
         while length(R_hist) > aa_window
             popfirst!(R_hist)
             popfirst!(X_hist)
             has_thermal && popfirst!(T_hist)
-            (!use_vsc_diff && has_seq) && popfirst!(S_hist)
+            has_seq && popfirst!(S_hist)
+            use_vsc_diff && !isempty(G_hist) && popfirst!(G_hist)
         end
 
-        aa_reg = use_vsc_diff ? 5.0e-3 : 1.0e-3
-        aa_max_gamma = use_vsc_diff ? 3.0 : 1.5
+        aa_reg = 1.0e-3
+        aa_max_gamma = use_vsc_diff ? 2.5 : 1.5
         alpha = _solve_anderson_weights(R_hist, aa_reg, aa_max_gamma)
-        if !isempty(angle_indices) && length(alpha) > 1
-            x_comb = zeros(Float64, length(g_vec))
-            for i in eachindex(alpha)
-                xi = copy(X_hist[i])
-                for aidx in angle_indices
-                    ref_ang = X_hist[end][aidx]
-                    xi[aidx] = ref_ang + rem(xi[aidx] - ref_ang, 2.0 * pi, RoundNearest)
-                end
-                x_comb .+= alpha[i] .* xi
-            end
-            x_cur = x_comb
-        else
-            x_cur = sum(alpha[i] .* X_hist[i] for i in eachindex(alpha))
-        end
-        if use_vsc_diff && !isempty(obs_lpf_indices)
-            x_cur[obs_lpf_indices] .= x_out[obs_lpf_indices]
-        end
-        if has_thermal
-            T_cur_flat = policy.thermal_anderson_acceleration ?
-                copy(T_target_flat) :
-                clamp.(sum(alpha[i] .* T_hist[i] for i in eachindex(alpha)), T_min_flat, T_max_flat)
-        end
-        if !use_vsc_diff && has_seq
-            seq_cur = sum(alpha[i] .* S_hist[i] for i in eachindex(alpha))
-        end
         is_natural_alpha = length(alpha) == 1 && alpha[1] == 1.0
+        if use_vsc_diff && length(G_hist) >= 2 && !is_natural_alpha
+            blended = _general_blend_same_mode_integrators(G_hist, alpha, start_t0)
+            template = blended
+            x_template, _, _ = _general_pack_differential_subspace(template)
+            x_cur = copy(x_template)
+            has_seq && (seq_cur = _pack_all_vsc_sequences(template.runtime))
+            if has_thermal
+                T_cur_flat = policy.thermal_anderson_acceleration ?
+                    copy(T_target_flat) :
+                    clamp.(sum(alpha[i] .* T_hist[i] for i in eachindex(alpha)), T_min_flat, T_max_flat)
+            end
+        else
+            if !isempty(angle_indices) && length(alpha) > 1
+                x_comb = zeros(Float64, length(g_vec))
+                for i in eachindex(alpha)
+                    xi = copy(X_hist[i])
+                    for aidx in angle_indices
+                        ref_ang = X_hist[end][aidx]
+                        xi[aidx] = ref_ang + rem(xi[aidx] - ref_ang, 2.0 * pi, RoundNearest)
+                    end
+                    x_comb .+= alpha[i] .* xi
+                end
+                x_cur = x_comb
+            else
+                x_cur = sum(alpha[i] .* X_hist[i] for i in eachindex(alpha))
+            end
+            if use_vsc_diff && !isempty(obs_lpf_indices)
+                x_cur[obs_lpf_indices] .= x_out[obs_lpf_indices]
+            end
+            if has_thermal
+                T_cur_flat = policy.thermal_anderson_acceleration ?
+                    copy(T_target_flat) :
+                    clamp.(sum(alpha[i] .* T_hist[i] for i in eachindex(alpha)), T_min_flat, T_max_flat)
+            end
+            if has_seq && !isempty(S_hist)
+                seq_cur = sum(alpha[i] .* S_hist[i] for i in eachindex(alpha))
+            end
+        end
         next_cand_is_pure_output = is_natural_alpha
         prev_natural_r = is_natural_alpha ? copy(r_vec) : nothing
     end
