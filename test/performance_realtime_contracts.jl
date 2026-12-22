@@ -730,6 +730,65 @@ end
     @test tiny_dec.selected_device_ids == ["cpu:0"]
 end
 
+struct _LegacyFiveModeBackend <: AIMORA.AbstractAIMORASolverBackend end
+
+function AIMORA.PerformanceExecution.performance_capabilities(::_LegacyFiveModeBackend)
+    performance = AIMORA.PerformanceExecution
+    return [
+        performance.PerformanceCapability(performance.SerialCPUExecution, true, true, 1, :legacy_five_mode, "serial"),
+        performance.PerformanceCapability(performance.SparseCPUExecution, true, true, 1, :legacy_five_mode, "sparse"),
+        performance.PerformanceCapability(performance.ThreadedBatchExecution, false, true, 0, :legacy_five_mode, "single thread"),
+        performance.PerformanceCapability(performance.DistributedBatchExecution, false, true, 0, :legacy_five_mode, "no workers"),
+        performance.PerformanceCapability(performance.NativeCUDABatchExecution, false, true, 0, :legacy_five_mode, "no cuda", 256),
+    ]
+end
+
+function AIMORA.PerformanceExecution.prepare_performance_execution(
+    backend::_LegacyFiveModeBackend,
+    request::AIMORA.PerformanceExecution.PerformanceExecutionRequest,
+)
+    performance = AIMORA.PerformanceExecution
+    caps = performance.performance_capabilities(backend)
+    cap = only(filter(row -> row.mode == request.mode, caps))
+    return performance.PerformancePreparation(request, cap.mode, :legacy_five_mode, nothing)
+end
+
+@testset "legacy five-mode backend compatibility in prepare_performance_execution" begin
+    performance = AIMORA.PerformanceExecution
+    legacy_backend = _LegacyFiveModeBackend()
+    auto_req = performance.PerformanceExecutionRequest(performance.AutomaticExecution; job_count=4, worker_count=1)
+    auto_prep = performance._prepare_performance_execution_for_backend(legacy_backend, auto_req)
+    @test auto_prep isa performance.PerformancePreparation
+    @test auto_prep.selected_mode === performance.SparseCPUExecution
+    @test auto_prep.backend === :legacy_five_mode
+
+    gpu_req = performance.PerformanceExecutionRequest(
+        performance.GPUResidentExecution;
+        job_count=256,
+        worker_count=1,
+        allow_pre_execution_cpu_fallback=false,
+    )
+    gpu_unavail = performance._prepare_performance_execution_for_backend(legacy_backend, gpu_req)
+    @test gpu_unavail isa performance.PerformanceUnavailableResult
+    @test gpu_unavail.code === :performance_mode_unavailable
+
+    gpu_fb_req = performance.PerformanceExecutionRequest(
+        performance.GPUResidentExecution;
+        job_count=256,
+        worker_count=1,
+        allow_pre_execution_cpu_fallback=true,
+    )
+    gpu_fb_prep = performance._prepare_performance_execution_for_backend(legacy_backend, gpu_fb_req)
+    @test gpu_fb_prep isa performance.PerformancePreparation
+    @test gpu_fb_prep.selected_mode === performance.SparseCPUExecution
+    @test gpu_fb_prep.fallback_reason !== nothing
+
+    sparse_req = performance.PerformanceExecutionRequest(performance.SparseCPUExecution; job_count=4, worker_count=1)
+    sparse_prep = performance._prepare_performance_execution_for_backend(legacy_backend, sparse_req)
+    @test sparse_prep isa performance.PerformancePreparation
+    @test sparse_prep.selected_mode === performance.SparseCPUExecution
+end
+
 @testset "real-time target, channel, timing, and refusal contracts" begin
     realtime = AIMORA.RealtimeLoop
     input_channel = realtime.RealtimeChannel(

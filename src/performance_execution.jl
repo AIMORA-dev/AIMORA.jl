@@ -320,6 +320,78 @@ function prepare_performance_execution(
 end
 
 
+function _prepare_performance_execution_for_backend(
+    backend::AbstractAIMORASolverBackend,
+    request::PerformanceExecutionRequest,
+)
+    capabilities = performance_capabilities(backend)
+    if any(capability -> capability.mode == request.mode, capabilities)
+        return prepare_performance_execution(backend, request)
+    end
+    backend_symbol = isempty(capabilities) ? :aimora_production : first(capabilities).backend
+    if request.mode === AutomaticExecution
+        snapshot = performance_device_snapshot(backend)
+        dist_cap = _find_capability(capabilities, DistributedBatchExecution)
+        if dist_cap !== nothing && dist_cap.available &&
+           snapshot.distributed_workers > 0 && request.worker_count > 1 &&
+           request.worker_count <= min(snapshot.distributed_workers, dist_cap.maximum_workers) &&
+           request.job_count >= dist_cap.minimum_jobs
+            return PerformancePreparation(
+                request,
+                DistributedBatchExecution,
+                backend_symbol,
+                nothing,
+            )
+        end
+        thread_cap = _find_capability(capabilities, ThreadedBatchExecution)
+        if thread_cap !== nothing && thread_cap.available &&
+           snapshot.cpu_threads > 1 && request.job_count >= max(4, thread_cap.minimum_jobs) &&
+           request.worker_count <= min(snapshot.cpu_threads, thread_cap.maximum_workers)
+            return PerformancePreparation(
+                request,
+                ThreadedBatchExecution,
+                backend_symbol,
+                nothing,
+            )
+        end
+        sparse_cap = _find_capability(capabilities, SparseCPUExecution)
+        if sparse_cap !== nothing && sparse_cap.available
+            return PerformancePreparation(
+                request,
+                SparseCPUExecution,
+                backend_symbol,
+                nothing,
+            )
+        end
+        serial_cap = _find_capability(capabilities, SerialCPUExecution)
+        if serial_cap !== nothing && serial_cap.available
+            return PerformancePreparation(
+                request,
+                SerialCPUExecution,
+                backend_symbol,
+                nothing,
+            )
+        end
+    elseif request.allow_pre_execution_cpu_fallback
+        sparse_cap = _find_capability(capabilities, SparseCPUExecution)
+        if sparse_cap !== nothing && sparse_cap.available
+            return PerformancePreparation(
+                request,
+                SparseCPUExecution,
+                backend_symbol,
+                "$(request.mode) is not supported by the active solver backend.",
+            )
+        end
+    end
+    return PerformanceUnavailableResult(
+        :prepare_performance_execution,
+        request.mode,
+        :performance_mode_unavailable,
+        "$(request.mode) is not supported by the active solver backend.",
+        request.allow_pre_execution_cpu_fallback,
+    )
+end
+
 function prepare_performance_execution(request::PerformanceExecutionRequest)
     backend = active_solver_backend()
     backend === nothing && return PerformanceUnavailableResult(
@@ -329,7 +401,7 @@ function prepare_performance_execution(request::PerformanceExecutionRequest)
         "No AIMORA production solver backend is active.",
         request.allow_pre_execution_cpu_fallback,
     )
-    return prepare_performance_execution(backend, request)
+    return _prepare_performance_execution_for_backend(backend, request)
 end
 
 struct PerformanceDeviceSnapshot
