@@ -868,7 +868,22 @@ function _vsc_series_segment_duration(runtime, left, right, start_time_s, endpoi
     if left == start_time_s && (right == endpoint_time_s || adjacent)
         return runtime.study.specification.timing.fixed_step_s
     end
-    return right - left
+    # On a partial / sub-tick segment, anchor the duration to the accepted transformer
+    # clock when it differs from the indexed grid clock by float rounding so
+    # `accepted_time + segment_step == right` satisfies localized event clock bounds.
+    effective_left = left
+    if hasproperty(runtime, :network) && hasproperty(runtime.network, :accepted_state)
+        for dev in runtime.network.accepted_state.nonlinear_devices
+            if dev isa TransformerApparatus.TransformerApparatusRuntime
+                xfmr_t = dev.accepted_state.accepted_time_s
+                if isfinite(xfmr_t) && xfmr_t < right && abs(xfmr_t - left) <= tolerance
+                    effective_left = xfmr_t
+                end
+                break
+            end
+        end
+    end
+    return right - effective_left
 end
 
 function _sssc_network_window!(integrator, start_time_s, endpoint_time_s)
