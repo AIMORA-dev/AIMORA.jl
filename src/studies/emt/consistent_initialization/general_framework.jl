@@ -4601,7 +4601,7 @@ function _solve_general_periodic_facts_study(
             has_thermal && (best_T_target_flat = copy(T_target_flat))
         end
 
-        if use_vsc_diff && length(R_hist) >= 2 && scaled_res > 1.60 * best_scaled && best_out_next !== nothing
+        if use_vsc_diff && length(R_hist) >= 2 && scaled_res > 3.0 * best_scaled && best_out_next !== nothing
             empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist); empty!(G_hist)
             template = deepcopy(best_out_next)
             last_pure_template = deepcopy(template)
@@ -4630,7 +4630,17 @@ function _solve_general_periodic_facts_study(
             continue
         end
 
-        if use_vsc_diff && !isempty(G_hist) && !_general_same_discrete_mode(G_hist[end], out_next)
+        if use_vsc_diff && !same_switch_mode(cand, out)
+            empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist); empty!(G_hist)
+            x_cur = copy(x_out)
+            has_seq && (seq_cur = copy(seq_out))
+            has_thermal && (T_cur_flat = copy(T_target_flat))
+            next_cand_is_pure_output = true
+            prev_natural_r = nothing
+            continue
+        end
+
+        if use_vsc_diff && !isempty(G_hist) && !same_switch_mode(G_hist[end], out_next)
             empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist); empty!(G_hist)
         end
 
@@ -4638,16 +4648,12 @@ function _solve_general_periodic_facts_study(
         if use_vsc_diff && !isempty(obs_lpf_indices)
             r_vec[obs_lpf_indices] .= 0.0
         end
-        if use_vsc_diff && has_seq && !isempty(seq_out)
-            seq_in_aa = _pack_all_vsc_sequences(cand.runtime)
-            seq_denom_aa = max(20.0, maximum(abs, seq_in_aa; init=20.0), maximum(abs, seq_out; init=20.0))
-            r_seq = (seq_out .- seq_in_aa) ./ (seq_denom_aa * sqrt(Float64(length(seq_out))))
-            r_vec = vcat(r_vec, r_seq)
-        end
 
         if use_vsc_diff && cand_is_pure_output && prev_natural_r !== nothing &&
            same_switch_mode(cand, out_next) &&
-           scaled_res <= 3.0 * policy.relative_state_tolerance
+           scaled_res <= 3.0 * policy.relative_state_tolerance &&
+           norm(r_vec) > 0.0 && norm(prev_natural_r) > 0.0 &&
+           dot(r_vec, prev_natural_r) < -0.5 * norm(r_vec) * norm(prev_natural_r)
             mid_snap = _general_blend_same_mode_integrators(
                 Any[cand, out_next], Float64[0.5, 0.5], start_t0,
             )
@@ -4681,7 +4687,7 @@ function _solve_general_periodic_facts_study(
         end
 
         aa_reg = 1.0e-3
-        aa_max_gamma = use_vsc_diff ? 2.5 : 1.5
+        aa_max_gamma = use_vsc_diff ? 3.0 : 1.5
         alpha = _solve_anderson_weights(R_hist, aa_reg, aa_max_gamma)
         is_natural_alpha = length(alpha) == 1 && alpha[1] == 1.0
         if use_vsc_diff && length(G_hist) >= 2 && !is_natural_alpha
