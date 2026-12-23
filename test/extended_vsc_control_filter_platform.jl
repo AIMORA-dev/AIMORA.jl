@@ -525,6 +525,168 @@ end
             end
         end
 
+        @testset "certified post-switch remainder, attosecond precision, clock edges, and source-boundary ordering" begin
+            E = AIMORA.EMTStudy
+            NL = AIMORA.Nonlinear
+
+            # 1. Source-boundary ordering: protection sees left (pre-fault) state before source resolution,
+            #    while measurement/control observe the resolved right (post-fault) state.
+            dt_src = 1.0e-6
+            t_fault = 5 * dt_src
+            scen_fault = ExtendedVSC.ExtendedVSCScenarioParameters(
+                fault_kind=:three_phase,
+                faulted_phases=(1, 2, 3),
+                fault_voltage_factor=0.25,
+                fault_start_s=t_fault,
+                fault_end_s=10 * dt_src,
+                zero_sequence_voltage_ratio=0.03,
+            )
+            p_fault = ExtendedVSC.ExtendedVSCParameters(
+                controller=ExtendedVSC.ExtendedVSCControlParameters(
+                    family=ExtendedVSC.PowerDroopGridForming,
+                    control_period_s=5.0e-6,
+                    control_delay_s=5.0e-6,
+                ),
+                filter=ExtendedVSC.ExtendedVSCFilterParameters(family=ExtendedVSC.LCLFilter),
+                wire_form=ExtendedVSC.FourWireForm,
+                scenario=scen_fault,
+                protection=ExtendedVSC.ExtendedVSCProtectionParameters(
+                    minimum_phase_rms_voltage_v=150.0,
+                    trip_delay_s=1.0e-6,
+                ),
+            )
+            ig_fault = E.configure_extended_vsc(
+                p_fault;
+                plant_request=ExtendedVSC.ExtendedVSCPlantRequest(available_active_power_w=p_fault.rated_power_va),
+            )
+            for _ in 1:4
+                @test E.advance_extended_vsc!(ig_fault; certified_filter_flow=true)
+            end
+            @test !ig_fault.runtime.protection.tripped
+            @test !isfinite(ig_fault.runtime.protection.violation_start_s)
+            @test E.advance_extended_vsc!(ig_fault; certified_filter_flow=true)
+            @test !ig_fault.runtime.protection.tripped
+            @test !isfinite(ig_fault.runtime.protection.violation_start_s)
+            clarke_v = ExtendedVSC.clarke_transform(ig_fault.runtime.held_measurement.phase_voltage_v)
+            @test hypot(clarke_v.alpha, clarke_v.beta) / sqrt(2.0) < 100.0
+
+            # 2. Sub-ULP post-switch remainder [prevfloat(t), t], attosecond tails, clock edges,
+            #    cold restart parity (including double-double state carry), and atomic late rollback.
+            p_droop = ExtendedVSC.ExtendedVSCParameters(
+                controller=ExtendedVSC.ExtendedVSCControlParameters(family=ExtendedVSC.PowerDroopGridForming),
+                filter=ExtendedVSC.ExtendedVSCFilterParameters(family=ExtendedVSC.LCLFilter),
+                wire_form=ExtendedVSC.FourWireForm,
+                scenario=ExtendedVSC.ExtendedVSCScenarioParameters(zero_sequence_voltage_ratio=0.03),
+            )
+            ig_base = E.configure_extended_vsc(
+                p_droop;
+                plant_request=ExtendedVSC.ExtendedVSCPlantRequest(available_active_power_w=p_droop.rated_power_va),
+            )
+            dt_d = ig_base.runtime.parameters.timestep_s
+            for _ in 1:120
+                @test E.advance_extended_vsc!(ig_base; certified_filter_flow=true)
+            end
+            t120 = 120 * dt_d
+            t121 = 121 * dt_d
+            gate_t = NL.power_semiconductor_bridge_gate_transition_time(ig_base.runtime.bridge_topology)
+            @test gate_t == prevfloat(t121)
+
+            # Compare pre-gate state at prevfloat(t121) against full step to t121
+            ig_pre = deepcopy(ig_base)
+            E._extended_vsc_filter_affine_flow!(ig_pre.runtime, t120, gate_t; gate_time=gate_t)
+            NL.apply_power_semiconductor_bridge_gate_transitions!(
+                ig_pre.runtime.bridge_topology, gate_t; exact_clock=true,
+            )
+            E._resolve_extended_vsc_boundary!(ig_pre.runtime, gate_t)
+            v4_pre = ig_pre.runtime.bridge_topology.valves[4].extended_fidelity.junction_charge.previous_voltage_v
+            q4_pre = ig_pre.runtime.bridge_topology.valves[4].extended_fidelity.junction_charge.previous_charge_c
+            e4_pre = ig_pre.runtime.bridge_topology.valves[4].semiconductor_dissipated_energy_j
+            vf4 = ig_pre.runtime.bridge_topology.valves[4].forward_voltage_drop_v
+            gon4 = ig_pre.runtime.bridge_topology.valves[4].on_conductance
+            cj0 = ig_pre.runtime.bridge_topology.valves[4].extended_fidelity.junction_charge.zero_bias_capacitance_f
+            cj0_upper = ig_pre.runtime.bridge_topology.valves[3].extended_fidelity.junction_charge.zero_bias_capacitance_f
+            gap_s = t121 - gate_t
+            expected_e4_delta = gon4 * (v4_pre - vf4) * v4_pre * gap_s
+            expected_dv4 = -gon4 * (v4_pre - vf4) * gap_s / (cj0 + cj0_upper)
+
+            ig_full = deepcopy(ig_base)
+            @test E.advance_extended_vsc!(ig_full; certified_filter_flow=true)
+            v4_post = ig_full.runtime.bridge_topology.valves[4].extended_fidelity.junction_charge.previous_voltage_v
+            q4_post = ig_full.runtime.bridge_topology.valves[4].extended_fidelity.junction_charge.previous_charge_c
+            e4_post = ig_full.runtime.bridge_topology.valves[4].semiconductor_dissipated_energy_j
+            @test all(v -> v.last_evaluation_time_s == t121, ig_full.runtime.bridge_topology.valves)
+            @test isapprox(e4_post - e4_pre, expected_e4_delta; rtol=1.0e-3)
+            @test isapprox(v4_post - v4_pre, expected_dv4; rtol=1.0e-3)
+            @test isapprox(q4_post - q4_pre, cj0 * expected_dv4; rtol=1.0e-3)
+            @test !isempty(ig_full.runtime.certified_state_lo)
+            @test any(!iszero, ig_full.runtime.certified_state_lo)
+
+            # Cold checkpoint restart across step 121 -> 122 preserves double-double carry bit-for-bit
+            mktempdir() do dir
+                ckpt = joinpath(dir, "certified_carry.ckpt")
+                E.write_extended_vsc_checkpoint(ckpt, ig_full)
+                ig_restarted = E.read_extended_vsc_checkpoint(ckpt)
+                @test ig_restarted.runtime.certified_state_hi == ig_full.runtime.certified_state_hi
+                @test ig_restarted.runtime.certified_state_lo == ig_full.runtime.certified_state_lo
+                ig_cont = deepcopy(ig_full)
+                @test E.advance_extended_vsc!(ig_cont; certified_filter_flow=true)
+                @test E.advance_extended_vsc!(ig_restarted; certified_filter_flow=true)
+                @test E._extended_vsc_linear_system(ig_cont.runtime).v ==
+                    E._extended_vsc_linear_system(ig_restarted.runtime).v
+                @test ig_cont.runtime.certified_state_hi == ig_restarted.runtime.certified_state_hi
+                @test ig_cont.runtime.certified_state_lo == ig_restarted.runtime.certified_state_lo
+                @test ig_cont.runtime.cumulative_energy_residual_j ==
+                    ig_restarted.runtime.cumulative_energy_residual_j
+            end
+
+            # Consecutive attosecond tails pass original 1e-6 stored-energy balance
+            ig_as = deepcopy(ig_full)
+            t_as1 = t121 + 3.469446951953614e-18
+            t_as2 = t_as1 + 3.469446951953614e-18
+            @test E._extended_vsc_filter_affine_flow!(ig_as.runtime, t121, t_as1) !== nothing
+            @test E._extended_vsc_filter_affine_flow!(ig_as.runtime, t_as1, t_as2) !== nothing
+
+            # Just-after-tick gate nextfloat(t121) is deferred strictly to step 122
+            ig_after = deepcopy(ig_base)
+            ig_after.runtime.bridge_topology.valves[4].gate_driver.pending_transition_time_s = nextfloat(t121)
+            @test E.advance_extended_vsc!(ig_after; certified_filter_flow=true)
+            @test !ig_after.runtime.bridge_topology.valves[4].gate_driver.applied_on
+            @test ig_after.runtime.bridge_topology.valves[4].gate_driver.pending_transition_time_s == nextfloat(t121)
+            @test E.advance_extended_vsc!(ig_after; certified_filter_flow=true)
+            @test ig_after.runtime.bridge_topology.valves[4].gate_driver.applied_on
+
+            # Simultaneous competing gates at prevfloat(t121) and 1-ULP separated competing gates stay distinct
+            ig_sim = deepcopy(ig_base)
+            ig_sim.runtime.bridge_topology.valves[6].gate_driver.pending_state = true
+            ig_sim.runtime.bridge_topology.valves[6].gate_driver.pending_transition_time_s = prevfloat(t121)
+            ig_sim.runtime.bridge_topology.valves[5].gate_driver.applied_on = false
+            ig_sim.runtime.bridge_topology.valves[5].closed = false
+            E._resolve_extended_vsc_boundary!(ig_sim.runtime, t120)
+            @test E.advance_extended_vsc!(ig_sim; certified_filter_flow=true)
+            @test ig_sim.runtime.bridge_topology.valves[4].gate_driver.applied_on
+            @test ig_sim.runtime.bridge_topology.valves[6].gate_driver.applied_on
+            @test ig_sim.runtime.bridge_topology.valves[4].gate_driver.last_turn_on_time_s == prevfloat(t121)
+            @test ig_sim.runtime.bridge_topology.valves[6].gate_driver.last_turn_on_time_s == prevfloat(t121)
+            @test all(v -> v.last_evaluation_time_s == t121, ig_sim.runtime.bridge_topology.valves)
+
+            # Late failure after integration and scheduler restores complete runtime including double-double carry
+            ig_late = deepcopy(ig_base)
+            v_before = copy(E._extended_vsc_linear_system(ig_late.runtime).v)
+            hi_before = copy(ig_late.runtime.certified_state_hi)
+            lo_before = copy(ig_late.runtime.certified_state_lo)
+            e_before = ig_late.runtime.cumulative_energy_residual_j
+            e4_before = ig_late.runtime.bridge_topology.valves[4].semiconductor_dissipated_energy_j
+            resize!(ig_late.recorder.time_s, ig_late.recorder.write_index)
+            @test_throws BoundsError E.advance_extended_vsc!(ig_late; certified_filter_flow=true)
+            @test ig_late.failed && !ig_late.transaction.active
+            @test E._extended_vsc_linear_system(ig_late.runtime).v == v_before
+            @test ig_late.runtime.certified_state_hi == hi_before
+            @test ig_late.runtime.certified_state_lo == lo_before
+            @test ig_late.runtime.cumulative_energy_residual_j == e_before
+            @test ig_late.runtime.bridge_topology.valves[4].semiconductor_dissipated_energy_j == e4_before
+            @test !ig_late.runtime.bridge_topology.valves[4].gate_driver.applied_on
+        end
+
     end
 
     @testset "extended VSC affine interval cache ownership, portability, and outward enclosure" begin
