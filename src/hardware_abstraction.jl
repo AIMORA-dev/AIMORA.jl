@@ -7,7 +7,7 @@
 using Dates
 using Libdl
 using LinearAlgebra
-using SHA
+import SHA
 using TOML
 
 @enum ComputeBackendKind begin
