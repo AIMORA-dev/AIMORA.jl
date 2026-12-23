@@ -44,6 +44,42 @@ include("vsc_facts_test_helpers.jl")
 end
 
 if AIMORA.solver_available()
+    @testset "STATCOM committed origin and restart at a rounded digital boundary" begin
+        step = 5.0e-6
+        for equilibrium in (false, true)
+            study = _vsc_facts_test_statcom_study(;
+                fixed_step_s=step, stop_time_s=20.0e-3, periodic_equilibrium=equilibrium,
+            )
+            direct = AIMORA.prepare_facts_lcc_system(study)
+            AIMORA.advance_facts_lcc_system!(direct, 35)
+            origin = direct.runtime.time_s
+            @test origin == 35 * step
+            @test prevfloat(origin) == 36 * step - step
+            @test direct.runtime.coupling_transformer.accepted_state.accepted_time_s == origin
+            buffer = IOBuffer()
+            serialize(buffer, direct)
+            seekstart(buffer)
+            restarted = deserialize(buffer)
+            for run in (direct, restarted)
+                @test AIMORA.advance_facts_lcc_system!(run, 1) === run
+                @test run.accepted_step_index == 36
+                @test run.recorder.time_s[37] == run.runtime.time_s == 36 * step
+                state = run.runtime.coupling_transformer.accepted_state
+                @test state.accepted_time_s == run.runtime.time_s
+                @test run.runtime.last_kcl_residual_a < 1.0e-5
+                @test run.recorder.applied_gate_state[:, 37] ==
+                    [valve.gate_driver.applied_on for valve in run.runtime.controlled_valves]
+            end
+            @test direct.runtime.coupling_transformer.accepted_state.coil_current_a ==
+                restarted.runtime.coupling_transformer.accepted_state.coil_current_a
+            for field in (:requested_gate_state, :applied_gate_state, :bus_voltage_v,
+                          :converter_current_a, :controlled_conducting_state, :diode_conducting_state)
+                @test getproperty(direct.recorder, field)[:, 37] ==
+                    getproperty(restarted.recorder, field)[:, 37]
+            end
+        end
+    end
+
     @testset "transformer-coupled switching-detailed STATCOM prepare, advance, save and restart" begin
         systems = AIMORA.FACTSLCCSystems
         study = _vsc_facts_test_statcom_study(; fixed_step_s=5.0e-6, stop_time_s=1.0e-3)
