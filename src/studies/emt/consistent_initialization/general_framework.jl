@@ -1427,10 +1427,9 @@ function _statcom_eval_exact_pwm_period_with_mode(
     devs = _runtime_devices_tuple(rt)
     mode_hash = UInt64(0xcbf29ce484222325)
     fnv_prime = UInt64(0x100000001b3)
+    prev_vmask = typemax(UInt64)
     for step_index in 1:period_ticks
-        solves_before = rt.network.solve_count
         advance_switching_detailed_statcom!(integ, 1)
-        step_solves = UInt64(rt.network.solve_count - solves_before)
         max_kcl_a = max(max_kcl_a, rt.last_kcl_residual_a)
         if mod(step_index - 1, carrier_ticks) == 0
             push!(pwm_ticks, ntuple(
@@ -1439,7 +1438,6 @@ function _statcom_eval_exact_pwm_period_with_mode(
             ))
         end
         vmask = UInt64(0)
-        rcmask = UInt64(0)
         bit = UInt64(1)
         @inbounds for d in devs
             if hasproperty(d, :closed)
@@ -1448,15 +1446,11 @@ function _statcom_eval_exact_pwm_period_with_mode(
                 d.reverse_diode_conducting && (vmask |= bit)
                 bit <<= 1
             end
-            if hasproperty(d, :extended_fidelity) && d.extended_fidelity !== nothing &&
-               d.extended_fidelity.recovered_charge !== nothing &&
-               d.extended_fidelity.recovered_charge.recovery_active
-                rcmask |= bit
-            end
         end
-        mode_hash = xor(mode_hash, step_solves) * fnv_prime
-        mode_hash = xor(mode_hash, vmask) * fnv_prime
-        mode_hash = xor(mode_hash, rcmask) * fnv_prime
+        if vmask != prev_vmask
+            mode_hash = xor(mode_hash, vmask) * fnv_prime
+            prev_vmask = vmask
+        end
     end
     total_solves = rt.network.solve_count
     _statcom_normalize_periodic_integrator!(integ, period_s)
@@ -1630,11 +1624,13 @@ function _solve_general_vsc_subspace_periodic_orbit(
     aa_R = Vector{Float64}[]
     in_aa_polish = false
     aa_best_inf = Inf
+    aa_best_mr = Inf
     aa_best_cand = nothing
     aa_best_G = nothing
     aa_best_r = Float64[]
     aa_ref_mode_sig = nothing
     aa_damped_retry = 0
+    prev_mode_sig = nothing
     aa_window = 10
 
     converged = false
@@ -1683,6 +1679,7 @@ function _solve_general_vsc_subspace_periodic_orbit(
         max_kcl_a = max(max_kcl_a, kcl_it)
         flips = sum(sum(ticks_b[c][l] != ticks_out[c][l] for l in 1:3) for c in eachindex(ticks_out))
         ticks_b = ticks_out
+        prev_flips = last_flips
         last_flips = flips
 
         mc, mr, ma = _statcom_full_periodic_merit(cand, out, ang_indices, policy)
@@ -1691,7 +1688,7 @@ function _solve_general_vsc_subspace_periodic_orbit(
 
         step1_disc = (mc && flips == 0 && mr <= 25.0) ? _statcom_first_step_probe_discontinuity(cand, out) : Inf
         step1_tol = policy.first_step_scaled_discontinuity_tolerance
-        step1_ok = step1_disc <= (maps_used >= max_maps ? 1.0 : 0.75) * step1_tol
+        step1_ok = step1_disc <= (maps_used >= max_maps ? 1.0 : 0.5) * step1_tol
 
         last_abs_residual = ma
         last_scaled_residual = mr * policy.relative_state_tolerance
@@ -1723,6 +1720,8 @@ function _solve_general_vsc_subspace_periodic_orbit(
         fc_ps = fc_prev ./ sub.residual_scales
 
         same_mode = mc && flips == 0 && _general_same_discrete_mode(cand, out)
+        mode_locked = prev_mode_sig !== nothing && mode_sig == prev_mode_sig && prev_flips == 0 && flips == 0
+        prev_mode_sig = mode_sig
         alternating_broyden = have_prev && flips == 0 && !last_was_pure_flush &&
             norm(fc_s) > 0.0 && norm(fc_ps) > 0.0 &&
             dot(fc_s, fc_ps) < -0.6 * norm(fc_s) * norm(fc_ps)
@@ -1753,6 +1752,7 @@ function _solve_general_vsc_subspace_periodic_orbit(
                 empty!(aa_R)
                 in_aa_polish = false
                 aa_best_inf = Inf
+                aa_best_mr = Inf
                 aa_best_cand = nothing
                 aa_best_G = nothing
                 empty!(aa_best_r)
@@ -1760,13 +1760,14 @@ function _solve_general_vsc_subspace_periodic_orbit(
                 aa_damped_retry = 0
             end
         elseif !in_aa_polish && same_mode && (
+            mode_locked ||
             alternating_broyden ||
-            stagnating_broyden ||
+            (mr <= 5.0e4 && stagnating_broyden) ||
             (mr <= 3.0 && step1_disc > step1_tol) ||
             (mr <= 1.5) ||
             (maps_used >= max_maps - 9 && mr <= 5000.0)
         )
-            if have_prev && flips == 0 && !last_was_pure_flush
+            if have_prev && flips == 0 && !last_was_pure_flush && mode_locked
                 _, cur_sn = _update_powell_damped_broyden!(
                     Jc, xc_in .- xc_prev, fc_cur .- fc_prev, sub.broyden_scales, prev_step_norm,
                 )
@@ -1776,6 +1777,7 @@ function _solve_general_vsc_subspace_periodic_orbit(
             empty!(aa_G)
             empty!(aa_R)
             aa_best_inf = Inf
+            aa_best_mr = Inf
             aa_best_cand = nothing
             aa_best_G = nothing
             empty!(aa_best_r)
@@ -1787,9 +1789,15 @@ function _solve_general_vsc_subspace_periodic_orbit(
             # Stationary Newton-Preconditioned Type-II Anderson Acceleration:
             # G_tilde(x) = R(out_cl(x), x_c - J_c^{-1} f_c(x)), excluding zero-feedback
             # open-loop observer rows so AA focuses its degrees of freedom on coupled states.
+            traj_changed = aa_ref_mode_sig !== nothing && mode_sig != aa_ref_mode_sig
+            improved_mr = mr < aa_best_mr
             dxc_p = -(Jc \ fc_cur)
             for zslot in sub.neutral_zero_slots
                 abs(fc_cur[zslot]) < 1.0e-9 && (dxc_p[zslot] = 0.0)
+            end
+            max_coil_dp = maximum(abs, @view dxc_p[coil_rng])
+            if max_coil_dp > 5.0
+                dxc_p .*= (5.0 / max_coil_dp)
             end
             ang_slope_p = sub.pll_offset > 0 ? (fc_cur[sub.pll_offset] / period_s) : 0.0
             g_precond = deepcopy(out_cl)
@@ -1804,9 +1812,9 @@ function _solve_general_vsc_subspace_periodic_orbit(
                 exclude_open_loop_observers=true,
             )
             r_inf = isempty(r_full) ? 0.0 : norm(r_full, Inf)
-            traj_changed = aa_ref_mode_sig !== nothing && mode_sig != aa_ref_mode_sig
-            harmful_spike = !isempty(aa_R) && isfinite(aa_best_inf) && (
-                r_inf > 4.0 * max(aa_best_inf, 1.0e-12) ||
+            harmful_spike = !improved_mr && length(aa_R) >= 2 && isfinite(aa_best_inf) &&
+                (aa_damped_retry == 0 || traj_changed) && (
+                r_inf > 50.0 * max(aa_best_inf, 1.0e-12) ||
                 (traj_changed && r_inf > 1.25 * max(aa_best_inf, 1.0e-12))
             )
             if (mr <= 0.02 || r_inf <= 0.001) && !step1_ok && !last_was_pure_flush
@@ -1814,20 +1822,19 @@ function _solve_general_vsc_subspace_periodic_orbit(
                 # flush so passive timestamps and first-step discontinuity reflect the exact orbit.
                 z_cur = deepcopy(out)
                 last_was_pure_flush = true
-            elseif harmful_spike && aa_best_cand !== nothing && aa_best_G !== nothing
-                # Reject spiked/mode-crossed iterate; restart AA from best clean state with damping.
+            elseif harmful_spike && aa_best_cand !== nothing && aa_best_G !== nothing && aa_damped_retry < 3
+                # Reject spiked/mode-crossed iterate; restart AA from best clean state with geometric damping.
                 empty!(aa_G)
                 empty!(aa_R)
                 push!(aa_G, deepcopy(aa_best_G))
                 push!(aa_R, copy(aa_best_r))
                 aa_damped_retry += 1
-                z_cur = aa_damped_retry == 1 ?
-                    _general_blend_same_mode_integrators(
-                        STATCOMIntegrator[aa_best_cand, aa_best_G],
-                        Float64[0.5, 0.5],
-                        cand.runtime.time_s,
-                    ) :
-                    deepcopy(aa_best_G)
+                beta_damp = 0.5^aa_damped_retry
+                z_cur = _general_blend_same_mode_integrators(
+                    STATCOMIntegrator[aa_best_cand, aa_best_G],
+                    Float64[1.0 - beta_damp, beta_damp],
+                    cand.runtime.time_s,
+                )
                 last_was_pure_flush = false
             else
                 if traj_changed
@@ -1835,6 +1842,8 @@ function _solve_general_vsc_subspace_periodic_orbit(
                     empty!(aa_G)
                     empty!(aa_R)
                     aa_ref_mode_sig = mode_sig
+                    aa_best_inf = r_inf
+                    aa_damped_retry = 0
                 end
                 push!(aa_G, deepcopy(g_precond))
                 push!(aa_R, r_full)
@@ -1842,15 +1851,22 @@ function _solve_general_vsc_subspace_periodic_orbit(
                     popfirst!(aa_G)
                     popfirst!(aa_R)
                 end
-                if r_inf < aa_best_inf
-                    aa_best_inf = r_inf
+                if improved_mr || r_inf <= aa_best_inf
+                    aa_best_mr = min(aa_best_mr, mr)
+                    aa_best_inf = min(aa_best_inf, r_inf)
                     aa_best_cand = deepcopy(cand)
                     aa_best_G = deepcopy(g_precond)
                     aa_best_r = copy(r_full)
                     aa_damped_retry = 0
                 end
                 if length(aa_R) == 1
-                    z_cur = deepcopy(g_precond)
+                    z_cur = alternating_broyden ?
+                        _general_blend_same_mode_integrators(
+                            STATCOMIntegrator[cand, g_precond],
+                            Float64[0.5, 0.5],
+                            cand.runtime.time_s,
+                        ) :
+                        deepcopy(g_precond)
                     last_was_pure_flush = false
                 else
                     alpha = _solve_anderson_weights(aa_R, 1.0e-12, 50.0)
@@ -1865,7 +1881,7 @@ function _solve_general_vsc_subspace_periodic_orbit(
             continue
         end
 
-        if have_prev && flips == 0 && !last_was_pure_flush
+        if have_prev && flips == 0 && !last_was_pure_flush && mode_locked
             _, cur_sn = _update_powell_damped_broyden!(
                 Jc, xc_in .- xc_prev, fc_cur .- fc_prev, sub.broyden_scales, prev_step_norm,
             )
@@ -1874,7 +1890,10 @@ function _solve_general_vsc_subspace_periodic_orbit(
             prev_step_norm = norm((xc_in .- xc_prev) ./ sub.broyden_scales)
         end
 
-        if have_prev && flips > 0 && dot(fc_s, fc_ps) < -0.2 * norm(fc_s) * norm(fc_ps)
+        if have_prev && !last_was_pure_flush && norm(fc_s) > 0.0 && norm(fc_ps) > 0.0 && (
+            (flips > 0 && dot(fc_s, fc_ps) < -0.2 * norm(fc_s) * norm(fc_ps)) ||
+            (flips == 0 && dot(fc_s, fc_ps) < -0.6 * norm(fc_s) * norm(fc_ps))
+        )
             df_s = fc_s .- fc_ps
             beta_sec = clamp(-dot(fc_ps, df_s) / max(dot(df_s, df_s), 1.0e-30), 0.2, 0.8)
             dxc = (beta_sec - 1.0) .* (xc_in .- xc_prev)
@@ -1902,10 +1921,10 @@ function _solve_general_vsc_subspace_periodic_orbit(
             for zslot in sub.neutral_zero_slots
                 abs(fc_cur[zslot]) < 1.0e-9 && (dxc[zslot] = 0.0)
             end
-            ang_dxc = sub.pll_offset > 0 ? abs(dxc[sub.pll_offset]) : 0.0
-            ang_fc  = sub.pll_offset > 0 ? abs(fc_cur[sub.pll_offset]) : 0.0
             max_coil_dxc = maximum(abs, @view dxc[coil_rng])
-            max_coil_fc  = maximum(abs, @view fc_cur[coil_rng])
+            if max_coil_dxc > 5.0
+                dxc .*= (5.0 / max_coil_dxc)
+            end
 
             non_obs_score = (mc && flips == 0) ? _statcom_non_observer_native_score(cand, out) : Inf
             obs_th_score = (mc && flips == 0) ? _statcom_observer_thermal_native_score(cand, out) : Inf
