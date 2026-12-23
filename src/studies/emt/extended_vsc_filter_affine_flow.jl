@@ -190,10 +190,12 @@ function _vsc_filter_current_state_hi(r, winding, voltage, direct, rc, lcl)
         push!(x, voltage[2j])
     end
     append!(x, direct)
-    if lcl
-        for c in r.shunt_capacitors
+    if lcl || r.shunt_capacitors !== nothing
+        for c in something(r.shunt_capacitors, ())
             push!(x, c.v_prev)
         end
+    end
+    if lcl && r.grid_filters !== nothing
         for b in r.grid_filters
             push!(x, b.i_prev)
         end
