@@ -74,6 +74,7 @@ function periodic_initialization_supported(target)::Bool
         return periodic_initialization_supported(target.runtime.study)
     return target isa Union{
         GeneralCircuits.CircuitStudy,
+        PowerQualityFACTS.AbstractPowerQualityFACTSStudy,
         FACTSLCCSystems.SwitchingDetailedSTATCOMStudy,
         FACTSLCCSystems.SwitchingDetailedSSSCStudy,
         FACTSLCCSystems.SwitchingDetailedShuntCompensatorStudy,
@@ -584,6 +585,114 @@ function discover_model_state_roles(target)
                :model_initialization,
            ) :
            discover_model_state_roles(backend, target)
+end
+
+function select_initialization_strategy(
+    study::PowerQualityFACTS.AbstractPowerQualityFACTSStudy;
+    strategy::Union{ModelInitializationStrategy,Symbol}=AutomaticInitialization,
+    preserve_hardware_fixed_grid::Bool=true,
+)
+    requested = model_initialization_strategy(strategy)
+    vsc = study isa PowerQualityFACTS.SwitchingDetailedUPQCStudy ?
+        study.shunt_vsc_parameters : study.vsc_parameters
+    f_fund = vsc.frequency_hz
+    period_s = inv(f_fund)
+    dist = study.disturbance
+    immediate_disturbance = isfinite(dist.start_time_s) &&
+        dist.start_time_s <= study.start_time_s + 16eps(Float64) * max(1.0, study.start_time_s)
+    if requested === AutomaticInitialization
+        if immediate_disturbance
+            return ModelInitializationSelection(
+                requested,
+                TransientInitialization,
+                false,
+                f_fund,
+                period_s,
+                preserve_hardware_fixed_grid,
+                :immediate_grid_disturbance_transient_start,
+            )
+        end
+        return ModelInitializationSelection(
+            requested,
+            PeriodicInitialization,
+            false,
+            f_fund,
+            period_s,
+            preserve_hardware_fixed_grid,
+            :switching_power_quality_periodic_operating_point,
+        )
+    end
+    rationale = requested === PeriodicInitialization ? :user_requested_periodic :
+                requested === SteadyStateInitialization ? :user_requested_steady_state :
+                :user_requested_transient
+    return ModelInitializationSelection(
+        requested,
+        requested,
+        true,
+        f_fund,
+        period_s,
+        preserve_hardware_fixed_grid,
+        rationale,
+    )
+end
+
+function discover_model_state_roles(study::PowerQualityFACTS.AbstractPowerQualityFACTSStudy)
+    readiness = PowerQualityFACTS.power_quality_facts_readiness(study)
+    vsc = study isa PowerQualityFACTS.SwitchingDetailedUPQCStudy ?
+        study.shunt_vsc_parameters : study.vsc_parameters
+    period_s = inv(vsc.frequency_hz)
+    ctrl_ticks = max(1, round(Int, vsc.controller.control_period_s / vsc.timestep_s))
+    diff_groups = NamedTuple{(:owner, :role, :dimension, :coordinate_basis, :symmetry, :timescale_s, :fast_mode, :circular_period),Tuple{Symbol,Symbol,Int,Symbol,Symbol,Float64,Bool,Float64}}[]
+    push!(diff_groups, (
+        owner=:dc_link_capacitor, role=:capacitor_voltage, dimension=1,
+        coordinate_basis=:dc, symmetry=:none, timescale_s=10.0 * period_s,
+        fast_mode=false, circular_period=0.0,
+    ))
+    n_ac = readiness.wire_form === SwitchDetailedVSC.FourWireForm ? 4 : 3
+    push!(diff_groups, (
+        owner=:converter_filter_inductors, role=:inductor_current, dimension=n_ac,
+        coordinate_basis=:abc, symmetry=:three_phase, timescale_s=0.1 * period_s,
+        fast_mode=true, circular_period=0.0,
+    ))
+    if study isa Union{PowerQualityFACTS.SwitchingDetailedDVRStudy,PowerQualityFACTS.SwitchingDetailedUPQCStudy}
+        push!(diff_groups, (
+            owner=:series_injection_transformer, role=:winding_flux, dimension=6,
+            coordinate_basis=:abc, symmetry=:three_phase, timescale_s=0.5 * period_s,
+            fast_mode=false, circular_period=0.0,
+        ))
+    end
+    has_storage = (study isa PowerQualityFACTS.SwitchingDetailedESTATCOMStudy) ||
+        (hasproperty(study, :storage) && study.storage !== nothing)
+    if has_storage
+        push!(diff_groups, (
+            owner=:battery_storage_pack, role=:state_of_charge_and_dc_inductor, dimension=2,
+            coordinate_basis=:dc, symmetry=:none, timescale_s=3600.0,
+            fast_mode=false, circular_period=0.0,
+        ))
+    end
+    n_diff = sum(g.dimension for g in diff_groups)
+    n_nodes = study isa PowerQualityFACTS.SwitchingDetailedUPQCStudy ? 20 :
+              study isa PowerQualityFACTS.SwitchingDetailedDVRStudy ? 17 :
+              readiness.wire_form === SwitchDetailedVSC.FourWireForm ? 13 : 11
+    diff_syms = Tuple(g.owner for g in diff_groups)
+    inv_obj = DynamicStateInventory(;
+        differential=diff_syms,
+        algebraic=(:nodal_voltages, :valve_currents),
+        discrete=(:valve_conduction, :gate_commands, :series_bypass),
+        delayed_history=(:companion_histories, :controller_integrators),
+        scheduler=(:digital_control_calendar, :pwm_carrier_calendar),
+        random=(),
+    )
+    return ModelStateRoleDescriptor(
+        inv_obj,
+        diff_groups,
+        [(owner=:nodal_network, role=:node_voltages, dimension=n_nodes)],
+        [(owner=:companion_branches, kind=:trapezoidal_or_backward_euler, dimension=n_diff)],
+        NamedTuple{(:owner, :kind, :stage_count, :group_count),Tuple{Symbol,Symbol,Int,Int}}[],
+        NamedTuple{(:owner, :sample_count, :sample_period_s, :channels),Tuple{Symbol,Int,Float64,Int}}[],
+        [(owner=:power_semiconductor_bridges, device_count=readiness.valve_count, subtick_capable=true)],
+        [(owner=:digital_control_and_pwm, kind=:sampled_controller, period_ticks=ctrl_ticks)],
+    )
 end
 
 """Automatically or explicitly initialize a supported AIMORA model onto its steady-state, periodic, or transient initial condition."""
