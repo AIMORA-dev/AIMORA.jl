@@ -3962,10 +3962,28 @@ function _solve_general_periodic_facts_study(
         d.extended_fidelity !== nothing && d.extended_fidelity.channel_temperature_law !== nothing
     end
 
+    last_sat_fracs = zeros(Float64, length(vsc_units_seed))
+    function capture_sat_fracs!(@nospecialize(w_integ))
+        if use_vsc_diff
+            us = _runtime_vsc_units_tuple(w_integ.runtime)
+            for (uidx, u) in enumerate(us)
+                uidx > length(last_sat_fracs) && break
+                cs = u.control_state
+                if hasproperty(cs, :saturation_count) && hasproperty(cs, :sample_count)
+                    last_sat_fracs[uidx] = cs.saturation_count / max(1, cs.sample_count)
+                else
+                    last_sat_fracs[uidx] = 0.0
+                end
+            end
+        end
+        return nothing
+    end
+
     function eval_one_period(@nospecialize(cand_in))
         w = deepcopy(cand_in)
         advance_fn!(w, period_ticks)
         max_kcl = maximum(@view w.recorder.kcl_residual_a[1:w.recorder.write_index])
+        capture_sat_fracs!(w)
         _general_normalize_periodic_integrator!(w, period_s, clean_one_period_study.start_time_s)
         return w, max_kcl
     end
@@ -4073,6 +4091,7 @@ function _solve_general_periodic_facts_study(
             end
         end
         max_kcl = maximum(@view w.recorder.kcl_residual_a[1:w.recorder.write_index])
+        capture_sat_fracs!(w)
         _general_normalize_periodic_integrator!(w, period_s, clean_one_period_study.start_time_s)
 
         x_ref, _, _ = _general_pack_differential_subspace(w)
@@ -4341,6 +4360,118 @@ function _solve_general_periodic_facts_study(
         return (any_shifted, any_hold_natural)
     end
 
+    n_vsc_units = length(vsc_units_seed)
+    sat_th_prev  = fill(NaN, n_vsc_units)
+    sat_dth_prev = fill(NaN, n_vsc_units)
+    sat_r_prev   = fill(NaN, n_vsc_units)
+    sat_dr_prev  = fill(NaN, n_vsc_units)
+
+    function vsc_unit_polar_state(u)
+        hasproperty(u, :control_state) && hasproperty(u, :held_measurement) &&
+            hasproperty(u, :held_command) || return nothing
+        cs = u.control_state
+        hm = u.held_measurement
+        hasproperty(cs, :angle_rad) &&
+            hasproperty(cs, :direct_current_integral_v) &&
+            hasproperty(cs, :quadrature_current_integral_v) &&
+            hasproperty(hm, :phase_voltage_v) &&
+            hasproperty(hm, :dc_link_voltage_v) || return nothing
+        v_dq = SwitchDetailedVSC.park_transform(
+            SwitchDetailedVSC.clarke_transform(hm.phase_voltage_v),
+            cs.angle_rad,
+        )
+        vx = v_dq.direct + cs.direct_current_integral_v
+        vy = v_dq.quadrature + cs.quadrature_current_integral_v
+        vlim = 0.95 * hm.dc_link_voltage_v / sqrt(3.0)
+        return (
+            r = hypot(vx, vy),
+            th = atan(vy, vx),
+            vd = v_dq.direct,
+            vq = v_dq.quadrature,
+            vlim = vlim,
+        )
+    end
+
+    function step_saturated_polar_manifold!(
+        @nospecialize(in_integ),
+        @nospecialize(target_integ);
+        allow_jump::Bool=true,
+    )
+        (!use_vsc_diff || n_vsc_units == 0) && return false
+        us_in = _runtime_vsc_units_tuple(in_integ.runtime)
+        us_out = _runtime_vsc_units_tuple(target_integ.runtime)
+        any_shifted = false
+        for uidx in 1:min(n_vsc_units, length(us_in), length(us_out))
+            if last_sat_fracs[uidx] >= 0.90
+                pin = vsc_unit_polar_state(us_in[uidx])
+                pout = vsc_unit_polar_state(us_out[uidx])
+                if pin === nothing || pout === nothing || pout.vlim <= 0.0
+                    sat_th_prev[uidx] = NaN; sat_dth_prev[uidx] = NaN
+                    sat_r_prev[uidx] = NaN; sat_dr_prev[uidx] = NaN
+                    continue
+                end
+                dth = rem(pout.th - pin.th, 2.0 * pi, RoundNearest)
+                dr = pout.r - pin.r
+                if allow_jump && isfinite(sat_th_prev[uidx]) && abs(dth) > 0.005
+                    step_th = rem(pin.th - sat_th_prev[uidx], 2.0 * pi, RoundNearest)
+                    if abs(step_th) > 0.005
+                        slope_th = (dth - sat_dth_prev[uidx]) / step_th
+                        if -1.5 <= slope_th <= -0.02
+                            th_star = pin.th - dth / slope_th
+                            dth_jump = clamp(
+                                rem(th_star - pout.th, 2.0 * pi, RoundNearest),
+                                -pi / 3,
+                                pi / 3,
+                            )
+                            r_new = pout.r
+                            if isfinite(sat_r_prev[uidx]) && abs(pin.r - sat_r_prev[uidx]) > 1.0
+                                slope_r = (dr - sat_dr_prev[uidx]) / (pin.r - sat_r_prev[uidx])
+                                if -1.8 <= slope_r <= -0.05
+                                    r_cand = pin.r - dr / slope_r
+                                    r_new = clamp(
+                                        r_cand,
+                                        pout.vlim,
+                                        max(pout.r, pout.vlim) * 1.4,
+                                    )
+                                end
+                            end
+                            th_new = pout.th + dth_jump
+                            id_new = r_new * cos(th_new) - pout.vd
+                            iq_new = r_new * sin(th_new) - pout.vq
+                            u_n = us_out[uidx]
+                            dId = id_new - u_n.control_state.direct_current_integral_v
+                            dIq = iq_new - u_n.control_state.quadrature_current_integral_v
+                            u_n.control_state.direct_current_integral_v += dId
+                            u_n.control_state.quadrature_current_integral_v += dIq
+                            new_hc = _shift_vsc_held_command(
+                                u_n.held_command,
+                                u_n,
+                                dId,
+                                dIq,
+                                0.0,
+                                0.0,
+                                0.0,
+                                (0.0, 0.0, 0.0),
+                                u_n.held_measurement.dc_link_voltage_v,
+                            )
+                            u_n.held_command = new_hc
+                            u_n.control_state.held_duties = new_hc.duties
+                            any_shifted = true
+                        end
+                    end
+                end
+                sat_th_prev[uidx] = pin.th
+                sat_dth_prev[uidx] = dth
+                sat_r_prev[uidx] = pin.r
+                sat_dr_prev[uidx] = dr
+            else
+                sat_th_prev[uidx] = NaN; sat_dth_prev[uidx] = NaN
+                sat_r_prev[uidx] = NaN; sat_dr_prev[uidx] = NaN
+            end
+        end
+        return any_shifted
+    end
+
     cur, max_kcl_a = eval_one_period(seed)
     T_cur_flat = if has_thermal
         T1 = _general_runtime_pack_thermal(cur.runtime)
@@ -4380,6 +4511,9 @@ function _solve_general_periodic_facts_study(
         if n_circ > 0
             c_sh, _ = step_circulating_zero_sequence!(prev_cur, cur)
             settle_shifted |= c_sh
+        end
+        if use_vsc_diff && (isempty(dx_dc_settle) || !any(!iszero, dx_dc_settle))
+            step_saturated_polar_manifold!(prev_cur, cur; allow_jump=false)
         end
     end
 
@@ -4588,6 +4722,10 @@ function _solve_general_periodic_facts_study(
         if use_vsc_diff && n_circ > 0
             circ_shifted, circ_hold_natural = step_circulating_zero_sequence!(cand, out_next)
         end
+        sat_shifted = false
+        if use_vsc_diff && !dc_shifted
+            sat_shifted = step_saturated_polar_manifold!(cand, out_next)
+        end
         if use_vsc_diff
             _general_close_all_vsc_observer_lpfs!(cand, out_next, period_s)
             x_out, _, _ = _general_pack_differential_subspace(out_next)
@@ -4612,7 +4750,7 @@ function _solve_general_periodic_facts_study(
         end
 
         g_vec = x_out
-        if is_new_best && !circ_shifted
+        if is_new_best && !circ_shifted && !sat_shifted
             best_out_next = deepcopy(out_next)
             best_x_out_next = copy(x_out)
             best_g_vec = copy(x_out)
@@ -4639,12 +4777,12 @@ function _solve_general_periodic_facts_study(
         x_template = copy(x_out)
         prev_scaled = scaled_res
 
-        if dc_shifted || circ_shifted || circ_hold_natural
+        if dc_shifted || circ_shifted || sat_shifted || circ_hold_natural
             empty!(R_hist); empty!(X_hist); empty!(T_hist); empty!(S_hist); empty!(G_hist)
             x_cur = copy(x_out)
             has_seq && (seq_cur = copy(seq_out))
             has_thermal && (T_cur_flat = copy(T_target_flat))
-            next_cand_is_pure_output = !(dc_shifted || circ_shifted)
+            next_cand_is_pure_output = !(dc_shifted || circ_shifted || sat_shifted)
             prev_natural_r = nothing
             continue
         end
