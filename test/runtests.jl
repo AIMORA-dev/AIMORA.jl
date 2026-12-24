@@ -27,6 +27,7 @@ include("coupled_upfc_periodic_initialization.jl")
 include("coupled_ipfc_periodic_initialization.jl")
 include("facts_lcc_hvdc_systems.jl")
 include("general_circuit_initialization.jl")
+include("general_circuits_multiconverter_topologies.jl")
 
 @testset "public package isolation" begin
     for module_name in (
