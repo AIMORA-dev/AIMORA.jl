@@ -66,6 +66,7 @@ struct SolverUnavailableResult
 end
 
 const _ACTIVE_SOLVER_BACKEND = Ref{Union{Nothing,AbstractAIMORASolverBackend}}(nothing)
+const _SOLVER_ACTIVE = Ref{Bool}(false)
 const _SOLVER_ACTIVATION_LOCK = ReentrantLock()
 
 function _solver_unavailable_result(
@@ -85,7 +86,7 @@ end
 active_solver_backend() = _ACTIVE_SOLVER_BACKEND[]
 
 """Return `true` only after a backend has completed explicit runtime activation."""
-solver_available() = active_solver_backend() !== nothing
+@inline solver_available() = _SOLVER_ACTIVE[]
 
 """Capabilities implemented by a backend. Backend packages extend this method."""
 solver_capabilities(::AbstractAIMORASolverBackend) = SolverCapability[]
@@ -121,6 +122,7 @@ function activate_solver!(backend::AbstractAIMORASolverBackend)
         SimulationRuns._bind_backend!(backend)
         _install_solver_runtime!(backend)
         _ACTIVE_SOLVER_BACKEND[] = backend
+        _SOLVER_ACTIVE[] = true
         return backend
     end
 end
