@@ -1,5 +1,10 @@
 const ExtendedVSC = AIMORA.SwitchDetailedVSC
 
+struct _CertifiedFilterCapabilityTestBackend <: AIMORA.AbstractAIMORASolverBackend
+    caps::Vector{AIMORA.SolverCapability}
+end
+AIMORA.solver_capabilities(b::_CertifiedFilterCapabilityTestBackend) = b.caps
+
 function sequence_phase_sample(
     angle_rad;
     positive_magnitude_v=0.0,
@@ -685,6 +690,49 @@ end
             @test ig_late.runtime.cumulative_energy_residual_j == e_before
             @test ig_late.runtime.bridge_topology.valves[4].semiconductor_dissipated_energy_j == e4_before
             @test !ig_late.runtime.bridge_topology.valves[4].gate_driver.applied_on
+
+            # Incompatible backends lacking certified_filter_flow_precision_carry >= v"1.0.0"
+            # must be rejected before step execution starts, leaving the integrator intact.
+            @test !E._certified_filter_backend_compatible(nothing)
+            @test E._certified_filter_backend_compatible(AIMORA.active_solver_backend())
+            old_stub = _CertifiedFilterCapabilityTestBackend(AIMORA.SolverCapability[])
+            low_ver_stub = _CertifiedFilterCapabilityTestBackend([
+                AIMORA.SolverCapability(
+                    :certified_filter_flow_precision_carry,
+                    :double_double_endpoint_carry,
+                    :production,
+                    v"0.9.0",
+                ),
+            ])
+            ok_stub = _CertifiedFilterCapabilityTestBackend([
+                AIMORA.SolverCapability(
+                    :certified_filter_flow_precision_carry,
+                    :double_double_endpoint_carry,
+                    :production,
+                    v"1.0.0",
+                ),
+            ])
+            @test !E._certified_filter_backend_compatible(old_stub)
+            @test !E._certified_filter_backend_compatible(low_ver_stub)
+            @test E._certified_filter_backend_compatible(ok_stub)
+
+            ig_compat = E.configure_extended_vsc(
+                p_droop;
+                plant_request=ExtendedVSC.ExtendedVSCPlantRequest(available_active_power_w=p_droop.rated_power_va),
+            )
+            saved_backend = AIMORA._ACTIVE_SOLVER_BACKEND[]
+            try
+                for stub in (nothing, old_stub, low_ver_stub)
+                    AIMORA._ACTIVE_SOLVER_BACKEND[] = stub
+                    @test_throws ArgumentError E._require_certified_filter_backend!()
+                    @test_throws ArgumentError E.advance_extended_vsc!(ig_compat; certified_filter_flow=true)
+                    @test !ig_compat.failed
+                    @test ig_compat.accepted_step_index == 0
+                end
+            finally
+                AIMORA._ACTIVE_SOLVER_BACKEND[] = saved_backend
+            end
+            @test E._require_certified_filter_backend!() === nothing
         end
 
     end

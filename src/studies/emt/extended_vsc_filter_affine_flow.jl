@@ -83,9 +83,43 @@ function _vsc_filter_sqrt(x::_VSCAffineInterval)
     return _VSCAffineInterval(prevfloat(sqrt(x.lo)),nextfloat(sqrt(x.hi)))
 end
 
+const _CERTIFIED_FILTER_PRECISION_CAPABILITY_ID = :certified_filter_flow_precision_carry
+const _CERTIFIED_FILTER_PRECISION_MIN_VERSION = v"1.0.0"
+
+function _certified_filter_backend_compatible(backend)
+    backend === nothing && return false
+    aimora = parentmodule(@__MODULE__)
+    for cap in aimora.solver_capabilities(backend)
+        if cap.id === _CERTIFIED_FILTER_PRECISION_CAPABILITY_ID &&
+           cap.representation === :double_double_endpoint_carry &&
+           cap.fidelity === :production &&
+           cap.version >= _CERTIFIED_FILTER_PRECISION_MIN_VERSION
+            return true
+        end
+    end
+    return false
+end
+
+function _require_certified_filter_backend!()
+    aimora = parentmodule(@__MODULE__)
+    backend = aimora.active_solver_backend()
+    backend === nothing && throw(ArgumentError(
+        "certified_filter_flow requires an active AIMORA solver backend providing " *
+        "capability $(_CERTIFIED_FILTER_PRECISION_CAPABILITY_ID) >= $(_CERTIFIED_FILTER_PRECISION_MIN_VERSION)",
+    ))
+    _certified_filter_backend_compatible(backend) || throw(ArgumentError(
+        "active solver backend $(typeof(backend)) is incompatible with certified_filter_flow: " *
+        "missing required capability $(_CERTIFIED_FILTER_PRECISION_CAPABILITY_ID) " *
+        "(:double_double_endpoint_carry, :production, >= $(_CERTIFIED_FILTER_PRECISION_MIN_VERSION)); " *
+        "upgrade the solver backend to a compatible paired revision before running certified_filter_flow",
+    ))
+    return nothing
+end
+
 function _extended_vsc_filter_affine_flow!(r,left,right;
         gate_time=something(Nonlinear.power_semiconductor_bridge_gate_transition_time(
             r.bridge_topology),Inf))
+    _require_certified_filter_backend!()
     p=r.parameters
     series=p.filter.family===SwitchDetailedVSC.SeriesLFilter && p.wire_form===SwitchDetailedVSC.ThreeWireForm
     lcl=p.filter.family===SwitchDetailedVSC.LCLFilter && p.wire_form===SwitchDetailedVSC.FourWireForm
@@ -506,7 +540,15 @@ function _vsc_filter_affine_commit!(r,winding,poles,result,right,lcl)
     _resolve_extended_vsc_boundary!(r,right)
     _require_extended_vsc_channel_mode!(r,right)
     end_hi=Float64.(result.endings)
-    end_lo=hasproperty(result,:endings_lo) ? Float64.(result.endings_lo) : zeros(Float64,length(end_hi))
+    hasproperty(result,:endings_lo) || throw(EMTHybridGuardCertificationError(
+        :junction_channel,right,right,
+        "certified filter backend returned endpoint state without double-double carry (`endings_lo`)",
+    ))
+    end_lo=Float64.(result.endings_lo)
+    length(end_lo)==length(end_hi) || throw(EMTHybridGuardCertificationError(
+        :junction_channel,right,right,
+        "certified filter backend returned mismatched `endings_lo` length",
+    ))
     delta_bf,external_bf,losses_bf,residual_bf = setprecision(BigFloat,160) do
         e0=_vsc_filter_stored_energy_bf(r,winding,start_hi,start_lo,lcl)
         e1=_vsc_filter_stored_energy_bf(r,winding,end_hi,end_lo,lcl)

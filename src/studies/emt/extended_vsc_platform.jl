@@ -1843,6 +1843,9 @@ function advance_extended_vsc!(integrator::ExtendedVSCIntegrator;
         "extended VSC integrator is terminally failed: $(integrator.last_failure)",
     ))
     integrator.completed && return false
+    if certified_filter_flow && private_network_step === nothing
+        _require_certified_filter_backend!()
+    end
     p = integrator.runtime.parameters
     final_step = round(Int, p.scenario.end_time_s / p.timestep_s)
     integrator.accepted_step_index >= final_step && begin
