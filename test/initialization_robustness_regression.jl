@@ -325,6 +325,28 @@ using AIMORA
         fp_bf1 = compute_initialization_fingerprint((x=bf1,))
         fp_bf2 = compute_initialization_fingerprint((x=bf2,))
         @test fp_bf1.model_sha256 != fp_bf2.model_sha256
+
+        # 7. Redefining a function and changing a value held only in a type parameter both change the fingerprint:
+        model_sha(x) = compute_initialization_fingerprint(x).model_sha256
+        scratch = Module(:InitializationEvidenceScratch)
+        Core.eval(scratch, :(law(u) = 2.0 * u))
+        law = Core.eval(scratch, :law)
+        original = Base.invokelatest(model_sha, (f=law,))
+        @test Base.invokelatest(model_sha, (f=law,)) == original
+        Core.eval(scratch, :(law(u) = 3.0 * u))
+        @test Base.invokelatest(model_sha, (f=law,)) != original
+        @test model_sha((v=Val(1),)) == model_sha((v=Val(1),))
+        @test model_sha((v=Val(1),)) != model_sha((v=Val(2),))
+
+        # 8. The default engine revision covers every engine source file, including the initialization solver:
+        source = mktempdir()
+        cp(joinpath(pkgdir(AIMORA), "src"), source; force=true)
+        chmod(source, 0o755; recursive=true)
+        solver_file = joinpath(source, "studies", "emt", "consistent_initialization", "general_framework.jl")
+        before = AIMORA._engine_source_revision(source)
+        @test before == AIMORA._engine_source_revision(source)
+        open(io -> println(io, "# changed"), solver_file, "a")
+        @test AIMORA._engine_source_revision(source) != before
     end
 
     if AIMORA.solver_available()

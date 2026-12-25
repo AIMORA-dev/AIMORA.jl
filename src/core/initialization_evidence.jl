@@ -60,26 +60,27 @@ const _ENGINE_REVISION_CACHE = Ref{Union{Nothing,String}}(nothing)
 function _default_engine_revision()::String
     cached = _ENGINE_REVISION_CACHE[]
     cached !== nothing && return cached
-    pkg_dir = dirname(@__DIR__)
+    rev = _engine_source_revision(dirname(@__DIR__))
+    _ENGINE_REVISION_CACHE[] = rev
+    return rev
+end
+
+function _engine_source_revision(pkg_dir::AbstractString)::String
     ctx = SHA.SHA256_CTX()
     SHA.update!(ctx, b"aimora_engine_rev_v1\n")
-    for rel in (
-        "AIMORA.jl",
-        joinpath("core", "model_initialization.jl"),
-        joinpath("core", "initialization_evidence.jl"),
-        joinpath("solver_api", "backend.jl"),
-    )
-        path = joinpath(pkg_dir, rel)
-        if isfile(path)
-            SHA.update!(ctx, Vector{UInt8}(codeunits(rel)))
+    # Any engine source file can change the numerical result, so all of them count.
+    for (directory, subdirectories, files) in walkdir(pkg_dir)
+        sort!(subdirectories)
+        for file in sort!(files)
+            endswith(file, ".jl") || continue
+            path = joinpath(directory, file)
+            SHA.update!(ctx, Vector{UInt8}(codeunits(replace(relpath(path, pkg_dir), '\\' => '/'))))
             SHA.update!(ctx, b"\0")
             SHA.update!(ctx, read(path))
             SHA.update!(ctx, b"\n")
         end
     end
-    rev = "aimora-src-" * bytes2hex(SHA.digest!(ctx))[1:16]
-    _ENGINE_REVISION_CACHE[] = rev
-    return rev
+    return "aimora-src-" * bytes2hex(SHA.digest!(ctx))[1:16]
 end
 
 function _default_solver_revision(backend)::String
@@ -122,6 +123,29 @@ end
 function _canonical_type_tag(x)::String
     T = typeof(x)
     return string(Base.parentmodule(T), ".", nameof(T))
+end
+
+# `:module => nothing` prints fully qualified names, so the text does not depend on what `Main` imports.
+_canonical_type_string(T)::String = sprint(show, T; context=:module => nothing)
+
+# Feed the lowered body of each method that the function's own module defines, so redefining the
+# function changes the digest. Code that the function calls is not followed.
+function _feed_function_code!(ctx::SHA.SHA256_CTX, f::Function)
+    if f isa Core.Builtin
+        SHA.update!(ctx, Vector{UInt8}(codeunits(string(f, ";"))))
+        return nothing
+    end
+    owner = parentmodule(typeof(f))
+    for method in methods(f)
+        method.module === owner || continue
+        SHA.update!(ctx, Vector{UInt8}(codeunits(string(_canonical_type_string(method.sig), "="))))
+        if isdefined(method, :source) && method.source !== nothing
+            code = Base.uncompressed_ast(method).code
+            SHA.update!(ctx, Vector{UInt8}(codeunits(sprint(show, code; context=:module => nothing))))
+        end
+        SHA.update!(ctx, b";")
+    end
+    return nothing
 end
 
 function _feed_canonical_bytes!(ctx::SHA.SHA256_CTX, x, seen::IdDict{Any,Int})
@@ -197,6 +221,7 @@ function _feed_canonical_bytes!(ctx::SHA.SHA256_CTX, x, seen::IdDict{Any,Int})
         T = typeof(x)
         SHA.update!(ctx, b"Fn:")
         SHA.update!(ctx, Vector{UInt8}(codeunits(string(T, "{"))))
+        _feed_function_code!(ctx, x)
         # Hash captured closure fields so closures with distinct captured values never collide.
         for fname in fieldnames(T)
             SHA.update!(ctx, Vector{UInt8}(codeunits(String(fname))))
@@ -261,8 +286,9 @@ function _feed_canonical_bytes!(ctx::SHA.SHA256_CTX, x, seen::IdDict{Any,Int})
         end
         seen[x] = length(seen) + 1
     end
+    # The full type, because a value such as `Val(1)` exists only as a type parameter.
     SHA.update!(ctx, b"St:")
-    SHA.update!(ctx, Vector{UInt8}(codeunits(_canonical_type_tag(x))))
+    SHA.update!(ctx, Vector{UInt8}(codeunits(_canonical_type_string(T))))
     SHA.update!(ctx, b"{")
     for fname in fieldnames(T)
         SHA.update!(ctx, Vector{UInt8}(codeunits(String(fname))))
