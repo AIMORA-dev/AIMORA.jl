@@ -21,9 +21,10 @@ end
     sig.peak_voltage_v * sin(2.0 * pi * sig.frequency_hz * t - 2.0 * pi * (sig.phase_index - 1) / 3.0)
 
 mutable struct _HVDCTerminalController
-    dc_integral_a::Float64
-    v_mod::NTuple{3,Float64}
+    dc_integral_a::Vector{Float64}
+    v_mod::Vector{NTuple{3,Float64}}
     last_control_tick::Int
+    control_update_count::Int
     blocked::Bool
     overcurrent_tripped::Bool
 end
@@ -606,7 +607,16 @@ function prepare_vsc_hvdc_system(study::VSCHVDCSystems.SwitchingDetailedVSCHVDCS
         ),
     )
 
-    controllers = [_HVDCTerminalController(0.0, (0.0, 0.0, 0.0), -1, false, false) for _ in 1:nt]
+    controllers = [
+        _HVDCTerminalController(
+            zeros(Float64, length(station_poles[ti])),
+            fill((0.0, 0.0, 0.0), length(station_poles[ti])),
+            -1,
+            0,
+            false,
+            false,
+        ) for ti in 1:nt
+    ]
     rt = _HVDCRuntime(
         study, network, station_poles, controllers, dc_line_runtimes, chopper_runtimes,
         fault_sw, fault_res, study.start_time_s, 0.0, 0.0, 0.0, 0.0, true,
@@ -620,18 +630,17 @@ function prepare_vsc_hvdc_system(study::VSCHVDCSystems.SwitchingDetailedVSCHVDCS
     return ig
 end
 
-function _update_hvdc_controllers_and_protection!(rt::_HVDCRuntime, t::Float64, dt::Float64)
+function _update_hvdc_protection!(rt::_HVDCRuntime, t::Float64)
     v = nonlinear_linear_system(rt.network).v
     topo_changed = false
 
-    # 1. Terminal controllers + blocking/deblocking protection
+    # 1. Terminal scheduled/overcurrent block and deblock protection (runs every step)
     for (ti, term) in enumerate(rt.study.terminals)
         ctrl = rt.controllers[ti]
         poles = rt.station_poles[ti]
         max_iac = maximum(pu -> maximum(b -> abs(b.i_last), pu.filter_branches), poles)
-        max_idc = maximum(pu -> abs(pu.smoothing_pos.i_last), poles)
+        max_idc = maximum(pu -> max(abs(pu.smoothing_pos.i_last), abs(pu.smoothing_neg.i_last)), poles)
 
-        # Scheduled or overcurrent block / deblock
         if !ctrl.blocked && (t >= term.block_time_s && t < term.deblock_time_s)
             ctrl.blocked = true
             topo_changed = true
@@ -651,50 +660,6 @@ function _update_hvdc_controllers_and_protection!(rt::_HVDCRuntime, t::Float64, 
             push!(rt.events, VSCHVDCSystems.VSCHVDCEventRecord(
                 t, :terminal_deblock, term.identity, true, "scheduled converter deblock/restart",
             ))
-        end
-
-        vdc_tot = max(sum(v[pu.dc_bus_pos_node] - v[pu.dc_bus_neg_node] for pu in poles), 100.0)
-        half_vdc_pole = max(0.5 * (v[poles[1].dc_pos_node] - v[poles[1].dc_neg_node]), 50.0)
-        theta = 2.0 * pi * term.ac_frequency_hz * t
-        pu = poles[1]
-        v_neut = pu.ac_neutral_node == 0 ? 0.0 : v[pu.ac_neutral_node]
-        vp1, vp2, vp3 = v[pu.ac_pcc_nodes[1]] - v_neut, v[pu.ac_pcc_nodes[2]] - v_neut, v[pu.ac_pcc_nodes[3]] - v_neut
-        # dq transform
-        s0, s1, s2 = sin(theta), sin(theta - 2.0 * pi / 3.0), sin(theta - 4.0 * pi / 3.0)
-        c0, c1, c2 = cos(theta), cos(theta - 2.0 * pi / 3.0), cos(theta - 4.0 * pi / 3.0)
-        vd = (2.0 / 3.0) * (vp1 * s0 + vp2 * s1 + vp3 * s2)
-        vq = (2.0 / 3.0) * (vp1 * c0 + vp2 * c1 + vp3 * c2)
-        v_mag = max(hypot(vd, vq), 50.0)
-
-        p_cmd = if term.control_mode === VSCHVDCSystems.DCVoltageRegulatingTerminal
-            vdc_err = term.dc_voltage_reference_v - vdc_tot
-            ctrl.dc_integral_a = clamp(ctrl.dc_integral_a + 120.0 * vdc_err * dt, -term.vsc_parameters.rated_power_va, term.vsc_parameters.rated_power_va)
-            clamp(400.0 * vdc_err + ctrl.dc_integral_a, -0.9 * term.vsc_parameters.rated_power_va, 0.9 * term.vsc_parameters.rated_power_va)
-        elseif term.control_mode === VSCHVDCSystems.DCVoltageDroopTerminal
-            clamp(
-                term.active_power_reference_w - term.dc_droop_gain_w_per_v * (vdc_tot - term.dc_voltage_reference_v),
-                -0.9 * term.vsc_parameters.rated_power_va,
-                0.9 * term.vsc_parameters.rated_power_va,
-            )
-        else
-            clamp(term.active_power_reference_w, -0.9 * term.vsc_parameters.rated_power_va, 0.9 * term.vsc_parameters.rated_power_va)
-        end
-
-        # Positive p_cmd draws active power from AC into DC -> filter current from pole to PCC is negative
-        p_per_pole = p_cmd / length(poles)
-        q_per_pole = term.reactive_power_reference_var / length(poles)
-        id_ref = clamp(-(2.0 / 3.0) * p_per_pole / v_mag, -0.85 * term.vsc_parameters.current_limit_a, 0.85 * term.vsc_parameters.current_limit_a)
-        iq_ref = clamp(-(2.0 / 3.0) * q_per_pole / v_mag, -0.85 * term.vsc_parameters.current_limit_a, 0.85 * term.vsc_parameters.current_limit_a)
-        i_ref = (id_ref * s0 + iq_ref * c0, id_ref * s1 + iq_ref * c1, id_ref * s2 + iq_ref * c2)
-        ctrl.v_mod = ntuple(3) do ph
-            if term.control_mode === VSCHVDCSystems.GridFormingACVoltageTerminal
-                v_ref_ph = term.ac_source_phase_peak_voltage_v * sin(theta - 2.0 * pi * (ph - 1) / 3.0)
-                clamp(v_ref_ph / half_vdc_pole, -0.92, 0.92)
-            else
-                i_sh = pu.filter_branches[ph].i_last
-                v_cmd = (v[pu.ac_pcc_nodes[ph]] - v_neut) + 10.0 * (i_ref[ph] - i_sh)
-                clamp(v_cmd / half_vdc_pole, -0.92, 0.92)
-            end
         end
     end
 
@@ -750,6 +715,67 @@ function _update_hvdc_controllers_and_protection!(rt::_HVDCRuntime, t::Float64, 
     return topo_changed
 end
 
+function _update_hvdc_terminal_controller!(rt::_HVDCRuntime, ti::Int, t::Float64, ctrl_dt::Float64)
+    v = nonlinear_linear_system(rt.network).v
+    term = rt.study.terminals[ti]
+    ctrl = rt.controllers[ti]
+    poles = rt.station_poles[ti]
+    n_poles = length(poles)
+    vdc_ref_pole = term.dc_voltage_reference_v / n_poles
+    p_rated_pole = term.vsc_parameters.rated_power_va / n_poles
+    theta = 2.0 * pi * term.ac_frequency_hz * t
+    s0, s1, s2 = sin(theta), sin(theta - 2.0 * pi / 3.0), sin(theta - 4.0 * pi / 3.0)
+    c0, c1, c2 = cos(theta), cos(theta - 2.0 * pi / 3.0), cos(theta - 4.0 * pi / 3.0)
+
+    # Control each pole independently from its own DC bus voltage, AC PCC voltages, and filter currents
+    for (pi_idx, pu) in enumerate(poles)
+        vdc_pole = max(v[pu.dc_bus_pos_node] - v[pu.dc_bus_neg_node], 100.0)
+        half_vdc_pole = max(0.5 * (v[pu.dc_pos_node] - v[pu.dc_neg_node]), 50.0)
+        v_neut = pu.ac_neutral_node == 0 ? 0.0 : v[pu.ac_neutral_node]
+        vp1 = v[pu.ac_pcc_nodes[1]] - v_neut
+        vp2 = v[pu.ac_pcc_nodes[2]] - v_neut
+        vp3 = v[pu.ac_pcc_nodes[3]] - v_neut
+        vd = (2.0 / 3.0) * (vp1 * s0 + vp2 * s1 + vp3 * s2)
+        vq = (2.0 / 3.0) * (vp1 * c0 + vp2 * c1 + vp3 * c2)
+        v_mag = max(hypot(vd, vq), 50.0)
+
+        p_per_pole = if term.control_mode === VSCHVDCSystems.DCVoltageRegulatingTerminal
+            vdc_err = vdc_ref_pole - vdc_pole
+            ctrl.dc_integral_a[pi_idx] = clamp(
+                ctrl.dc_integral_a[pi_idx] + 120.0 * vdc_err * ctrl_dt,
+                -p_rated_pole,
+                p_rated_pole,
+            )
+            clamp(400.0 * vdc_err + ctrl.dc_integral_a[pi_idx], -0.9 * p_rated_pole, 0.9 * p_rated_pole)
+        elseif term.control_mode === VSCHVDCSystems.DCVoltageDroopTerminal
+            clamp(
+                (term.active_power_reference_w / n_poles) - term.dc_droop_gain_w_per_v * (vdc_pole - vdc_ref_pole),
+                -0.9 * p_rated_pole,
+                0.9 * p_rated_pole,
+            )
+        else
+            clamp(term.active_power_reference_w / n_poles, -0.9 * p_rated_pole, 0.9 * p_rated_pole)
+        end
+
+        q_per_pole = term.reactive_power_reference_var / n_poles
+        id_ref = clamp(-(2.0 / 3.0) * p_per_pole / v_mag, -0.85 * term.vsc_parameters.current_limit_a, 0.85 * term.vsc_parameters.current_limit_a)
+        iq_ref = clamp(-(2.0 / 3.0) * q_per_pole / v_mag, -0.85 * term.vsc_parameters.current_limit_a, 0.85 * term.vsc_parameters.current_limit_a)
+        i_ref = (id_ref * s0 + iq_ref * c0, id_ref * s1 + iq_ref * c1, id_ref * s2 + iq_ref * c2)
+        ctrl.v_mod[pi_idx] = ntuple(3) do ph
+            if term.control_mode === VSCHVDCSystems.GridFormingACVoltageTerminal
+                v_ref_ph = term.ac_source_phase_peak_voltage_v * sin(theta - 2.0 * pi * (ph - 1) / 3.0)
+                clamp(v_ref_ph / half_vdc_pole, -0.92, 0.92)
+            else
+                i_sh = pu.filter_branches[ph].i_last
+                v_cmd = (v[pu.ac_pcc_nodes[ph]] - v_neut) + 10.0 * (i_ref[ph] - i_sh)
+                clamp(v_cmd / half_vdc_pole, -0.92, 0.92)
+            end
+        end
+    end
+    ctrl.control_update_count += 1
+    return nothing
+end
+
 """Advance a switching-detailed VSC-HVDC integrator by one fixed timestep with atomic rollback."""
 function advance_vsc_hvdc_system!(ig::VSCHVDCIntegrator)
     ig.failed && throw(ArgumentError("cannot advance a failed VSC-HVDC integrator"))
@@ -763,18 +789,17 @@ function advance_vsc_hvdc_system!(ig::VSCHVDCIntegrator)
     backup = deepcopy(rt)
 
     try
-        p0 = rt.study.terminals[1].vsc_parameters
-        ctrl_steps = max(1, round(Int, p0.controller.control_period_s / dt))
-        ctrl_tick = div(ig.accepted_step_index, ctrl_steps)
-        prot_changed = false
-        if ctrl_tick != rt.controllers[1].last_control_tick
-            prot_changed = _update_hvdc_controllers_and_protection!(rt, t_prev, ctrl_steps * dt)
-            for ctrl in rt.controllers
+        # Protection and chopper checks run every step for fast DC fault selectivity;
+        # each terminal's sampled controller runs strictly on its own control_period_s tick.
+        prot_changed = _update_hvdc_protection!(rt, t_prev)
+        for (ti, term) in enumerate(rt.study.terminals)
+            ctrl = rt.controllers[ti]
+            ctrl_steps = max(1, round(Int, term.vsc_parameters.controller.control_period_s / dt))
+            ctrl_tick = div(ig.accepted_step_index, ctrl_steps)
+            if ctrl_tick != ctrl.last_control_tick
+                _update_hvdc_terminal_controller!(rt, ti, t_prev, ctrl_steps * dt)
                 ctrl.last_control_tick = ctrl_tick
             end
-        else
-            # Protection and chopper checks run every step for fast DC fault selectivity
-            prot_changed = _update_hvdc_controllers_and_protection!(rt, t_prev, dt)
         end
 
         linear = nonlinear_linear_system(rt.network)
@@ -783,9 +808,9 @@ function advance_vsc_hvdc_system!(ig::VSCHVDCIntegrator)
             fc = rt.study.terminals[ti].vsc_parameters.carrier_frequency_hz
             car = _hvdc_carrier(t_prev, fc)
             ctrl = rt.controllers[ti]
-            for pu in poles
+            for (pi_idx, pu) in enumerate(poles)
                 gate_or_cond_changed |= _apply_hvdc_gates_and_sync!(
-                    pu, ctrl.v_mod, car, ctrl.blocked, linear, t_prev, dt,
+                    pu, ctrl.v_mod[pi_idx], car, ctrl.blocked, linear, t_prev, dt,
                 )
             end
         end
@@ -894,7 +919,10 @@ function write_vsc_hvdc_checkpoint(path::AbstractString, ig::VSCHVDCIntegrator)
     return String(path)
 end
 
-function read_vsc_hvdc_checkpoint(path::AbstractString)
+function read_vsc_hvdc_checkpoint(
+    path::AbstractString;
+    expected_study::Union{Nothing,VSCHVDCSystems.SwitchingDetailedVSCHVDCStudy}=nothing,
+)
     bytes = read(path)
     mlen = length(_VSC_HVDC_CHECKPOINT_MAGIC)
     hlen = mlen + sizeof(UInt32) + 32
@@ -911,6 +939,14 @@ function read_vsc_hvdc_checkpoint(path::AbstractString)
     obj = Serialization.deserialize(IOBuffer(payload))
     obj.schema == _VSC_HVDC_CHECKPOINT_SCHEMA ||
         throw(ArgumentError("mismatched VSC-HVDC checkpoint payload schema"))
+    actual_sig = VSCHVDCSystems.vsc_hvdc_signature(obj.integrator.runtime.study)
+    obj.signature == actual_sig ||
+        throw(ArgumentError("VSC-HVDC checkpoint study signature does not match embedded study"))
+    if expected_study !== nothing
+        expected_sig = VSCHVDCSystems.vsc_hvdc_signature(expected_study)
+        obj.signature == expected_sig ||
+            throw(ArgumentError("VSC-HVDC checkpoint study signature does not match expected study"))
+    end
     return obj.integrator
 end
 
@@ -943,11 +979,14 @@ function execute_general_model_initialization(
         pole_topology=study.pole_topology,
         terminal_count=length(study.terminals),
         strategy=sel.selected_strategy,
+        status=:warmup_only,
         warmup_steps=steps,
         terminal_dc_voltage_v=vdc_vec,
         last_kcl_residual_a=ig.runtime.last_kcl_residual_a,
         signature_sha256=VSCHVDCSystems.vsc_hvdc_signature(study),
-        converged=isfinite(ig.runtime.last_kcl_residual_a) && ig.runtime.last_kcl_residual_a <= 1.0e-5,
+        periodic_equilibrium_verified=false,
+        converged=missing,
+        reason="fixed-step warmup only; full periodic boundary-value shooting is not yet claimed",
     )
     return engine.InitializedModelResult(ig, sel, roles, report)
 end

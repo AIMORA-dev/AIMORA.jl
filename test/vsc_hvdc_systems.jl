@@ -294,17 +294,29 @@ end
 
         @testset "Point-to-point asynchronous 50/60 Hz symmetric monopole VSC-HVDC and cold restart" begin
             init_p2p = AIMORA.initialize_model(study_p2p; periodic_warmup_steps=10)
-            @test init_p2p.report.converged
+            @test init_p2p.report.status === :warmup_only
+            @test ismissing(init_p2p.report.converged)
+            @test !init_p2p.report.periodic_equilibrium_verified
+            @test init_p2p.report.last_kcl_residual_a <= 1.0e-5
             ig = init_p2p.prepared
             tr1 = E.run_vsc_hvdc_system!(ig; stop_time_s=0.35e-3)
             @test maximum(abs, tr1.kcl_residual_a) <= 1.0e-6
             @test all(v -> 650.0 < v < 950.0, tr1.terminal_dc_voltage_v)
             @test all(isfinite, tr1.energy_balance_residual_j)
 
+            # Verify each terminal controller ran strictly on its own sampled control period (not every EMT step)
+            for (ti, term) in enumerate(study_p2p.terminals)
+                ctrl_steps = max(1, round(Int, term.vsc_parameters.controller.control_period_s / ig.timestep_s))
+                expected_updates = div(ig.accepted_step_index - 1, ctrl_steps) + 1
+                @test ig.runtime.controllers[ti].control_update_count == expected_updates
+                @test ig.runtime.controllers[ti].control_update_count < ig.accepted_step_index
+            end
+
             mktempdir() do dir
                 ckpt = joinpath(dir, "hvdc_p2p.ckpt")
                 E.write_vsc_hvdc_checkpoint(ckpt, ig)
-                ig_rt = E.read_vsc_hvdc_checkpoint(ckpt)
+                @test_throws ArgumentError E.read_vsc_hvdc_checkpoint(ckpt; expected_study=study_bipole)
+                ig_rt = E.read_vsc_hvdc_checkpoint(ckpt; expected_study=study_p2p)
                 tr_a = E.run_vsc_hvdc_system!(ig; stop_time_s=0.50e-3)
                 tr_b = E.run_vsc_hvdc_system!(ig_rt; stop_time_s=0.50e-3)
                 @test tr_a.terminal_dc_voltage_v == tr_b.terminal_dc_voltage_v
@@ -315,13 +327,15 @@ end
 
         @testset "Point-to-point bipole VSC-HVDC with metallic return and cold restart" begin
             ig_bi = E.prepare_vsc_hvdc_system(study_bipole)
+            @test length(ig_bi.runtime.controllers[1].v_mod) == 2
+            @test length(ig_bi.runtime.controllers[1].dc_integral_a) == 2
             tr_bi = E.run_vsc_hvdc_system!(ig_bi; stop_time_s=0.25e-3)
             @test maximum(abs, tr_bi.kcl_residual_a) <= 1.0e-6
             @test all(v -> 1300.0 < v < 1900.0, tr_bi.terminal_dc_voltage_v)
             mktempdir() do dir
                 ckpt = joinpath(dir, "hvdc_bipole.ckpt")
                 E.write_vsc_hvdc_checkpoint(ckpt, ig_bi)
-                ig_rt = E.read_vsc_hvdc_checkpoint(ckpt)
+                ig_rt = E.read_vsc_hvdc_checkpoint(ckpt; expected_study=study_bipole)
                 tr_a = E.run_vsc_hvdc_system!(ig_bi; stop_time_s=0.35e-3)
                 tr_b = E.run_vsc_hvdc_system!(ig_rt; stop_time_s=0.35e-3)
                 @test tr_a.terminal_dc_voltage_v == tr_b.terminal_dc_voltage_v
