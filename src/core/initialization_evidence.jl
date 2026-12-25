@@ -1,6 +1,6 @@
 import SHA
 
-"""Reproducible cryptographic fingerprint binding an accepted initialization result to its physical model, policy, and execution semantics."""
+"""Reproducible cryptographic fingerprint binding an accepted initialization result to its physical model, policy, options, and execution semantics."""
 struct InitializationEvidenceFingerprint
     schema::Symbol
     target_type::String
@@ -13,7 +13,7 @@ struct InitializationEvidenceFingerprint
     preserve_hardware_fixed_grid::Bool
 end
 
-"""Versioned cache entry pairing an initialization fingerprint with its accepted result and provenance metadata."""
+"""Versioned cache entry pairing an initialization fingerprint with an isolated snapshot of its accepted result and provenance metadata."""
 struct InitializationEvidenceRecord
     fingerprint::InitializationEvidenceFingerprint
     selection::ModelInitializationSelection
@@ -47,12 +47,77 @@ end
 export InitializationEvidenceFingerprint,
        InitializationEvidenceRecord,
        InitializationEvidenceCache,
+       initialization_fingerprint_payload,
        compute_initialization_fingerprint,
        initialization_evidence_compatible,
        lookup_initialization_evidence,
        record_initialization_evidence!,
        invalidate_initialization_evidence!,
        initialize_model_with_evidence
+
+const _ENGINE_REVISION_CACHE = Ref{Union{Nothing,String}}(nothing)
+
+function _default_engine_revision()::String
+    cached = _ENGINE_REVISION_CACHE[]
+    cached !== nothing && return cached
+    pkg_dir = dirname(@__DIR__)
+    ctx = SHA.SHA256_CTX()
+    SHA.update!(ctx, b"aimora_engine_rev_v1\n")
+    for rel in (
+        "AIMORA.jl",
+        joinpath("core", "model_initialization.jl"),
+        joinpath("core", "initialization_evidence.jl"),
+        joinpath("solver_api", "backend.jl"),
+    )
+        path = joinpath(pkg_dir, rel)
+        if isfile(path)
+            SHA.update!(ctx, Vector{UInt8}(codeunits(rel)))
+            SHA.update!(ctx, b"\0")
+            SHA.update!(ctx, read(path))
+            SHA.update!(ctx, b"\n")
+        end
+    end
+    rev = "aimora-src-" * bytes2hex(SHA.digest!(ctx))[1:16]
+    _ENGINE_REVISION_CACHE[] = rev
+    return rev
+end
+
+function _default_solver_revision(backend)::String
+    backend === nothing && return "open_core:none"
+    meta = try
+        backend_metadata(backend)
+    catch
+        nothing
+    end
+    name_str = meta isa NamedTuple && hasproperty(meta, :name) ? string(meta.name) : _canonical_type_tag(backend)
+    ver_str = meta isa NamedTuple && hasproperty(meta, :version) ? string(meta.version) : "0.0.0"
+    sig_hex = try
+        sig = _solver_checkpoint_source_signature(backend)
+        sig isa AbstractVector{UInt8} ? bytes2hex(sig)[1:16] : string(sig)
+    catch
+        "nosig"
+    end
+    return string(name_str, "@", ver_str, ":", sig_hex)
+end
+
+function _resolve_revisions(
+    engine_revision::Union{Nothing,AbstractString},
+    solver_revision::Union{Nothing,AbstractString},
+    backend;
+    require_nonempty::Bool=false,
+)
+    eng = engine_revision === nothing ? _default_engine_revision() : String(engine_revision)
+    sol = solver_revision === nothing ? _default_solver_revision(backend) : String(solver_revision)
+    if require_nonempty
+        isempty(strip(eng)) && throw(ArgumentError(
+            "engine_revision must be non-empty when caching or looking up initialization evidence",
+        ))
+        isempty(strip(sol)) && throw(ArgumentError(
+            "solver_revision must be non-empty when caching or looking up initialization evidence",
+        ))
+    end
+    return eng, sol
+end
 
 function _canonical_type_tag(x)::String
     T = typeof(x)
@@ -80,13 +145,39 @@ function _feed_canonical_bytes!(ctx::SHA.SHA256_CTX, x, seen::IdDict{Any,Int})
         SHA.update!(ctx, b"I:")
         SHA.update!(ctx, Vector{UInt8}(codeunits(string(typeof(x), ":", x, ";"))))
         return nothing
-    elseif x isa AbstractFloat
-        v = Float64(x)
-        # Normalize -0.0 to +0.0 and canonicalize NaN while keeping bit-exact sensitivity to finite values.
-        bits = isnan(v) ? UInt64(0x7ff8000000000000) : (v == 0.0 ? UInt64(0) : reinterpret(UInt64, v))
-        SHA.update!(ctx, b"F:")
+    elseif x isa Float64
+        bits = isnan(x) ? UInt64(0x7ff8000000000000) : (x == 0.0 ? UInt64(0) : reinterpret(UInt64, x))
+        SHA.update!(ctx, b"F64:")
         SHA.update!(ctx, reinterpret(UInt8, [htol(bits)]))
         SHA.update!(ctx, b";")
+        return nothing
+    elseif x isa Float32
+        bits = isnan(x) ? UInt32(0x7fc00000) : (x == 0.0f0 ? UInt32(0) : reinterpret(UInt32, x))
+        SHA.update!(ctx, b"F32:")
+        SHA.update!(ctx, reinterpret(UInt8, [htol(bits)]))
+        SHA.update!(ctx, b";")
+        return nothing
+    elseif x isa Float16
+        bits = isnan(x) ? UInt16(0x7e00) : (x == Float16(0) ? UInt16(0) : reinterpret(UInt16, x))
+        SHA.update!(ctx, b"F16:")
+        SHA.update!(ctx, reinterpret(UInt8, [htol(bits)]))
+        SHA.update!(ctx, b";")
+        return nothing
+    elseif x isa BigFloat
+        SHA.update!(ctx, b"BF:")
+        if isnan(x)
+            SHA.update!(ctx, Vector{UInt8}(codeunits(string(precision(x), ":NaN;"))))
+        elseif iszero(x)
+            SHA.update!(ctx, Vector{UInt8}(codeunits(string(precision(x), ":0;"))))
+        elseif isinf(x)
+            SHA.update!(ctx, Vector{UInt8}(codeunits(string(precision(x), ":", signbit(x) ? "-Inf;" : "+Inf;"))))
+        else
+            SHA.update!(ctx, Vector{UInt8}(codeunits(string(precision(x), ":", string(x), ";"))))
+        end
+        return nothing
+    elseif x isa AbstractFloat
+        SHA.update!(ctx, b"F:")
+        SHA.update!(ctx, Vector{UInt8}(codeunits(string(_canonical_type_tag(x), ":", isnan(x) ? "NaN" : (iszero(x) ? "0" : string(x)), ";"))))
         return nothing
     elseif x isa Complex
         SHA.update!(ctx, b"C(")
@@ -103,8 +194,20 @@ function _feed_canonical_bytes!(ctx::SHA.SHA256_CTX, x, seen::IdDict{Any,Int})
         SHA.update!(ctx, Vector{UInt8}(codeunits(string(x, ";"))))
         return nothing
     elseif x isa Function
+        T = typeof(x)
         SHA.update!(ctx, b"Fn:")
-        SHA.update!(ctx, Vector{UInt8}(codeunits(string(typeof(x), ";"))))
+        SHA.update!(ctx, Vector{UInt8}(codeunits(string(T, "{"))))
+        # Hash captured closure fields so closures with distinct captured values never collide.
+        for fname in fieldnames(T)
+            SHA.update!(ctx, Vector{UInt8}(codeunits(String(fname))))
+            SHA.update!(ctx, b"=")
+            if isdefined(x, fname)
+                _feed_canonical_bytes!(ctx, getfield(x, fname), seen)
+            else
+                SHA.update!(ctx, b"#undef;")
+            end
+        end
+        SHA.update!(ctx, b"};")
         return nothing
     elseif x isa Tuple
         SHA.update!(ctx, b"Tu[")
@@ -124,7 +227,7 @@ function _feed_canonical_bytes!(ctx::SHA.SHA256_CTX, x, seen::IdDict{Any,Int})
         return nothing
     elseif x isa AbstractArray
         SHA.update!(ctx, b"A[")
-        SHA.update!(ctx, Vector{UInt8}(codeunits(string(size(x), ":"))))
+        SHA.update!(ctx, Vector{UInt8}(codeunits(string(eltype(x), ":", size(x), ":"))))
         for item in x
             _feed_canonical_bytes!(ctx, item, seen)
         end
@@ -180,7 +283,8 @@ function _canonical_sha256(x)::String
     return bytes2hex(SHA.digest!(ctx))
 end
 
-function _fingerprint_target_object(target)
+"""Return the canonical model payload hashed by `compute_initialization_fingerprint`; study types may specialize this hook to expose a stable public state/parameter description."""
+function initialization_fingerprint_payload(target)
     if hasproperty(target, :runtime) && hasproperty(target.runtime, :study)
         return target.runtime.study
     end
@@ -192,21 +296,62 @@ function _backend_descriptor_string(backend)::String
     return string(_canonical_type_tag(backend))
 end
 
-"""Compute a reproducible SHA-256 initialization fingerprint binding model physics, policy, scheduling, precision, and backend semantics."""
+function _canonical_options_pairs(extra_options)
+    pairs_vec = Pair{Symbol,Any}[Symbol(k) => v for (k, v) in pairs(extra_options)]
+    sort!(pairs_vec; by=p -> String(p.first))
+    return Tuple(pairs_vec)
+end
+
+function _initialization_result_converged(result)::Bool
+    result === nothing && return false
+    if result isa InitializedModelResult
+        result.prepared === nothing && return false
+        rep = result.report
+        rep === nothing && return false
+        if hasproperty(rep, :converged)
+            return rep.converged === true
+        elseif hasproperty(rep, :status)
+            return rep.status === :converged
+        end
+        return result.selection.selected_strategy === SteadyStateInitialization
+    end
+    if hasproperty(result, :converged)
+        return result.converged === true
+    elseif hasproperty(result, :status)
+        return result.status === :converged
+    elseif hasproperty(result, :report) && result.report !== nothing
+        return _initialization_result_converged(result.report)
+    end
+    return true
+end
+
+function _clone_evidence_record(record::InitializationEvidenceRecord)::InitializationEvidenceRecord
+    return InitializationEvidenceRecord(
+        record.fingerprint,
+        deepcopy(record.selection),
+        deepcopy(record.result),
+        record.clean_seed,
+        record.recorded_at_utc,
+    )
+end
+
+"""Compute a reproducible SHA-256 initialization fingerprint binding model physics, policy, keyword options, scheduling, precision, and backend revisions."""
 function compute_initialization_fingerprint(
     target;
     policy::ModelInitializationPolicy=ModelInitializationPolicy(),
     backend=active_solver_backend(),
     numerical_precision::Symbol=:Float64,
     execution_backend_id::Symbol=:cpu,
-    engine_revision::AbstractString="",
-    solver_revision::AbstractString="",
+    engine_revision::Union{Nothing,AbstractString}=nothing,
+    solver_revision::Union{Nothing,AbstractString}=nothing,
+    extra_options::NamedTuple=NamedTuple(),
 )::InitializationEvidenceFingerprint
-    canonical_target = _fingerprint_target_object(target)
+    canonical_target = initialization_fingerprint_payload(target)
     target_type = _canonical_type_tag(canonical_target)
     model_sha = _canonical_sha256(canonical_target)
-    policy_sha = _canonical_sha256(policy)
+    policy_sha = _canonical_sha256((policy=policy, extra_options=_canonical_options_pairs(extra_options)))
 
+    eng_rev, sol_rev = _resolve_revisions(engine_revision, solver_revision, backend; require_nonempty=false)
     backend_name = _backend_descriptor_string(backend)
     semantics_payload = (
         solver_backend=backend_name,
@@ -215,14 +360,14 @@ function compute_initialization_fingerprint(
         preserve_hardware_fixed_grid=policy.preserve_hardware_fixed_grid,
         adaptive_substepping=policy.adaptive_substepping,
         subtick_switching_resolution=policy.subtick_switching_resolution,
-        engine_revision=String(engine_revision),
-        solver_revision=String(solver_revision),
+        engine_revision=eng_rev,
+        solver_revision=sol_rev,
     )
     semantics_sha = _canonical_sha256(semantics_payload)
 
     combined_ctx = SHA.SHA256_CTX()
     for part in (
-        "aimora_initialization_evidence_fingerprint_v1",
+        "aimora_initialization_evidence_fingerprint_v2",
         target_type,
         model_sha,
         policy_sha,
@@ -234,7 +379,7 @@ function compute_initialization_fingerprint(
     combined_sha = bytes2hex(SHA.digest!(combined_ctx))
 
     return InitializationEvidenceFingerprint(
-        :aimora_initialization_evidence_fingerprint_v1,
+        :aimora_initialization_evidence_fingerprint_v2,
         target_type,
         model_sha,
         policy_sha,
@@ -272,8 +417,9 @@ function initialization_evidence_compatible(
     backend=active_solver_backend(),
     numerical_precision::Symbol=:Float64,
     execution_backend_id::Symbol=:cpu,
-    engine_revision::AbstractString="",
-    solver_revision::AbstractString="",
+    engine_revision::Union{Nothing,AbstractString}=nothing,
+    solver_revision::Union{Nothing,AbstractString}=nothing,
+    extra_options::NamedTuple=NamedTuple(),
 )
     current = compute_initialization_fingerprint(
         target;
@@ -283,6 +429,7 @@ function initialization_evidence_compatible(
         execution_backend_id=execution_backend_id,
         engine_revision=engine_revision,
         solver_revision=solver_revision,
+        extra_options=extra_options,
     )
     return initialization_evidence_compatible(record.fingerprint, current)
 end
@@ -291,7 +438,7 @@ function _cache_slot_key(target_key::Union{Nothing,AbstractString}, fp::Initiali
     return target_key === nothing ? fp.combined_sha256 : String(target_key)
 end
 
-"""Look up a versioned initialization record, automatically invalidating and evicting stale entries whose fingerprint no longer matches."""
+"""Look up a versioned initialization record, returning an isolated deep copy and automatically evicting stale entries whose fingerprint no longer matches."""
 function lookup_initialization_evidence(
     cache::InitializationEvidenceCache,
     target;
@@ -300,17 +447,20 @@ function lookup_initialization_evidence(
     backend=active_solver_backend(),
     numerical_precision::Symbol=:Float64,
     execution_backend_id::Symbol=:cpu,
-    engine_revision::AbstractString="",
-    solver_revision::AbstractString="",
+    engine_revision::Union{Nothing,AbstractString}=nothing,
+    solver_revision::Union{Nothing,AbstractString}=nothing,
+    extra_options::NamedTuple=NamedTuple(),
 )
+    eng_rev, sol_rev = _resolve_revisions(engine_revision, solver_revision, backend; require_nonempty=true)
     current_fp = compute_initialization_fingerprint(
         target;
         policy=policy,
         backend=backend,
         numerical_precision=numerical_precision,
         execution_backend_id=execution_backend_id,
-        engine_revision=engine_revision,
-        solver_revision=solver_revision,
+        engine_revision=eng_rev,
+        solver_revision=sol_rev,
+        extra_options=extra_options,
     )
     slot = _cache_slot_key(target_key, current_fp)
     if !haskey(cache.entries, slot)
@@ -332,7 +482,7 @@ function lookup_initialization_evidence(
             invalidated=false,
             mismatched_components=Symbol[],
             fingerprint=current_fp,
-            record=stored,
+            record=_clone_evidence_record(stored),
         )
     end
     delete!(cache.entries, slot)
@@ -348,7 +498,7 @@ function lookup_initialization_evidence(
     )
 end
 
-"""Store a verified initialization result under its versioned fingerprint, enforcing bounded cache capacity."""
+"""Store an isolated snapshot of a converged initialization result under its versioned fingerprint, enforcing bounded cache capacity and non-empty revisions."""
 function record_initialization_evidence!(
     cache::InitializationEvidenceCache,
     target,
@@ -358,29 +508,37 @@ function record_initialization_evidence!(
     backend=active_solver_backend(),
     numerical_precision::Symbol=:Float64,
     execution_backend_id::Symbol=:cpu,
-    engine_revision::AbstractString="",
-    solver_revision::AbstractString="",
+    engine_revision::Union{Nothing,AbstractString}=nothing,
+    solver_revision::Union{Nothing,AbstractString}=nothing,
+    extra_options::NamedTuple=NamedTuple(),
     clean_seed::Bool=true,
     recorded_at_utc::AbstractString="",
 )::InitializationEvidenceRecord
+    if result isa InitializedModelResult && !_initialization_result_converged(result)
+        throw(ArgumentError(
+            "cannot record non-converged InitializedModelResult in InitializationEvidenceCache",
+        ))
+    end
+    eng_rev, sol_rev = _resolve_revisions(engine_revision, solver_revision, backend; require_nonempty=true)
     fp = compute_initialization_fingerprint(
         target;
         policy=policy,
         backend=backend,
         numerical_precision=numerical_precision,
         execution_backend_id=execution_backend_id,
-        engine_revision=engine_revision,
-        solver_revision=solver_revision,
+        engine_revision=eng_rev,
+        solver_revision=sol_rev,
+        extra_options=extra_options,
     )
     selection = hasproperty(result, :selection) ? result.selection : select_initialization_strategy(
         target;
         strategy=policy.strategy,
         preserve_hardware_fixed_grid=policy.preserve_hardware_fixed_grid,
     )
-    record = InitializationEvidenceRecord(
+    stored_record = InitializationEvidenceRecord(
         fp,
-        selection,
-        result,
+        deepcopy(selection),
+        deepcopy(result),
         clean_seed,
         String(recorded_at_utc),
     )
@@ -391,9 +549,9 @@ function record_initialization_evidence!(
         evicted = popfirst!(cache.insertion_order)
         delete!(cache.entries, evicted)
     end
-    cache.entries[slot] = record
+    cache.entries[slot] = stored_record
     push!(cache.insertion_order, slot)
-    return record
+    return _clone_evidence_record(stored_record)
 end
 
 """Explicitly invalidate one slot or all entries in an initialization evidence cache."""
@@ -428,8 +586,8 @@ function initialize_model_with_evidence(
     allow_cached::Bool=false,
     numerical_precision::Symbol=:Float64,
     execution_backend_id::Symbol=:cpu,
-    engine_revision::AbstractString="",
-    solver_revision::AbstractString="",
+    engine_revision::Union{Nothing,AbstractString}=nothing,
+    solver_revision::Union{Nothing,AbstractString}=nothing,
     on_nonconvergence::Symbol=:throw,
     kwargs...,
 )
@@ -453,15 +611,23 @@ function initialize_model_with_evidence(
             fast_mode_decay_threshold=policy.fast_mode_decay_threshold,
         )
     end
+    extra_opts = merge((on_nonconvergence=on_nonconvergence,), NamedTuple(kwargs))
     backend = active_solver_backend()
+    eng_rev, sol_rev = _resolve_revisions(
+        engine_revision,
+        solver_revision,
+        backend;
+        require_nonempty=(cache !== nothing),
+    )
     fp = compute_initialization_fingerprint(
         target;
         policy=resolved_policy,
         backend=backend,
         numerical_precision=numerical_precision,
         execution_backend_id=execution_backend_id,
-        engine_revision=engine_revision,
-        solver_revision=solver_revision,
+        engine_revision=eng_rev,
+        solver_revision=sol_rev,
+        extra_options=extra_opts,
     )
 
     invalidated_components = Symbol[]
@@ -474,8 +640,9 @@ function initialize_model_with_evidence(
             backend=backend,
             numerical_precision=numerical_precision,
             execution_backend_id=execution_backend_id,
-            engine_revision=engine_revision,
-            solver_revision=solver_revision,
+            engine_revision=eng_rev,
+            solver_revision=sol_rev,
+            extra_options=extra_opts,
         )
         if lookup.hit && lookup.record !== nothing
             return (
@@ -498,7 +665,10 @@ function initialize_model_with_evidence(
         on_nonconvergence=on_nonconvergence,
         kwargs...,
     )
-    if cache !== nothing && result isa InitializedModelResult && result.prepared !== nothing
+    if cache !== nothing &&
+       result isa InitializedModelResult &&
+       result.prepared !== nothing &&
+       _initialization_result_converged(result)
         record_initialization_evidence!(
             cache,
             target,
@@ -508,8 +678,9 @@ function initialize_model_with_evidence(
             backend=backend,
             numerical_precision=numerical_precision,
             execution_backend_id=execution_backend_id,
-            engine_revision=engine_revision,
-            solver_revision=solver_revision,
+            engine_revision=eng_rev,
+            solver_revision=sol_rev,
+            extra_options=extra_opts,
             clean_seed=true,
         )
     end

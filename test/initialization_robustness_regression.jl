@@ -108,7 +108,7 @@ using AIMORA
 
         fp1 = compute_initialization_fingerprint(base; policy=policy, engine_revision="revA", solver_revision="srev1")
         fp2 = compute_initialization_fingerprint(base_dup; policy=policy, engine_revision="revA", solver_revision="srev1")
-        @test fp1.schema === :aimora_initialization_evidence_fingerprint_v1
+        @test fp1.schema === :aimora_initialization_evidence_fingerprint_v2
         @test length(fp1.combined_sha256) == 64
         @test fp1 == fp2
         @test initialization_evidence_compatible(fp1, fp2).compatible
@@ -164,14 +164,20 @@ using AIMORA
         imb = build_imbalanced_three_phase_inverter()
         sel = select_initialization_strategy(base)
 
-        mock_res = InitializedModelResult(nothing, sel, base.analysis.state_roles, nothing)
+        mock_res = InitializedModelResult(
+            (mock_prepared=true,),
+            sel,
+            base.analysis.state_roles,
+            (status=:converged, converged=true),
+        )
         rec = record_initialization_evidence!(cache, base, mock_res; target_key="pwm_slot", engine_revision="revA")
         @test rec.clean_seed
 
         hit = lookup_initialization_evidence(cache, base; target_key="pwm_slot", engine_revision="revA")
         @test hit.hit
         @test !hit.invalidated
-        @test hit.record === rec
+        @test hit.record !== rec
+        @test hit.record.fingerprint == rec.fingerprint
         @test cache.hit_count == 1
 
         # Perturbing one physical parameter automatically invalidates and evicts the stale slot:
@@ -242,6 +248,85 @@ using AIMORA
         @test err_dc.diagnostic_code === :stationary_dc_circuit
     end
 
+    @testset "Review hardening: closures, mutable isolation, revisions, kwargs, non-convergence, BigFloat" begin
+        # 1. Two closures from the same factory with different captured gains MUST have distinct fingerprints:
+        make_ctrl_fn(gain::Float64) = (s, u, t, dt) -> (s, Float64[gain * u[1]])
+        cb_a = gc.CircuitBuilder(:closure_a)
+        gc.add_voltage_source!(cb_a, :Vs, 1, 0; amplitude_v=100.0, frequency_hz=50.0, series_resistance_ohm=0.2)
+        gc.add_resistor!(cb_a, :R1, 1, 0; resistance_ohm=10.0)
+        push!(cb_a.controls, gc.CustomEquationControlBlock(:Ctrl, [:v1], [:cmd], make_ctrl_fn(1.5)))
+        st_a = gc.CircuitStudy(gc.build_circuit(cb_a); start_time_s=0.0, stop_time_s=0.02, timestep_s=50.0e-6)
+
+        cb_b = gc.CircuitBuilder(:closure_a)
+        gc.add_voltage_source!(cb_b, :Vs, 1, 0; amplitude_v=100.0, frequency_hz=50.0, series_resistance_ohm=0.2)
+        gc.add_resistor!(cb_b, :R1, 1, 0; resistance_ohm=10.0)
+        push!(cb_b.controls, gc.CustomEquationControlBlock(:Ctrl, [:v1], [:cmd], make_ctrl_fn(2.5)))
+        st_b = gc.CircuitStudy(gc.build_circuit(cb_b); start_time_s=0.0, stop_time_s=0.02, timestep_s=50.0e-6)
+
+        fp_a = compute_initialization_fingerprint(st_a)
+        fp_b = compute_initialization_fingerprint(st_b)
+        @test fp_a.model_sha256 != fp_b.model_sha256
+        @test fp_a.combined_sha256 != fp_b.combined_sha256
+
+        # 2. Mutating a stored or returned cached object MUST NOT mutate the cache entry:
+        cache = InitializationEvidenceCache(; max_entries=8)
+        mutable_payload = (state=Float64[1.0, 2.0, 3.0], converged=true)
+        rec_stored = record_initialization_evidence!(cache, st_a, mutable_payload; target_key="mut_iso")
+        mutable_payload.state[1] = 999.0
+        rec_stored.result.state[2] = -888.0
+        hit1 = lookup_initialization_evidence(cache, st_a; target_key="mut_iso")
+        @test hit1.hit
+        @test hit1.record.result.state == [1.0, 2.0, 3.0]
+        hit1.record.result.state[3] = 777.0
+        hit2 = lookup_initialization_evidence(cache, st_a; target_key="mut_iso")
+        @test hit2.hit
+        @test hit2.record.result.state == [1.0, 2.0, 3.0]
+
+        # 3. Default revisions are auto-populated and non-empty; explicit empty revisions are refused for caching:
+        @test_throws ArgumentError record_initialization_evidence!(
+            cache, st_a, (converged=true,); target_key="empty_rev", engine_revision="",
+        )
+        @test_throws ArgumentError lookup_initialization_evidence(
+            cache, st_a; target_key="empty_rev", solver_revision="",
+        )
+
+        # 4. Different keyword options (extra_options) MUST produce distinct fingerprints and invalidate cache:
+        fp_opt1 = compute_initialization_fingerprint(st_a; extra_options=(warmup_periods=1,))
+        fp_opt2 = compute_initialization_fingerprint(st_a; extra_options=(warmup_periods=2,))
+        @test fp_opt1.policy_sha256 != fp_opt2.policy_sha256
+        @test fp_opt1.combined_sha256 != fp_opt2.combined_sha256
+        record_initialization_evidence!(
+            cache, st_a, (converged=true, v=1); target_key="opt_slot", extra_options=(warmup_periods=1,),
+        )
+        miss_opt = lookup_initialization_evidence(
+            cache, st_a; target_key="opt_slot", extra_options=(warmup_periods=2,),
+        )
+        @test !miss_opt.hit
+        @test miss_opt.invalidated
+        @test :policy in miss_opt.mismatched_components
+
+        # 5. Non-converged InitializedModelResult MUST be refused from cache even when prepared !== nothing:
+        sel = select_initialization_strategy(st_a)
+        nonconv_res = InitializedModelResult(
+            (dummy_prepared=true,),
+            sel,
+            st_a.analysis.state_roles,
+            (status=:non_convergent, converged=false),
+        )
+        @test_throws ArgumentError record_initialization_evidence!(
+            cache, st_a, nonconv_res; target_key="nonconv_slot",
+        )
+        @test !haskey(cache.entries, "nonconv_slot")
+
+        # 6. BigFloat precision beyond Float64 mantissa is preserved in the fingerprint:
+        bf1 = setprecision(BigFloat, 256) do; BigFloat(1) + ldexp(BigFloat(1), -100); end
+        bf2 = setprecision(BigFloat, 256) do; BigFloat(1) + ldexp(BigFloat(1), -101); end
+        @test Float64(bf1) == Float64(bf2)
+        fp_bf1 = compute_initialization_fingerprint((x=bf1,))
+        fp_bf2 = compute_initialization_fingerprint((x=bf2,))
+        @test fp_bf1.model_sha256 != fp_bf2.model_sha256
+    end
+
     if AIMORA.solver_available()
         @testset "With-solver perturbation robustness, clean-seed cache invalidation, and cold restart" begin
             cache = InitializationEvidenceCache(; max_entries=16)
@@ -271,13 +356,21 @@ using AIMORA
             @test !run1_clean.from_cache
             @test run1_clean.fingerprint == run1.fingerprint
 
-            # Explicit allow_cached=true hits exact matching fingerprint:
+            # Explicit allow_cached=true hits exact matching fingerprint and returns an isolated copy:
             run1_cached = initialize_model_with_evidence(
                 s50; policy=policy, cache=cache, target_key="conv", allow_cached=true, engine_revision="rev1",
             )
             @test run1_cached.from_cache
             @test !run1_cached.invalidated
             @test run1_cached.fingerprint == run1.fingerprint
+            AIMORA.advance_circuit_study!(run1_cached.result.prepared, 5)
+            run1_cached_again = initialize_model_with_evidence(
+                s50; policy=policy, cache=cache, target_key="conv", allow_cached=true, engine_revision="rev1",
+            )
+            @test run1_cached_again.from_cache
+            @test run1_cached_again.result.prepared !== run1_cached.result.prepared
+            @test run1_cached_again.result.prepared.accepted_step_index == run1.result.prepared.accepted_step_index
+            @test run1_cached.result.prepared.accepted_step_index == run1.result.prepared.accepted_step_index + 5
 
             # Perturb R_load (+5%) and kp (+10%) with allow_cached=true -> automatic invalidation + clean-seed re-convergence!
             s50_pert = build_parametric_pwm_converter(; frequency_hz=50.0, r_load=18.9, kp=0.044)
