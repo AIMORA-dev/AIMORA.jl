@@ -8,6 +8,8 @@ using ..Sources: AnalyticSourceSignal
 import ..CoupledLineRuntime: _coupled_line_runtime_clock, _coupled_line_substep_clock_valid
 import ..Lines
 import ..GeneralCircuits
+import ..PowerQualityFACTS
+import ..Switches
 import ..NonlinearNetwork
 
 include(joinpath(@__DIR__, "emt", "source_signal_program.jl"))
@@ -66,6 +68,7 @@ include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "statcom_periodic_initializa
 include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "sssc_execution.jl"))
 include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "shared_dc_vsc_facts_execution.jl"))
 include(joinpath(@__DIR__, "emt", "facts_lcc_hvdc", "lcc_hvdc_execution.jl"))
+include(joinpath(@__DIR__, "emt", "power_quality_facts_execution.jl"))
 include(joinpath(@__DIR__, "emt", "terminal_state.jl"))
 include(joinpath(@__DIR__, "emt", "trace_and_control_inputs.jl"))
 include(joinpath(@__DIR__, "emt", "control_expression_execution.jl"))
