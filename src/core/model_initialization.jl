@@ -74,6 +74,7 @@ function periodic_initialization_supported(target)::Bool
         return periodic_initialization_supported(target.runtime.study)
     return target isa Union{
         GeneralCircuits.CircuitStudy,
+        VSCHVDCSystems.SwitchingDetailedVSCHVDCStudy,
         FACTSLCCSystems.SwitchingDetailedSTATCOMStudy,
         FACTSLCCSystems.SwitchingDetailedSSSCStudy,
         FACTSLCCSystems.SwitchingDetailedShuntCompensatorStudy,
@@ -584,6 +585,87 @@ function discover_model_state_roles(target)
                :model_initialization,
            ) :
            discover_model_state_roles(backend, target)
+end
+
+function select_initialization_strategy(
+    study::VSCHVDCSystems.SwitchingDetailedVSCHVDCStudy;
+    strategy::Union{ModelInitializationStrategy,Symbol}=AutomaticInitialization,
+    preserve_hardware_fixed_grid::Bool=true,
+)
+    requested = model_initialization_strategy(strategy)
+    f_fund = study.terminals[1].ac_frequency_hz
+    period_s = inv(f_fund)
+    immediate_fault = isfinite(study.dc_fault.fault_time_s) &&
+        study.dc_fault.fault_time_s <= study.start_time_s + 16eps(Float64) * max(1.0, study.start_time_s)
+    if requested === AutomaticInitialization
+        if immediate_fault
+            return ModelInitializationSelection(
+                requested,
+                TransientInitialization,
+                false,
+                f_fund,
+                period_s,
+                preserve_hardware_fixed_grid,
+                :immediate_dc_fault_transient_start,
+            )
+        end
+        return ModelInitializationSelection(
+            requested,
+            PeriodicInitialization,
+            false,
+            f_fund,
+            period_s,
+            preserve_hardware_fixed_grid,
+            :switching_vsc_hvdc_periodic_operating_point,
+        )
+    end
+    rationale = requested === PeriodicInitialization ? :user_requested_periodic :
+                requested === SteadyStateInitialization ? :user_requested_steady_state :
+                :user_requested_transient
+    return ModelInitializationSelection(
+        requested,
+        requested,
+        true,
+        f_fund,
+        period_s,
+        preserve_hardware_fixed_grid,
+        rationale,
+    )
+end
+
+function discover_model_state_roles(study::VSCHVDCSystems.SwitchingDetailedVSCHVDCStudy)
+    r = VSCHVDCSystems.vsc_hvdc_readiness(study)
+    poles_per_station = study.pole_topology === VSCHVDCSystems.BipoleMetallicReturnHVDC ? 2 : 1
+    n_poles = r.terminal_count * poles_per_station
+    period_s = inv(study.terminals[1].ac_frequency_hz)
+    ctrl_ticks = max(1, round(Int, study.terminals[1].vsc_parameters.controller.control_period_s / study.timestep_s))
+    diff_groups = NamedTuple{(:owner, :role, :dimension, :coordinate_basis, :symmetry, :timescale_s, :fast_mode, :circular_period),Tuple{Symbol,Symbol,Int,Symbol,Symbol,Float64,Bool,Float64}}[
+        (owner=:station_dc_capacitors, role=:capacitor_voltage, dimension=n_poles,
+         coordinate_basis=:dc, symmetry=:none, timescale_s=10.0 * period_s, fast_mode=false, circular_period=0.0),
+        (owner=:converter_filter_inductors, role=:inductor_current, dimension=3 * n_poles,
+         coordinate_basis=:abc, symmetry=:three_phase, timescale_s=0.1 * period_s, fast_mode=true, circular_period=0.0),
+        (owner=:dc_smoothing_and_line_inductors, role=:dc_current, dimension=2 * n_poles + 2 * r.dc_line_count,
+         coordinate_basis=:dc, symmetry=:none, timescale_s=0.5 * period_s, fast_mode=false, circular_period=0.0),
+    ]
+    n_diff = sum(g.dimension for g in diff_groups)
+    inv_obj = DynamicStateInventory(;
+        differential=Tuple(g.owner for g in diff_groups),
+        algebraic=(:ac_dc_nodal_voltages, :valve_and_breaker_currents),
+        discrete=(:valve_conduction, :dc_breakers, :dc_choppers, :station_block_state),
+        delayed_history=(:companion_histories, :dc_voltage_integrators),
+        scheduler=(:digital_control_calendar, :pwm_carrier_calendar),
+        random=(),
+    )
+    return ModelStateRoleDescriptor(
+        inv_obj,
+        diff_groups,
+        [(owner=:coupled_ac_dc_network, role=:node_voltages, dimension=12 * n_poles + 4 * r.dc_line_count)],
+        [(owner=:companion_branches, kind=:trapezoidal_or_backward_euler, dimension=n_diff)],
+        NamedTuple{(:owner, :kind, :stage_count, :group_count),Tuple{Symbol,Symbol,Int,Int}}[],
+        NamedTuple{(:owner, :sample_count, :sample_period_s, :channels),Tuple{Symbol,Int,Float64,Int}}[],
+        [(owner=:vsc_hvdc_bridges, device_count=r.valve_count, subtick_capable=true)],
+        [(owner=:station_digital_controls, kind=:sampled_controller, period_ticks=ctrl_ticks)],
+    )
 end
 
 """Automatically or explicitly initialize a supported AIMORA model onto its steady-state, periodic, or transient initial condition."""
