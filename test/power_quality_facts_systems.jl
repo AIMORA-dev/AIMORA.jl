@@ -349,9 +349,12 @@ end
             rms_n_uncomp = sqrt(sum(abs2, tr4_uncomp.neutral_source_current_a[60:end]) / length(tr4_uncomp.neutral_source_current_a[60:end]))
             @test rms_n_comp < rms_n_uncomp
 
-            # Automatic initialization API
+            # Automatic initialization API (honest warmup-only reporting; does not claim periodic convergence)
             init4 = AIMORA.initialize_model(dstat4; periodic_warmup_cycles=1)
-            @test init4.report.converged
+            @test init4.report.status === :warmup_only
+            @test ismissing(init4.report.converged)
+            @test !init4.report.periodic_equilibrium_verified
+            @test init4.report.last_kcl_residual_a <= 1.0e-5
             @test init4.selection.selected_strategy === AIMORA.PeriodicInitialization
         end
 
@@ -376,7 +379,8 @@ end
             mktempdir() do dir
                 ckpt = joinpath(dir, "estat_gfm.ckpt")
                 E.write_power_quality_facts_checkpoint(ckpt, ig_gfm)
-                ig_gfm_rt = E.read_power_quality_facts_checkpoint(ckpt)
+                @test_throws ArgumentError E.read_power_quality_facts_checkpoint(ckpt; expected_study=estat_gfl)
+                ig_gfm_rt = E.read_power_quality_facts_checkpoint(ckpt; expected_study=estat_gfm)
                 tr_a = E.run_power_quality_facts!(ig_gfm; stop_time_s=0.45e-3)
                 tr_b = E.run_power_quality_facts!(ig_gfm_rt; stop_time_s=0.45e-3)
                 @test tr_a.battery_soc == tr_b.battery_soc
@@ -386,7 +390,8 @@ end
 
             init_e = AIMORA.initialize_model(estat_gfl; strategy=AIMORA.TransientInitialization)
             @test init_e.selection.override_applied
-            @test init_e.report.converged
+            @test init_e.report.status === :transient_start
+            @test ismissing(init_e.report.converged)
         end
 
         @testset "Switching-detailed DVR balanced/unbalanced sag restoration, bypass trip, and cold restart" begin
@@ -429,7 +434,7 @@ end
             mktempdir() do dir
                 ckpt = joinpath(dir, "dvr_bal.ckpt")
                 E.write_power_quality_facts_checkpoint(ckpt, ig_on)
-                ig_rt = E.read_power_quality_facts_checkpoint(ckpt)
+                ig_rt = E.read_power_quality_facts_checkpoint(ckpt; expected_study=dvr_bal)
                 tr_a = E.run_power_quality_facts!(ig_on; stop_time_s=0.7e-3)
                 tr_b = E.run_power_quality_facts!(ig_rt; stop_time_s=0.7e-3)
                 @test tr_a.load_voltage_v == tr_b.load_voltage_v
@@ -439,7 +444,10 @@ end
 
         @testset "Switching-detailed UPQC coupled shared-DC execution, automatic initialization, and cold restart" begin
             init_u = AIMORA.initialize_model(upqc; periodic_warmup_cycles=1)
-            @test init_u.report.converged
+            @test init_u.report.status === :warmup_only
+            @test ismissing(init_u.report.converged)
+            @test !init_u.report.periodic_equilibrium_verified
+            @test init_u.report.last_kcl_residual_a <= 1.0e-5
             ig_u = init_u.prepared
             tr_u1 = E.run_power_quality_facts!(ig_u; stop_time_s=0.5e-3)
             @test maximum(abs, tr_u1.kcl_residual_a) <= 1.0e-6
@@ -450,7 +458,7 @@ end
             mktempdir() do dir
                 ckpt = joinpath(dir, "upqc.ckpt")
                 E.write_power_quality_facts_checkpoint(ckpt, ig_u)
-                ig_rt = E.read_power_quality_facts_checkpoint(ckpt)
+                ig_rt = E.read_power_quality_facts_checkpoint(ckpt; expected_study=upqc)
                 tr_a = E.run_power_quality_facts!(ig_u; stop_time_s=0.6e-3)
                 tr_b = E.run_power_quality_facts!(ig_rt; stop_time_s=0.6e-3)
                 @test tr_a.dc_link_voltage_v == tr_b.dc_link_voltage_v

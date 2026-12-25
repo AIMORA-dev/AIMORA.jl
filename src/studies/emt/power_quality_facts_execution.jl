@@ -1551,7 +1551,10 @@ function write_power_quality_facts_checkpoint(
 end
 
 """Load and verify a power-quality FACTS cold checkpoint."""
-function read_power_quality_facts_checkpoint(path::AbstractString)
+function read_power_quality_facts_checkpoint(
+    path::AbstractString;
+    expected_study::Union{Nothing,PowerQualityFACTS.AbstractPowerQualityFACTSStudy}=nothing,
+)
     bytes = read(path)
     magic_len = length(_PQ_FACTS_CHECKPOINT_MAGIC)
     header_len = magic_len + sizeof(UInt32) + 32
@@ -1568,6 +1571,14 @@ function read_power_quality_facts_checkpoint(path::AbstractString)
     obj = Serialization.deserialize(IOBuffer(payload))
     obj.schema == _PQ_FACTS_CHECKPOINT_SCHEMA ||
         throw(ArgumentError("mismatched power-quality FACTS checkpoint payload schema"))
+    actual_sig = PowerQualityFACTS.power_quality_facts_signature(obj.integrator.runtime.study)
+    obj.study_signature == actual_sig ||
+        throw(ArgumentError("power-quality FACTS checkpoint study signature does not match embedded study"))
+    if expected_study !== nothing
+        expected_sig = PowerQualityFACTS.power_quality_facts_signature(expected_study)
+        obj.study_signature == expected_sig ||
+            throw(ArgumentError("power-quality FACTS checkpoint study signature does not match expected study"))
+    end
     return obj.integrator
 end
 
@@ -1599,14 +1610,20 @@ function execute_general_model_initialization(
         advance_power_quality_facts!(ig)
     end
     v = nonlinear_linear_system(ig.runtime.network).v
+    status = warmup_steps == 0 ? :transient_start : :warmup_only
     report = (
         family=PowerQualityFACTS.power_quality_facts_family(study),
         strategy=sel.selected_strategy,
+        status=status,
         warmup_steps=warmup_steps,
         dc_link_voltage_v=v[ig.runtime.dc_pos_node] - v[ig.runtime.dc_neg_node],
         last_kcl_residual_a=ig.runtime.last_kcl_residual_a,
         signature_sha256=PowerQualityFACTS.power_quality_facts_signature(study),
-        converged=isfinite(ig.runtime.last_kcl_residual_a) && ig.runtime.last_kcl_residual_a <= 1.0e-5,
+        periodic_equilibrium_verified=false,
+        converged=missing,
+        reason=warmup_steps == 0 ?
+            "transient start without equilibrium solve" :
+            "fixed-step warmup only; full periodic boundary-value shooting is not yet claimed",
     )
     return engine.InitializedModelResult(ig, sel, roles, report)
 end
