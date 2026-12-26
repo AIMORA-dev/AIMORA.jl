@@ -67,6 +67,7 @@ end
 
 const _ACTIVE_SOLVER_BACKEND = Ref{Union{Nothing,AbstractAIMORASolverBackend}}(nothing)
 const _SOLVER_ACTIVE = Ref{Bool}(false)
+const _COMPANION_BOUNDARY_ACTIVE = Ref{Bool}(false)
 const _SOLVER_ACTIVATION_LOCK = ReentrantLock()
 
 function _solver_unavailable_result(
@@ -123,6 +124,10 @@ function activate_solver!(backend::AbstractAIMORASolverBackend)
         _install_solver_runtime!(backend)
         _ACTIVE_SOLVER_BACKEND[] = backend
         _SOLVER_ACTIVE[] = true
+        _COMPANION_BOUNDARY_ACTIVE[] = any(
+            cap -> cap.id === :companion_boundary,
+            solver_capabilities(backend),
+        )
         return backend
     end
 end

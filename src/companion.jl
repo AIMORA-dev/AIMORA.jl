@@ -1,6 +1,6 @@
-module Companion
+module CompanionBoundary
 
-import ..AIMORA: require_solver, solver_available
+import ..AIMORA: _COMPANION_BOUNDARY_ACTIVE, require_solver, solver_available
 
 export series_rl_companion,
        series_rlc_companion,
@@ -45,11 +45,14 @@ struct _CompanionDispatch end
 
 @inline function _require_companion_solver()
     solver_available() || require_solver()
+    _COMPANION_BOUNDARY_ACTIVE[] || throw(ArgumentError(
+        "the active AIMORA solver backend does not advertise optional :companion_boundary support",
+    ))
     return nothing
 end
 
 _unimplemented_companion(name::Symbol) =
-    error("The active AIMORA solver backend does not implement Companion.$(name).")
+    throw(ArgumentError("the active AIMORA solver backend does not implement CompanionBoundary.$(name)"))
 
 mutable struct BreqivBranchRecord
     r::Float64
