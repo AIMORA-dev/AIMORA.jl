@@ -575,6 +575,181 @@ end
             clarke_v = ExtendedVSC.clarke_transform(ig_fault.runtime.held_measurement.phase_voltage_v)
             @test hypot(clarke_v.alpha, clarke_v.beta) / sqrt(2.0) < 100.0
 
+            # 1b. Shared boundary chronology: distinct physical times separated by 1 ULP
+            #     (±prevfloat/nextfloat) must preserve exact order and match +10 ns controls
+            #     without merging across drain tolerance; true coincidence applies both at t;
+            #     non-certified paths refuse unresolvable 1-ULP separation atomically.
+            make_chronology_ig = (block_t, fault_t) -> begin
+                sc = ExtendedVSC.ExtendedVSCScenarioParameters(
+                    fault_kind=:three_phase,
+                    faulted_phases=(1, 2, 3),
+                    fault_voltage_factor=0.25,
+                    fault_start_s=fault_t,
+                    fault_end_s=10 * dt_src,
+                    block_time_s=block_t,
+                    restart_time_s=12 * dt_src,
+                    zero_sequence_voltage_ratio=0.03,
+                )
+                pr = ExtendedVSC.ExtendedVSCParameters(
+                    controller=ExtendedVSC.ExtendedVSCControlParameters(
+                        family=ExtendedVSC.PowerDroopGridForming,
+                        control_period_s=5.0e-6,
+                        control_delay_s=5.0e-6,
+                    ),
+                    filter=ExtendedVSC.ExtendedVSCFilterParameters(family=ExtendedVSC.LCLFilter),
+                    wire_form=ExtendedVSC.FourWireForm,
+                    scenario=sc,
+                    protection=ExtendedVSC.ExtendedVSCProtectionParameters(
+                        minimum_phase_rms_voltage_v=150.0,
+                        trip_delay_s=1.0e-6,
+                    ),
+                )
+                E.configure_extended_vsc(
+                    pr;
+                    plant_request=ExtendedVSC.ExtendedVSCPlantRequest(available_active_power_w=pr.rated_power_va),
+                )
+            end
+
+            # Command first (block=t, fault=nextfloat(t)) vs +10 ns delayed fault control
+            ig_cmd_1ulp = make_chronology_ig(t_fault, nextfloat(t_fault))
+            ig_cmd_10ns = make_chronology_ig(t_fault, t_fault + 10.0e-9)
+            for _ in 1:5
+                @test E.advance_extended_vsc!(ig_cmd_1ulp; certified_filter_flow=true)
+                @test E.advance_extended_vsc!(ig_cmd_10ns; certified_filter_flow=true)
+            end
+            @test ig_cmd_1ulp.runtime.bridge_topology.blocked
+            @test ig_cmd_1ulp.runtime.control_state.mode === ExtendedVSC.VSCBlockedOperation
+            @test !isfinite(ig_cmd_1ulp.runtime.protection.violation_start_s)
+            @test ig_cmd_1ulp.runtime.held_measurement.phase_voltage_v[1] ==
+                ig_cmd_10ns.runtime.held_measurement.phase_voltage_v[1]
+            @test ig_cmd_1ulp.recorder.grid_voltage_v[1, ig_cmd_1ulp.recorder.write_index] ==
+                ig_cmd_10ns.recorder.grid_voltage_v[1, ig_cmd_10ns.recorder.write_index]
+            @test ig_cmd_1ulp.runtime.held_measurement.phase_voltage_v[1] > 300.0
+            @test length(ig_cmd_1ulp.runtime.boundary_occurrences) == 1
+            @test ig_cmd_1ulp.runtime.boundary_occurrences[1].name === :commanded_block
+            @test ig_cmd_1ulp.runtime.boundary_occurrences[1].time_s == t_fault
+            @test ig_cmd_1ulp.runtime.boundary_plan[ig_cmd_1ulp.runtime.next_boundary_index][1] === :fault_begins
+            @test ig_cmd_1ulp.runtime.boundary_plan[ig_cmd_1ulp.runtime.next_boundary_index][2] == nextfloat(t_fault)
+
+            # Forced recorder-failure rollback on receiver step 6 (cmd first) + cold restart parity
+            ig_cmd_rb = deepcopy(ig_cmd_1ulp)
+            cmd_v5 = copy(E._extended_vsc_linear_system(ig_cmd_rb.runtime).v)
+            cmd_occ5 = copy(ig_cmd_rb.runtime.boundary_occurrences)
+            cmd_nb5 = ig_cmd_rb.runtime.next_boundary_index
+            cmd_sched5 = copy(ig_cmd_rb.scheduler.occurrences)
+            resize!(ig_cmd_rb.recorder.time_s, ig_cmd_rb.recorder.write_index)
+            @test_throws BoundsError E.advance_extended_vsc!(ig_cmd_rb; certified_filter_flow=true)
+            @test ig_cmd_rb.failed && !ig_cmd_rb.transaction.active && ig_cmd_rb.accepted_step_index == 5
+            @test E._extended_vsc_linear_system(ig_cmd_rb.runtime).v == cmd_v5
+            @test ig_cmd_rb.runtime.boundary_occurrences == cmd_occ5
+            @test ig_cmd_rb.runtime.next_boundary_index == cmd_nb5
+            @test ig_cmd_rb.scheduler.occurrences == cmd_sched5
+
+            mktempdir() do dir
+                ckpt = joinpath(dir, "cmd_first_step5.ckpt")
+                E.write_extended_vsc_checkpoint(ckpt, ig_cmd_1ulp)
+                ig_cmd_re = E.read_extended_vsc_checkpoint(ckpt)
+                @test E.advance_extended_vsc!(ig_cmd_1ulp; certified_filter_flow=true)
+                @test E.advance_extended_vsc!(ig_cmd_re; certified_filter_flow=true)
+                @test E._extended_vsc_linear_system(ig_cmd_1ulp.runtime).v ==
+                    E._extended_vsc_linear_system(ig_cmd_re.runtime).v
+                @test ig_cmd_1ulp.runtime.boundary_occurrences == ig_cmd_re.runtime.boundary_occurrences
+            end
+            @test length(ig_cmd_1ulp.runtime.boundary_occurrences) == 2
+            @test [o.name for o in ig_cmd_1ulp.runtime.boundary_occurrences] == [:commanded_block, :fault_begins]
+            @test ig_cmd_1ulp.runtime.boundary_occurrences[1].time_s == t_fault
+            @test ig_cmd_1ulp.runtime.boundary_occurrences[2].time_s == nextfloat(t_fault)
+            @test ig_cmd_1ulp.runtime.boundary_occurrences[1].time_s < ig_cmd_1ulp.runtime.boundary_occurrences[2].time_s
+            @test ig_cmd_1ulp.recorder.grid_voltage_v[1, ig_cmd_1ulp.recorder.write_index] < 120.0
+            @test ig_cmd_1ulp.runtime.boundary_plan[ig_cmd_1ulp.runtime.next_boundary_index][1] === :fault_clears
+
+            # Fault first (fault=t, block=nextfloat(t)) vs +10 ns delayed block control
+            ig_flt_1ulp = make_chronology_ig(nextfloat(t_fault), t_fault)
+            ig_flt_10ns = make_chronology_ig(t_fault + 10.0e-9, t_fault)
+            for _ in 1:5
+                @test E.advance_extended_vsc!(ig_flt_1ulp; certified_filter_flow=true)
+                @test E.advance_extended_vsc!(ig_flt_10ns; certified_filter_flow=true)
+            end
+            @test !ig_flt_1ulp.runtime.bridge_topology.blocked
+            @test !ig_flt_10ns.runtime.bridge_topology.blocked
+            @test ig_flt_1ulp.runtime.control_state.mode === ExtendedVSC.VSCNormalOperation
+            @test !isfinite(ig_flt_1ulp.runtime.protection.violation_start_s)
+            @test ig_flt_1ulp.runtime.held_measurement.phase_voltage_v[1] ==
+                ig_flt_10ns.runtime.held_measurement.phase_voltage_v[1]
+            @test ig_flt_1ulp.recorder.grid_voltage_v[1, ig_flt_1ulp.recorder.write_index] ==
+                ig_flt_10ns.recorder.grid_voltage_v[1, ig_flt_10ns.recorder.write_index]
+            @test ig_flt_1ulp.runtime.held_measurement.phase_voltage_v[1] < 120.0
+            @test length(ig_flt_1ulp.runtime.boundary_occurrences) == 1
+            @test ig_flt_1ulp.runtime.boundary_occurrences[1].name === :fault_begins
+            @test ig_flt_1ulp.runtime.boundary_occurrences[1].time_s == t_fault
+            @test ig_flt_1ulp.runtime.boundary_plan[ig_flt_1ulp.runtime.next_boundary_index][1] === :commanded_block
+            @test ig_flt_1ulp.runtime.boundary_plan[ig_flt_1ulp.runtime.next_boundary_index][2] == nextfloat(t_fault)
+
+            # Forced recorder-failure rollback on receiver step 6 (fault first) + cold restart parity
+            ig_flt_rb = deepcopy(ig_flt_1ulp)
+            flt_v5 = copy(E._extended_vsc_linear_system(ig_flt_rb.runtime).v)
+            flt_occ5 = copy(ig_flt_rb.runtime.boundary_occurrences)
+            flt_nb5 = ig_flt_rb.runtime.next_boundary_index
+            resize!(ig_flt_rb.recorder.time_s, ig_flt_rb.recorder.write_index)
+            @test_throws BoundsError E.advance_extended_vsc!(ig_flt_rb; certified_filter_flow=true)
+            @test ig_flt_rb.failed && !ig_flt_rb.transaction.active && ig_flt_rb.accepted_step_index == 5
+            @test !ig_flt_rb.runtime.bridge_topology.blocked
+            @test E._extended_vsc_linear_system(ig_flt_rb.runtime).v == flt_v5
+            @test ig_flt_rb.runtime.boundary_occurrences == flt_occ5
+            @test ig_flt_rb.runtime.next_boundary_index == flt_nb5
+
+            @test E.advance_extended_vsc!(ig_flt_1ulp; certified_filter_flow=true)
+            @test ig_flt_1ulp.runtime.bridge_topology.blocked
+            @test [o.name for o in ig_flt_1ulp.runtime.boundary_occurrences] == [:fault_begins, :commanded_block]
+            @test ig_flt_1ulp.runtime.boundary_occurrences[1].time_s == t_fault
+            @test ig_flt_1ulp.runtime.boundary_occurrences[2].time_s == nextfloat(t_fault)
+            @test ig_flt_1ulp.runtime.boundary_plan[ig_flt_1ulp.runtime.next_boundary_index][1] === :fault_clears
+
+            # True coincidence (block=t, fault=t)
+            ig_coinc = make_chronology_ig(t_fault, t_fault)
+            for _ in 1:5
+                @test E.advance_extended_vsc!(ig_coinc; certified_filter_flow=true)
+            end
+            @test ig_coinc.runtime.bridge_topology.blocked
+            @test !isfinite(ig_coinc.runtime.protection.violation_start_s)
+            @test ig_coinc.runtime.held_measurement.phase_voltage_v[1] < 120.0
+            @test [o.name for o in ig_coinc.runtime.boundary_occurrences] == [:commanded_block, :fault_begins]
+            @test all(o -> o.time_s == t_fault, ig_coinc.runtime.boundary_occurrences)
+            @test ig_coinc.runtime.boundary_plan[ig_coinc.runtime.next_boundary_index][1] === :fault_clears
+            @test E.advance_extended_vsc!(ig_coinc; certified_filter_flow=true)
+
+            # Minus-1-ULP (prevfloat(t) before t) in both orders
+            ig_prev_cmd = make_chronology_ig(prevfloat(t_fault), t_fault)
+            ig_prev_flt = make_chronology_ig(t_fault, prevfloat(t_fault))
+            for _ in 1:5
+                @test E.advance_extended_vsc!(ig_prev_cmd; certified_filter_flow=true)
+                @test E.advance_extended_vsc!(ig_prev_flt; certified_filter_flow=true)
+            end
+            @test [o.name for o in ig_prev_cmd.runtime.boundary_occurrences] == [:commanded_block, :fault_begins]
+            @test [o.time_s for o in ig_prev_cmd.runtime.boundary_occurrences] == [prevfloat(t_fault), t_fault]
+            @test !isfinite(ig_prev_cmd.runtime.protection.violation_start_s)
+            @test [o.name for o in ig_prev_flt.runtime.boundary_occurrences] == [:fault_begins, :commanded_block]
+            @test [o.time_s for o in ig_prev_flt.runtime.boundary_occurrences] == [prevfloat(t_fault), t_fault]
+            @test ig_prev_flt.runtime.protection.violation_start_s == t_fault
+            @test E.advance_extended_vsc!(ig_prev_cmd; certified_filter_flow=true)
+            @test E.advance_extended_vsc!(ig_prev_flt; certified_filter_flow=true)
+
+            # Non-certified fixed-tolerance path refuses unresolvable 1-ULP separation atomically
+            for (bt, ft, first_name) in (
+                (t_fault, nextfloat(t_fault), :commanded_block),
+                (nextfloat(t_fault), t_fault, :fault_begins),
+            )
+                ig_nc = make_chronology_ig(bt, ft)
+                for _ in 1:5
+                    @test E.advance_extended_vsc!(ig_nc; certified_filter_flow=false)
+                end
+                @test length(ig_nc.runtime.boundary_occurrences) == 1
+                @test ig_nc.runtime.boundary_occurrences[1].name === first_name
+                @test_throws ArgumentError E.advance_extended_vsc!(ig_nc; certified_filter_flow=false)
+                @test ig_nc.failed && !ig_nc.transaction.active && ig_nc.accepted_step_index == 5
+                @test length(ig_nc.runtime.boundary_occurrences) == 1
+            end
+
             # 2. Sub-ULP post-switch remainder [prevfloat(t), t], attosecond tails, clock edges,
             #    cold restart parity (including double-double state carry), and atomic late rollback.
             p_droop = ExtendedVSC.ExtendedVSCParameters(

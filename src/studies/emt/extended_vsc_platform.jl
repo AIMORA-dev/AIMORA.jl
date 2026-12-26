@@ -1095,9 +1095,10 @@ function _restore_extended_vsc_task_states!(integrator, states, occurrence_count
     return integrator
 end
 
-function _apply_extended_vsc_boundaries!(integrator, time_s)
+function _apply_extended_vsc_boundaries!(integrator, time_s; exact_clock::Bool=false)
     runtime = integrator.runtime
-    tolerance = 64.0 * eps(Float64) * max(1.0, abs(time_s))
+    tolerance = exact_clock ? 0.0 : 64.0 * eps(Float64) * max(1.0, abs(time_s))
+    drained_time = nothing
     while runtime.next_boundary_index <= length(runtime.boundary_plan)
         name, boundary_time, topology_invalidating =
             runtime.boundary_plan[runtime.next_boundary_index]
@@ -1105,6 +1106,7 @@ function _apply_extended_vsc_boundaries!(integrator, time_s)
         boundary_time < time_s - tolerance && throw(ArgumentError(
             "extended VSC boundary $name was missed before $time_s s",
         ))
+        drained_time !== nothing && boundary_time != drained_time && break
         if name === :commanded_block
             _extended_vsc_block!(runtime, time_s, name)
         elseif name === :commanded_restart
@@ -1112,6 +1114,7 @@ function _apply_extended_vsc_boundaries!(integrator, time_s)
         else
             _extended_vsc_record_boundary!(runtime, name, time_s, topology_invalidating)
         end
+        drained_time = boundary_time
         runtime.next_boundary_index += 1
     end
     return runtime
@@ -1138,11 +1141,17 @@ function _extended_vsc_source_boundary_changed(occurrences, previous_count::Int)
     end
 end
 
-function _next_extended_vsc_boundary(runtime, current_time_s, endpoint_time_s)
+function _next_extended_vsc_boundary(
+    runtime,
+    current_time_s,
+    endpoint_time_s;
+    exact_clock::Bool=false,
+)
     runtime.next_boundary_index <= length(runtime.boundary_plan) || return Inf
     boundary_time = runtime.boundary_plan[runtime.next_boundary_index][2]
-    boundary_time < current_time_s - runtime.parameters.scheduler_tick_s * 1.0e-9 &&
-        throw(ArgumentError("extended VSC boundary precedes the active interval"))
+    missed = exact_clock ? (boundary_time < current_time_s) :
+        (boundary_time < current_time_s - runtime.parameters.scheduler_tick_s * 1.0e-9)
+    missed && throw(ArgumentError("extended VSC boundary precedes the active interval"))
     return boundary_time <= endpoint_time_s ? boundary_time : Inf
 end
 
@@ -1349,7 +1358,12 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
             endpoint_time_s;
             tolerance_s=tolerance,
         )
-        boundary_time = _next_extended_vsc_boundary(runtime, current_time, endpoint_time_s)
+        boundary_time = _next_extended_vsc_boundary(
+            runtime,
+            current_time,
+            endpoint_time_s;
+            exact_clock=use_certified_filter,
+        )
         gate_time = use_scheduled_window ?
             Nonlinear.power_semiconductor_bridge_gate_transition_time(runtime.bridge_topology) :
             nothing
@@ -1374,7 +1388,9 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
                 ))
             end
             before = _vsc_conduction_modes(runtime.bridge_topology)
-            boundary_due && _apply_extended_vsc_boundaries!(integrator, segment_endpoint)
+            boundary_due && _apply_extended_vsc_boundaries!(
+                integrator, segment_endpoint; exact_clock=true,
+            )
             if source_boundary
                 # Protection observes the exact left state before resolving the changed source;
                 # measurement, control, and PWM observe the resolved right-side source.
@@ -1782,7 +1798,7 @@ function configure_extended_vsc(
     occurrence_count = length(scheduler.occurrences)
     _begin_extended_vsc_transaction!(integrator.transaction)
     try
-        _apply_extended_vsc_boundaries!(integrator, 0.0)
+        _apply_extended_vsc_boundaries!(integrator, 0.0; exact_clock=true)
         run_due_sampled_tasks!(scheduler, runtime, 0.0)
         Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
             runtime.bridge_topology,
