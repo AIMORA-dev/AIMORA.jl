@@ -1,5 +1,6 @@
 export PQGenerator, GenerationTree
 
+const WINDING_GENERATION_CONTRACT = v"0.1.0"
 const GENERATION_TREE_CONTRACT = v"0.1.0"
 
 """Fixed dispatch across one conductor pair. All ratings apply to this leg.
@@ -32,10 +33,12 @@ end
 
 """Radial feeder with explicitly dispatched generators at receiving buses.
 
+Transformers retain their local secondary reference. Generators may connect
+directly at a secondary or at a receiving bus on either side of the transformer.
 Fixed setpoints must satisfy the declared W, var and VA limits. An operating
 point exceeding any generator's RMS current limit is refused in full.
 """
-struct GenerationTree{T<:Union{ConductorTree,ZIPTree,ShuntTree}}
+struct GenerationTree{T<:Union{ConductorTree,ZIPTree,ShuntTree,WindingTree}}
     feeder::T
     generators::Vector{PQGenerator}
 end
@@ -44,11 +47,22 @@ network_case(c::GenerationTree) = network_case(c.feeder)
 signature(c::GenerationTree) = AIMORA.PhysicalParameters.digest((
     :generation_tree,GENERATION_TREE_CONTRACT,signature(c.feeder),c.generators))
 
+winding_devices(c) = ()
+winding_devices(c::WindingTree) = c.transformers
+winding_devices(c::GenerationTree) = winding_devices(c.feeder)
+
+function receiving_wires(c)
+    wires = Dict(x.to_bus=>x.line.order for x in network_case(c).spans)
+    for t in winding_devices(c)
+        wires[t.to_bus] = [:A,:B,:C,:N]
+    end
+    wires
+end
+
 function validate_case(c::GenerationTree)
     errors = validate_case(c.feeder)
     isempty(errors) || return errors
-    tree = network_case(c)
-    wires = Dict(x.to_bus=>x.line.order for x in tree.spans)
+    wires = receiving_wires(c)
     ids = conductor_identities(c.feeder)
     for g in c.generators
         if isempty(strip(g.id)) || g.id in ids

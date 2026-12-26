@@ -21,6 +21,23 @@ function failure(c::ConductorStudyInput,status,errors,iterations=0,mismatch=noth
     FourWireResult(network_case(c).revision,signature(c),status,errors,iterations,mismatch,ConductorTerminal[],nothing)
 end
 
+# Older backends accept the outer generation, mesh and dispatch contracts but
+# cannot construct transformer ports inside the generation case.
+needs_winding_generation(c) = false
+needs_winding_generation(c::GenerationTree) = c.feeder isa WindingTree
+needs_winding_generation(c::Union{MeshedFeeder,DispatchCase}) = needs_winding_generation(c.feeder)
+
+function AIMORA.prepare_study(c::Union{GenerationTree,MeshedFeeder,DispatchCase},study)
+    if needs_winding_generation(c) && !any(AIMORA.solver_capabilities()) do cap
+            cap.id === FOUR_WIRE_STUDY.id && cap.representation === :phase_domain &&
+                cap.fidelity === :winding_generation && cap.version == WINDING_GENERATION_CONTRACT
+        end
+        return AIMORA.SolverUnavailableResult(:prepare_study,FOUR_WIRE_STUDY.id,:open_core,
+            "Activate a backend supporting generation on transformer feeders")
+    end
+    invoke(AIMORA.prepare_study,Tuple{Any,Any},c,study)
+end
+
 function run_power_flow(c::Union{ConductorStudyInput,TapControlCase,DispatchCase})
     snapshot = deepcopy(c)
     errors = validate_case(snapshot)

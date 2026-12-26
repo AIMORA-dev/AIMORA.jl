@@ -47,6 +47,8 @@ signature(c::RegulatedTree) = AIMORA.PhysicalParameters.digest((
 function validate_case(c::RegulatedTree)
     errors = validate_case(c.feeder)
     isempty(errors) || return errors
+    isempty(winding_devices(c.feeder)) || return [Diagnostic(:regulator_winding,
+        network_case(c).revision,"Regulator placement on a transformer feeder is unsupported")]
     ids = conductor_identities(c.feeder)
     spans = Dict(x.line.id=>x.line.order for x in network_case(c).spans)
     for bank in c.regulators

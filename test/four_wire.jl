@@ -225,6 +225,14 @@ end
         (.01+.02im)*Matrix{Float64}(I,3,3),bond)
     for group in (:YNyn0,:Dyn1,:Dyn11)
         c=s.WindingTree(tree,[bank(group,:solid)])
+        g=s.PQGenerator("pv","lv",:A,:N,50,0,100,-25,25,120,1)
+        gen=s.GenerationTree(c,[g])
+        @test isempty(s.validate_case(gen))
+        if !AIMORA.solver_available()
+            @test s.run_power_flow(gen) isa AIMORA.SolverUnavailableResult
+        end
+        conflict=s.PQGenerator("t","lv",:B,:C,50,0,100,-25,25,120,1)
+        @test only(s.validate_case(s.GenerationTree(c,[conflict]))).code===:identity
         @test isempty(s.validate_case(c))
         if !AIMORA.solver_available()
             @test s.run_power_flow(c) isa AIMORA.SolverUnavailableResult

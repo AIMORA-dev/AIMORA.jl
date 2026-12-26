@@ -34,14 +34,9 @@ function validate_case(c::MeshedFeeder)
     tree=network_case(c)
     isempty(c.ties) && return [Diagnostic(:ties,tree.revision,"Declare a tie line")]
     ids=conductor_identities(c.feeder)
-    wires=Dict(x.to_bus=>x.line.order for x in tree.spans)
+    wires=receiving_wires(c.feeder)
     wires[tree.source_bus]=collect(keys(tree.source_v))
-    if c.feeder isa WindingTree
-        for t in c.feeder.transformers
-            wires[t.to_bus]=[:A,:B,:C,:N]
-        end
-    end
-    f=isempty(tree.spans) ? first(c.feeder.transformers).frequency_hz : first(tree.spans).line.frequency_hz
+    f=isempty(tree.spans) ? first(winding_devices(c.feeder)).frequency_hz : first(tree.spans).line.frequency_hz
     for t in c.ties
         p=t.line
         if !(p isa AIMORA.PhysicalParameters.Primitive)
