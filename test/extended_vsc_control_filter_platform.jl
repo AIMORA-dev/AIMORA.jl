@@ -718,12 +718,19 @@ end
             @test ig_coinc.runtime.boundary_plan[ig_coinc.runtime.next_boundary_index][1] === :fault_clears
             @test E.advance_extended_vsc!(ig_coinc; certified_filter_flow=true)
 
-            # Minus-1-ULP (prevfloat(t) before t) in both orders
+            # Minus-1-ULP (prevfloat(t) before t) in both orders + fault@prevfloat(t), block@8dt
+            # Verify all tick-5 tasks execute at exact t_fault (never early at prevfloat(t_fault)),
+            # protection trips at t_fault, pending tick-10 command is Blocked when blocked at t_fault,
+            # and cold restart + late rollback preserve exact state.
             ig_prev_cmd = make_chronology_ig(prevfloat(t_fault), t_fault)
             ig_prev_flt = make_chronology_ig(t_fault, prevfloat(t_fault))
+            ig_prev_flt_8dt = make_chronology_ig(8 * dt_src, prevfloat(t_fault))
+            ig_10ns_flt_8dt = make_chronology_ig(8 * dt_src, t_fault - 10.0e-9)
             for _ in 1:5
                 @test E.advance_extended_vsc!(ig_prev_cmd; certified_filter_flow=true)
                 @test E.advance_extended_vsc!(ig_prev_flt; certified_filter_flow=true)
+                @test E.advance_extended_vsc!(ig_prev_flt_8dt; certified_filter_flow=true)
+                @test E.advance_extended_vsc!(ig_10ns_flt_8dt; certified_filter_flow=true)
             end
             @test [o.name for o in ig_prev_cmd.runtime.boundary_occurrences] == [:commanded_block, :fault_begins]
             @test [o.time_s for o in ig_prev_cmd.runtime.boundary_occurrences] == [prevfloat(t_fault), t_fault]
@@ -731,8 +738,38 @@ end
             @test [o.name for o in ig_prev_flt.runtime.boundary_occurrences] == [:fault_begins, :commanded_block]
             @test [o.time_s for o in ig_prev_flt.runtime.boundary_occurrences] == [prevfloat(t_fault), t_fault]
             @test ig_prev_flt.runtime.protection.violation_start_s == t_fault
+            tick5_prev_flt = [o for o in ig_prev_flt.scheduler.occurrences if o.tick == 5]
+            @test length(tick5_prev_flt) == 4
+            @test all(o.time_s == t_fault for o in tick5_prev_flt)
+            ctrl_tasks_pf = [t for t in ig_prev_flt.scheduler.tasks if t isa AIMORA.OVER16TimestepIntegration.ExactSampledControlTask]
+            @test length(ctrl_tasks_pf) == 1 && !isempty(ctrl_tasks_pf[1].pending)
+            @test ctrl_tasks_pf[1].pending[end].release_tick == 10
+            @test ctrl_tasks_pf[1].pending[end].value.mode === ExtendedVSC.VSCBlockedOperation
+
+            # fault@prevfloat(t), block@8dt: all 4 tick-5 tasks execute at exact t_fault (never prevfloat(t_fault)),
+            # protection sees faulted voltage and sets violation_start_s == t_fault matching t-10ns control.
+            tick5_pf8 = [o for o in ig_prev_flt_8dt.scheduler.occurrences if o.tick == 5]
+            @test length(tick5_pf8) == 4
+            @test all(o.time_s == t_fault for o in tick5_pf8)
+            @test ig_prev_flt_8dt.runtime.protection.violation_start_s == t_fault
+            @test ig_10ns_flt_8dt.runtime.protection.violation_start_s == t_fault
+            # Cold restart across step 5 -> 6 and late recorder rollback
+            ig_pf8_re = mktempdir() do dir
+                p = joinpath(dir, "pf8_step5.ckpt")
+                E.write_extended_vsc_checkpoint(p, ig_prev_flt_8dt)
+                E.read_extended_vsc_checkpoint(p)
+            end
+            ig_pf8_rb = deepcopy(ig_prev_flt_8dt)
+            resize!(ig_pf8_rb.recorder.time_s, ig_pf8_rb.recorder.write_index)
+            @test_throws BoundsError E.advance_extended_vsc!(ig_pf8_rb; certified_filter_flow=true)
+            @test ig_pf8_rb.failed && !ig_pf8_rb.transaction.active && ig_pf8_rb.accepted_step_index == 5
+            @test ig_pf8_rb.runtime.protection.violation_start_s == t_fault
             @test E.advance_extended_vsc!(ig_prev_cmd; certified_filter_flow=true)
             @test E.advance_extended_vsc!(ig_prev_flt; certified_filter_flow=true)
+            @test E.advance_extended_vsc!(ig_prev_flt_8dt; certified_filter_flow=true)
+            @test E.advance_extended_vsc!(ig_pf8_re; certified_filter_flow=true)
+            @test ig_pf8_re.recorder.grid_voltage_v[1, 7] == ig_prev_flt_8dt.recorder.grid_voltage_v[1, 7]
+            @test ig_pf8_re.runtime.protection.violation_start_s == ig_prev_flt_8dt.runtime.protection.violation_start_s
 
             # Non-certified fixed-tolerance path refuses unresolvable 1-ULP separation atomically
             for (bt, ft, first_name) in (
@@ -749,6 +786,98 @@ end
                 @test ig_nc.failed && !ig_nc.transaction.active && ig_nc.accepted_step_index == 5
                 @test length(ig_nc.runtime.boundary_occurrences) == 1
             end
+
+            # Ordinary path (certified_filter_flow=false): future events at nextfloat(t) stay
+            # pending through t (never consumed early) and refuse atomically on unsupported step 6.
+            ig_healthy_nc = make_chronology_ig(8 * dt_src, 8 * dt_src)
+            for _ in 1:5
+                @test E.advance_extended_vsc!(ig_healthy_nc; certified_filter_flow=false)
+            end
+            healthy_va_t = ig_healthy_nc.recorder.grid_voltage_v[1, 6]
+            @test healthy_va_t > 360.0
+            for (bt, ft) in (
+                (nextfloat(t_fault), 8 * dt_src),
+                (8 * dt_src, nextfloat(t_fault)),
+                (nextfloat(t_fault), nextfloat(t_fault)),
+            )
+                ig_fut = make_chronology_ig(bt, ft)
+                for _ in 1:5
+                    @test E.advance_extended_vsc!(ig_fut; certified_filter_flow=false)
+                end
+                @test isempty(ig_fut.runtime.boundary_occurrences)
+                @test !ig_fut.runtime.bridge_topology.blocked
+                @test ig_fut.runtime.next_boundary_index == 1
+                @test !isfinite(ig_fut.runtime.protection.violation_start_s)
+                @test ig_fut.recorder.grid_voltage_v[1, 6] == healthy_va_t
+                @test ig_fut.recorder.write_index == 6
+
+                # Cold restart across step 5 -> 6 preserves exact state and refuses atomically
+                ig_fut_re = mktempdir() do dir
+                    p = joinpath(dir, "nc_future_step5.ckpt")
+                    E.write_extended_vsc_checkpoint(p, ig_fut)
+                    E.read_extended_vsc_checkpoint(p)
+                end
+                @test ig_fut_re.runtime.next_boundary_index == 1
+                @test isempty(ig_fut_re.runtime.boundary_occurrences)
+                @test !ig_fut_re.runtime.bridge_topology.blocked
+                @test ig_fut_re.recorder.grid_voltage_v[1, 6] == healthy_va_t
+
+                pre_v = copy(AIMORA.NonlinearNodal.nonlinear_linear_system(ig_fut.runtime.nonlinear_system).v)
+                pre_w = ig_fut.recorder.write_index
+                @test_throws ArgumentError E.advance_extended_vsc!(ig_fut; certified_filter_flow=false)
+                @test ig_fut.failed && !ig_fut.transaction.active && ig_fut.accepted_step_index == 5
+                @test isempty(ig_fut.runtime.boundary_occurrences)
+                @test !ig_fut.runtime.bridge_topology.blocked
+                @test ig_fut.runtime.next_boundary_index == 1
+                @test !isfinite(ig_fut.runtime.protection.violation_start_s)
+                @test ig_fut.recorder.write_index == pre_w
+                @test AIMORA.NonlinearNodal.nonlinear_linear_system(ig_fut.runtime.nonlinear_system).v == pre_v
+
+                @test_throws ArgumentError E.advance_extended_vsc!(ig_fut_re; certified_filter_flow=false)
+                @test ig_fut_re.failed && !ig_fut_re.transaction.active && ig_fut_re.accepted_step_index == 5
+                @test isempty(ig_fut_re.runtime.boundary_occurrences)
+                @test !ig_fut_re.runtime.bridge_topology.blocked
+            end
+
+            # Ordinary path resolves a strictly future event at t + 10ns on step 6 cleanly
+            # and matches cold restart across step 5 -> 6 bit-for-bit.
+            t_fut_10ns = t_fault + 10.0e-9
+            ig_res = make_chronology_ig(t_fut_10ns, 8 * dt_src)
+            for _ in 1:5
+                @test E.advance_extended_vsc!(ig_res; certified_filter_flow=false)
+            end
+            @test isempty(ig_res.runtime.boundary_occurrences)
+            @test !ig_res.runtime.bridge_topology.blocked
+            @test ig_res.recorder.grid_voltage_v[1, 6] == healthy_va_t
+            ig_res_re = mktempdir() do dir
+                p = joinpath(dir, "nc_resolvable_step5.ckpt")
+                E.write_extended_vsc_checkpoint(p, ig_res)
+                E.read_extended_vsc_checkpoint(p)
+            end
+            @test E.advance_extended_vsc!(ig_res; certified_filter_flow=false)
+            @test E.advance_extended_vsc!(ig_res_re; certified_filter_flow=false)
+            @test [o.name for o in ig_res.runtime.boundary_occurrences] == [:commanded_block]
+            @test [o.time_s for o in ig_res.runtime.boundary_occurrences] == [t_fut_10ns]
+            @test ig_res.runtime.bridge_topology.blocked
+            @test [o.time_s for o in ig_res_re.runtime.boundary_occurrences] == [t_fut_10ns]
+            @test ig_res_re.recorder.grid_voltage_v[1, 7] == ig_res.recorder.grid_voltage_v[1, 7]
+
+            # Ordinary path retains true coincidence at t and refuses unresolvable prevfloat(t) + t atomically
+            ig_nc_coinc = make_chronology_ig(t_fault, t_fault)
+            for _ in 1:5
+                @test E.advance_extended_vsc!(ig_nc_coinc; certified_filter_flow=false)
+            end
+            @test length(ig_nc_coinc.runtime.boundary_occurrences) == 2
+            @test all(o.time_s == t_fault for o in ig_nc_coinc.runtime.boundary_occurrences)
+            @test E.advance_extended_vsc!(ig_nc_coinc; certified_filter_flow=false)
+
+            ig_nc_prev = make_chronology_ig(prevfloat(t_fault), t_fault)
+            for _ in 1:4
+                @test E.advance_extended_vsc!(ig_nc_prev; certified_filter_flow=false)
+            end
+            @test_throws ArgumentError E.advance_extended_vsc!(ig_nc_prev; certified_filter_flow=false)
+            @test ig_nc_prev.failed && !ig_nc_prev.transaction.active && ig_nc_prev.accepted_step_index == 4
+            @test isempty(ig_nc_prev.runtime.boundary_occurrences)
 
             # 2. Sub-ULP post-switch remainder [prevfloat(t), t], attosecond tails, clock edges,
             #    cold restart parity (including double-double state carry), and atomic late rollback.
