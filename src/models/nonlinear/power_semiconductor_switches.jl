@@ -1032,6 +1032,30 @@ function power_semiconductor_tail_cutoff_time(device::PowerSemiconductorSwitch)
         log(tail.initial_current_a / tail.cutoff_current_a)
 end
 
+@inline function _power_semiconductor_tail_cutoff_tolerance(tail::TurnOffTailFidelity)
+    tail.cutoff_current_a > 0.0 || return 0.0
+    root_time_tolerance_s = 1.0e-12
+    return max(
+        8192.0 * eps(Float64) * max(1.0, abs(tail.cutoff_current_a)),
+        abs(tail.cutoff_current_a) *
+            expm1(root_time_tolerance_s / tail.decay_time_s),
+    )
+end
+
+@inline function _power_semiconductor_tail_is_conducting(
+    tail::TurnOffTailFidelity,
+    tail_current_a::Float64,
+)
+    if tail.cutoff_current_a > 0.0
+        # Preserve the continuous left limit I_tail(t_cut^-) = I_cut up to the
+        # scheduled cutoff event boundary so IEEE-754 rounding of exp(-dt/tau)
+        # does not randomly drop cutoff_current_a on the pre-event substep.
+        return tail_current_a >=
+            tail.cutoff_current_a - _power_semiconductor_tail_cutoff_tolerance(tail)
+    end
+    return tail_current_a > 0.0
+end
+
 """Accept one localized exponential-tail cutoff exactly once."""
 function apply_power_semiconductor_tail_cutoff!(
     device::PowerSemiconductorSwitch,
@@ -1054,12 +1078,7 @@ function apply_power_semiconductor_tail_cutoff!(
     residual === nothing && throw(ArgumentError(
         "turn-off tail has no pending localized cutoff",
     ))
-    root_time_tolerance_s = 1.0e-12
-    tolerance = max(
-        8192.0 * eps(Float64) * max(1.0, abs(tail.cutoff_current_a)),
-        abs(tail.cutoff_current_a) *
-            expm1(root_time_tolerance_s / tail.decay_time_s),
-    )
+    tolerance = _power_semiconductor_tail_cutoff_tolerance(tail)
     abs(residual) <= tolerance || throw(DomainError(
         residual,
         "tail-cutoff transition requires its localized current surface",
@@ -1804,7 +1823,8 @@ function _power_semiconductor_dynamic_current_jacobian(
     if tail !== nothing && tail.active
         duration_s = _power_semiconductor_tail_duration(tail, time_s, step_s)
         tail_current = tail.initial_current_a * exp(-duration_s / tail.decay_time_s)
-        tail_current > tail.cutoff_current_a && (current_a += tail_current)
+        _power_semiconductor_tail_is_conducting(tail, tail_current) &&
+            (current_a += tail_current)
     end
     return current_a, jacobian_s
 end
@@ -2053,8 +2073,9 @@ function _accept_power_semiconductor_state!(
     else
         0.0
     end
-    accepted_tail_current_a = tail !== nothing &&
-        evaluated_tail_current_a > tail.cutoff_current_a ? evaluated_tail_current_a : 0.0
+    accepted_tail_current_a = tail_was_active &&
+        _power_semiconductor_tail_is_conducting(tail, evaluated_tail_current_a) ?
+        evaluated_tail_current_a : 0.0
     snubber_current_a, snubber_jacobian_s =
         _power_semiconductor_snubber_current_jacobian(device, voltage_v)
     junction = fidelity.junction_charge
@@ -2123,7 +2144,12 @@ function _accept_power_semiconductor_state!(
         fidelity.candidate_recovery_charge_c = candidate_charge_c
         accepted_charge_c = max(0.0, candidate_charge_c)
         charge_change_c = accepted_charge_c - previous_charge_c
-        if channel_current_a >= 0.0
+        # While event localization is enabled and the switch is still forward-closed
+        # (pre-extinction left limit), forward-extinction root tolerance can leave
+        # channel_current_a slightly negative (~-1e-14 A). Reverse recovery physically
+        # begins only after forward extinction opens the forward conduction path.
+        in_forward_localized = device.closed && device.event_localization_enabled
+        if channel_current_a >= 0.0 || in_forward_localized
             recovery.last_recovery_current_a = 0.0
             recovery.recovery_active = false
         else
@@ -2159,7 +2185,7 @@ function _accept_power_semiconductor_state!(
     end
     if tail !== nothing && tail.active
         duration_s = _power_semiconductor_tail_duration(tail, time_s, step_s)
-        if evaluated_tail_current_a <= tail.cutoff_current_a
+        if !_power_semiconductor_tail_is_conducting(tail, evaluated_tail_current_a)
             tail.active = false
             tail.current_a = 0.0
         else
@@ -2336,8 +2362,13 @@ function _accept_power_semiconductor_state!(
     if event_lookups !== nothing && event_lookups.resolutions !== nothing
         method = fidelity.candidate_method
         if recovery !== nothing
+            effective_recovery_current_a =
+                (device.closed && device.event_localization_enabled) ?
+                max(0.0, channel_current_a) : channel_current_a
             participation = _recovered_charge_participation(
-                recovery.previous_stored_charge_c, recovery.stored_charge_c, channel_current_a,
+                recovery.previous_stored_charge_c,
+                recovery.stored_charge_c,
+                effective_recovery_current_a,
             )
             _record_semiconductor_timestep_resolution!(
                 event_lookups, device, :recovered_charge, time_s, step_s, method,
@@ -2346,7 +2377,9 @@ function _accept_power_semiconductor_state!(
         end
         if tail !== nothing
             participation = !tail_was_active ? :inactive_tail :
-                evaluated_tail_current_a <= tail.cutoff_current_a ? :active_to_cutoff : :active_decay
+                evaluated_tail_current_a <=
+                tail.cutoff_current_a + _power_semiconductor_tail_cutoff_tolerance(tail) ?
+                :active_to_cutoff : :active_decay
             _record_semiconductor_timestep_resolution!(
                 event_lookups, device, :turn_off_tail, time_s, step_s, method,
                 tail_was_active, participation, :declared_tail_decay_time, tail.decay_time_s,

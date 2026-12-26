@@ -674,11 +674,19 @@ function _synchronize_two_level_bridge_conduction!(
                 mapped_devices[upper + 6],
                 mapped_devices[lower + 6],
             )
-            phase_current_a[phase] -
-                _power_semiconductor_nonchannel_current_a(uc) +
-                _power_semiconductor_nonchannel_current_a(ud) +
-                _power_semiconductor_nonchannel_current_a(lc) -
-                _power_semiconductor_nonchannel_current_a(ld)
+            if mapped_devices !== nothing &&
+               !(uc.closed || uc.reverse_diode_conducting ||
+                 lc.closed || lc.reverse_diode_conducting ||
+                 ud.closed || ud.reverse_diode_conducting ||
+                 ld.closed || ld.reverse_diode_conducting)
+                0.0
+            else
+                phase_current_a[phase] -
+                    _power_semiconductor_nonchannel_current_a(uc) +
+                    _power_semiconductor_nonchannel_current_a(ud) +
+                    _power_semiconductor_nonchannel_current_a(lc) -
+                    _power_semiconductor_nonchannel_current_a(ld)
+            end
         else
             phase_current_a[phase]
         end

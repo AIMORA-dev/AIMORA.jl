@@ -90,6 +90,13 @@ Provides a clean initial operating point without substituting for the natural
 switching-detailed period map or its periodic residual checks.
 """
 function _statcom_periodic_passive_operating_point(study)
+    study.plant_request.active_power_reference_w == 0.0 &&
+        study.plant_request.reactive_power_reference_var == 0.0 ||
+        return nothing
+    return _statcom_periodic_general_operating_point(study)
+end
+
+function _statcom_periodic_general_operating_point(study)
     p = study.vsc_parameters
     scenario = p.scenario
     preparation = study.coupling_transformer
@@ -101,8 +108,6 @@ function _statcom_periodic_passive_operating_point(study)
     p.controller.family === SwitchDetailedVSC.SynchronousPLLGridFollowing &&
     p.filter.family === SwitchDetailedVSC.SeriesLFilter &&
     p.wire_form === SwitchDetailedVSC.ThreeWireForm &&
-    study.plant_request.active_power_reference_w == 0.0 &&
-    study.plant_request.reactive_power_reference_var == 0.0 &&
     scenario.negative_sequence_voltage_ratio == 0.0 &&
     scenario.zero_sequence_voltage_ratio == 0.0 &&
     isempty(scenario.harmonic_orders) &&
@@ -126,10 +131,28 @@ function _statcom_periodic_passive_operating_point(study)
     source_tolerance = 256eps(Float64) * max(source_peak, 1.0)
     maximum(abs, real.(source) .- source_at_start) <= source_tolerance ||
         return nothing
+    p_ref = study.plant_request.active_power_reference_w
+    q_ref = study.plant_request.reactive_power_reference_var
     bus = source .* (
         study.background_load_resistance_ohm /
         (study.source_resistance_ohm + study.background_load_resistance_ohm)
     )
+    grid_injection = zeros(ComplexF64, 3)
+    if p_ref != 0.0 || q_ref != 0.0
+        g_src = inv(study.source_resistance_ohm)
+        g_load = inv(study.background_load_resistance_ohm)
+        s_per_phase_conj = ComplexF64(p_ref, -q_ref) / 3.0
+        for _ in 1:16
+            abs(bus[1]) > 1.0 || return nothing
+            grid_injection = ComplexF64[
+                2.0 * s_per_phase_conj / conj(bus[phase]) for phase in 1:3
+            ]
+            bus_next = (source .* g_src .+ grid_injection) ./ (g_src + g_load)
+            maximum(abs, bus_next .- bus) <= 1.0e-13 * max(source_peak, 1.0) && (bus = bus_next; break)
+            bus = bus_next
+        end
+        maximum(abs, grid_injection) <= 1.05 * p.current_limit_a || return nothing
+    end
     matrices = model.matrices
     impedance = matrices.resistance_ohm .+
         im * discrete_frequency .* matrices.inductance_h
@@ -137,7 +160,7 @@ function _statcom_periodic_passive_operating_point(study)
         matrices.conductance_s .+
         im * discrete_frequency .* matrices.capacitance_f
     converter = -(
-        admittance[4:6, 1:3] \ (admittance[4:6, 4:6] * bus)
+        admittance[4:6, 1:3] \ (admittance[4:6, 4:6] * bus .+ grid_injection)
     )
     terminal_voltage = vcat(converter, bus)
     coil_current = impedance \ terminal_voltage
@@ -148,8 +171,8 @@ function _statcom_periodic_passive_operating_point(study)
     current_tolerance = 512eps(Float64) * max(
         p.current_limit_a, maximum(abs, terminal_current; init=0.0), 1.0,
     )
-    maximum(abs, terminal_current[4:6]) <= current_tolerance &&
-    maximum(abs, (source .- bus) ./ study.source_resistance_ohm .-
+    maximum(abs, terminal_current[4:6] .+ grid_injection) <= current_tolerance &&
+    maximum(abs, (source .- bus) ./ study.source_resistance_ohm .+ grid_injection .-
         bus ./ study.background_load_resistance_ohm) <= current_tolerance ||
         throw(ArgumentError("STATCOM passive operating-point KCL failed"))
     maximum(abs, pole) < 0.95 * p.dc_source_voltage_v / sqrt(3.0) ||
@@ -165,13 +188,26 @@ function _statcom_periodic_passive_operating_point(study)
         initial_coil_current_a=real.(coil_current),
         initial_coil_current_derivative_a_per_s=physical_derivative(coil_current),
     )
-    integral = SwitchDetailedVSC.clarke_transform(Tuple(real.(pole .- bus)))
+    bus_angle = angle(bus[1])
+    v_diff_phasor = pole .- bus
+    # Converter current control operates in the PLL synchronous frame aligned with bus[1]
+    id_phasor = -grid_injection[1] * cis(-bus_angle)
+    vd_drop = v_diff_phasor[1] * cis(-bus_angle)
+    kp_i = p.controller.current_proportional_gain_v_per_a
+    ωL_ff = 2pi * p.frequency_hz * p.filter.converter_inductance_h
+    # Feedforward + PI compensation in dq frame: v_ref_d = v_bus_d - ωL*i_q + kp*e_d + I_d, where i_meas = -grid_current or converter_current
+    integral = if p_ref == 0.0 && q_ref == 0.0
+        cl_val = SwitchDetailedVSC.clarke_transform(Tuple(real.(pole .- bus)))
+        (cl_val.alpha, cl_val.beta)
+    else
+        (real(vd_drop) + ωL_ff * imag(id_phasor), imag(vd_drop) - ωL_ff * real(id_phasor))
+    end
     return (
         preparation=operating_preparation,
         filter_current_a=Tuple(real.(terminal_current[1:3])),
         filter_voltage_drop_v=Tuple(real.(pole .- converter)),
         pole_voltage_v=Tuple(real.(pole)),
-        current_integral_dq_v=(integral.alpha, integral.beta),
+        current_integral_dq_v=integral,
     )
 end
 
@@ -444,18 +480,40 @@ function _statcom_normalize_periodic_integrator!(integrator::STATCOMIntegrator, 
         fid.companion_energy_residual_j = 0.0
         fid.accepted_topology_transition_count = 0
         if fid.recovered_charge !== nothing
-            fid.recovered_charge.recovery_start_time_s = _statcom_shift_time(
-                fid.recovered_charge.recovery_start_time_s, period_s,
+            rc = fid.recovered_charge
+            rc.recovery_start_time_s = _statcom_canonical_past_time(
+                _statcom_shift_time(rc.recovery_start_time_s, period_s),
+                rt.time_s,
+                period_s,
             )
-            fid.recovered_charge.last_recovery_zero_time_s = _statcom_shift_time(
-                fid.recovered_charge.last_recovery_zero_time_s, period_s,
+            rc.last_recovery_zero_time_s = _statcom_canonical_past_time(
+                _statcom_shift_time(rc.last_recovery_zero_time_s, period_s),
+                rt.time_s,
+                period_s,
             )
-            fid.recovered_charge.cumulative_recovered_charge_c = 0.0
-            fid.recovered_charge.recovery_zero_event_count = 0
+            rc.cumulative_recovered_charge_c = 0.0
+            rc.recovery_zero_event_count = 0
+            if rc.stored_charge_c > 0.0
+                fid.candidate_recovery_charge_c = rc.stored_charge_c
+                rc.episode = rc.recovery_active ?
+                    Nonlinear._power_semiconductor_recovery_episode(:active, rc.recovery_start_time_s, rt.time_s) :
+                    nothing
+            else
+                fid.candidate_recovery_charge_c = 0.0
+                rc.episode = nothing
+            end
         end
         if fid.turn_off_tail !== nothing
-            fid.turn_off_tail.turn_off_time_s = _statcom_shift_time(fid.turn_off_tail.turn_off_time_s, period_s)
-            fid.turn_off_tail.last_cutoff_time_s = _statcom_shift_time(fid.turn_off_tail.last_cutoff_time_s, period_s)
+            fid.turn_off_tail.turn_off_time_s = _statcom_canonical_past_time(
+                _statcom_shift_time(fid.turn_off_tail.turn_off_time_s, period_s),
+                rt.time_s,
+                period_s,
+            )
+            fid.turn_off_tail.last_cutoff_time_s = _statcom_canonical_past_time(
+                _statcom_shift_time(fid.turn_off_tail.last_cutoff_time_s, period_s),
+                rt.time_s,
+                period_s,
+            )
             fid.turn_off_tail.cutoff_event_count = 0
         end
         if fid.switching_energy !== nothing
@@ -463,8 +521,10 @@ function _statcom_normalize_periodic_integrator!(integrator::STATCOMIntegrator, 
             fid.switching_energy.cumulative_turn_off_energy_j = 0.0
             fid.switching_energy.cumulative_reverse_recovery_energy_j = 0.0
             fid.switching_energy.last_event_transition_count = 0
-            fid.switching_energy.last_reverse_recovery_start_time_s = _statcom_shift_time(
-                fid.switching_energy.last_reverse_recovery_start_time_s, period_s,
+            fid.switching_energy.last_reverse_recovery_start_time_s = _statcom_canonical_past_time(
+                _statcom_shift_time(fid.switching_energy.last_reverse_recovery_start_time_s, period_s),
+                rt.time_s,
+                period_s,
             )
         end
         fid.thermal.cumulative_input_energy_j = 0.0
@@ -487,6 +547,8 @@ function _statcom_normalize_periodic_integrator!(integrator::STATCOMIntegrator, 
     xst = rt.coupling_transformer.accepted_state
     xst.accepted_time_s = rt.time_s
     xst.accepted_step_count = 0
+    rt.coupling_transformer.prepared = false
+    rt.coupling_transformer.prepared_from_step = 0
     _statcom_reset_transformer_energy_accounting!(rt.coupling_transformer)
     rt.next_boundary_index = 1
     rt.next_command_index = 1
@@ -515,7 +577,9 @@ function _statcom_normalize_periodic_integrator!(integrator::STATCOMIntegrator, 
                     pv.negative_sequence_voltage_v, pv.zero_sequence_voltage_v,
                     pv.sequence_extractor_settled, pv.limited, pv.mode, pv.request_disposition,
                 )
-                task.pending[i] = typeof(p)(p.release_tick - ticks, p.sample_tick - ticks, pv2)
+                task.pending[i] = hasproperty(p, :sample_index) ?
+                    typeof(p)(p.release_tick - ticks, p.sample_tick - ticks, p.sample_index, pv2) :
+                    typeof(p)(p.release_tick - ticks, p.sample_tick - ticks, pv2)
             end
         elseif task isa ExactPWMTask
             task.next_carrier_tick -= ticks
@@ -525,11 +589,19 @@ function _statcom_normalize_periodic_integrator!(integrator::STATCOMIntegrator, 
                 typemin(Int) : task.last_edge_tick - ticks
             task.cycle_count = 0
             task.edge_count = 0
+            empty!(task.occurrences)
         end
+    end
+    empty!(integrator.scheduler.occurrences)
+    for leg in eachindex(rt.subtick_pwm_fall_time_s)
+        rt.subtick_pwm_fall_time_s[leg] = _statcom_shift_time(rt.subtick_pwm_fall_time_s[leg], period_s)
     end
     integrator.controller_task.held_output = rt.held_command
     integrator.transaction = TimestepTransaction(rt)
-    rt.network.transaction = StableStructureTimestepTransaction(rt.network.accepted_state)
+    rt.network.transaction = TimestepTransaction(rt.network.accepted_state)
+    nn_mod = parentmodule(typeof(rt.network))
+    isdefined(nn_mod, :_invalidate_system_scratch!) &&
+        nn_mod._invalidate_system_scratch!(rt.network)
     rt.network.solve_count = 0
     integrator.accepted_step_index = 0
     integrator.completed = false
@@ -538,8 +610,13 @@ function _statcom_normalize_periodic_integrator!(integrator::STATCOMIntegrator, 
     return integrator
 end
 
+@inline _statcom_pack_rel_age(bt::Float64, ts::Float64) = isfinite(ts) ? bt - ts : -1.0
+@inline _statcom_unpack_rel_age(bt::Float64, packed_age::Float64, fallback::Float64) =
+    packed_age >= 0.0 ? bt - packed_age : fallback
+
 function _statcom_pack_elec_ctrl_vector(integrator::STATCOMIntegrator)
     rt = integrator.runtime
+    bt = rt.time_s
     lin = _statcom_linear_system(rt)
     cs = rt.control_state
     x = Float64[]
@@ -556,16 +633,74 @@ function _statcom_pack_elec_ctrl_vector(integrator::STATCOMIntegrator)
     append!(x, tstate.winding_loss_voltage_v)
     append!(x, tstate.terminal_voltage_v)
     append!(x, tstate.terminal_current_a)
+    append!(x, rt.coupling_transformer.event_state.previous_network_voltage_v)
+    append!(x, rt.bridge_topology.last_terminal_voltage_v)
+    append!(x, rt.bridge_topology.last_terminal_current_a)
+    for leg in rt.bridge_legs
+        push!(
+            x,
+            leg.last_dc_positive_voltage_v,
+            leg.last_ac_terminal_voltage_v,
+            leg.last_dc_negative_voltage_v,
+            _statcom_pack_rel_age(bt, leg.last_command_time_s),
+        )
+    end
     for valve in _statcom_devices(rt)
+        push!(
+            x,
+            valve.last_conductance,
+            valve.last_history_current_a,
+            valve.last_voltage,
+            valve.last_forward_current_a,
+            valve.last_reverse_diode_current_a,
+            valve.last_semiconductor_loss_w,
+            valve.previous_semiconductor_loss_w,
+            _statcom_pack_rel_age(bt, valve.last_transition_time_s),
+        )
+        drv = valve.gate_driver
+        if drv !== nothing
+            push!(
+                x,
+                _statcom_pack_rel_age(bt, drv.last_command_time_s),
+                _statcom_pack_rel_age(bt, drv.last_turn_on_time_s),
+                _statcom_pack_rel_age(bt, drv.last_turn_off_time_s),
+            )
+        end
         sn = valve.snubber
         fid = something(valve.extended_fidelity)
         jc = fid.junction_charge
-        push!(x, sn.capacitor_voltage_v, sn.previous_current_a, sn.last_current_a, sn.last_branch_voltage_v)
-        push!(x, jc.previous_voltage_v, jc.previous_charge_c, jc.last_charge_c, jc.last_displacement_current_a)
+        push!(
+            x,
+            sn.capacitor_voltage_v,
+            sn.previous_current_a,
+            sn.last_current_a,
+            sn.last_branch_voltage_v,
+            sn.last_resistor_loss_w,
+        )
+        push!(
+            x,
+            jc.previous_voltage_v,
+            jc.previous_charge_c,
+            jc.last_charge_c,
+            jc.last_capacitance_f,
+            jc.last_displacement_current_a,
+        )
         push!(x, fid.previous_terminal_voltage_v, fid.previous_terminal_current_a)
+        if fid.switching_energy !== nothing
+            push!(x, fid.switching_energy.last_event_energy_j)
+        end
         rc = fid.recovered_charge
         if rc !== nothing
-            push!(x, rc.stored_charge_c, rc.previous_stored_charge_c, rc.last_recovery_current_a, rc.peak_reverse_current_a)
+            push!(
+                x,
+                rc.stored_charge_c,
+                rc.previous_stored_charge_c,
+                rc.last_recovery_current_a,
+                rc.peak_reverse_current_a,
+                rc.last_recovery_duration_s,
+                _statcom_pack_rel_age(bt, rc.recovery_start_time_s),
+                _statcom_pack_rel_age(bt, rc.last_recovery_zero_time_s),
+            )
         end
         tl = fid.turn_off_tail
         if tl !== nothing
@@ -614,11 +749,69 @@ function _statcom_pack_elec_ctrl_vector(integrator::STATCOMIntegrator)
         hc.negative_sequence_voltage_v,
         hc.zero_sequence_voltage_v,
     )
+    for task in integrator.pwm_tasks
+        push!(x, task.last_requested_duty, task.last_quantized_duty)
+    end
     return x
+end
+
+function _statcom_elec_ctrl_angle_And_slow_indices(integrator::STATCOMIntegrator)
+    rt = integrator.runtime
+    lin = _statcom_linear_system(rt)
+    cs = rt.control_state
+    nv = length(lin.v)
+    slow_indices = Int[]
+    # dc_link_capacitor.v_prev
+    push!(slow_indices, nv + 2)
+    # filter_branches i_prev & i_last
+    base_flt = nv + 3
+    for k in 1:length(rt.filter_branches)
+        push!(slow_indices, base_flt + 3 * (k - 1) + 1, base_flt + 3 * (k - 1) + 3)
+    end
+    tstate = rt.coupling_transformer.accepted_state
+    base_xfmr = base_flt + 3 * length(rt.filter_branches)
+    # coil_current_a
+    append!(slow_indices, (base_xfmr + 1):(base_xfmr + length(tstate.coil_current_a)))
+    idx = nv + 3 + 3 * length(rt.filter_branches)
+    for vec in (
+        tstate.coil_current_a,
+        tstate.capacitor_current_a,
+        tstate.coil_voltage_v,
+        tstate.winding_loss_state,
+        tstate.winding_loss_voltage_v,
+        tstate.terminal_voltage_v,
+        tstate.terminal_current_a,
+        rt.coupling_transformer.event_state.previous_network_voltage_v,
+        rt.bridge_topology.last_terminal_voltage_v,
+        rt.bridge_topology.last_terminal_current_a,
+    )
+        idx += length(vec)
+    end
+    idx += 4 * length(rt.bridge_legs)
+    for valve in _statcom_devices(rt)
+        idx += 8
+        valve.gate_driver === nothing || (idx += 3)
+        idx += 5 + 5 + 2
+        fid = something(valve.extended_fidelity)
+        fid.switching_energy === nothing || (idx += 1)
+        fid.recovered_charge === nothing || (idx += 7)
+        fid.turn_off_tail === nothing || (idx += 2)
+    end
+    cs_ang_idx = idx + 1
+    # cs angle, freq, pll_int, Id_int, Iq_int
+    append!(slow_indices, (idx + 1):(idx + 5))
+    idx += 12 + 8
+    for grp in (cs.resonant_alpha, cs.resonant_beta, cs.resonant_zero)
+        idx += 2 * length(grp)
+    end
+    idx += 14 + 3
+    hc_ang_idx = idx + 1
+    return (cs_ang_idx, hc_ang_idx), slow_indices
 end
 
 function _statcom_unpack_elec_ctrl_vector!(integrator::STATCOMIntegrator, x::Vector{Float64})
     rt = integrator.runtime
+    bt = rt.time_s
     lin = _statcom_linear_system(rt)
     cs = rt.control_state
     idx = 1
@@ -641,12 +834,38 @@ function _statcom_unpack_elec_ctrl_vector!(integrator::STATCOMIntegrator, x::Vec
         tstate.winding_loss_voltage_v,
         tstate.terminal_voltage_v,
         tstate.terminal_current_a,
+        rt.coupling_transformer.event_state.previous_network_voltage_v,
+        rt.bridge_topology.last_terminal_voltage_v,
+        rt.bridge_topology.last_terminal_current_a,
     )
         n = length(vec)
         vec .= @view x[idx:(idx + n - 1)]; idx += n
     end
     _statcom_reset_transformer_energy_accounting!(rt.coupling_transformer)
+    for leg in rt.bridge_legs
+        leg.last_dc_positive_voltage_v = x[idx]
+        leg.last_ac_terminal_voltage_v = x[idx + 1]
+        leg.last_dc_negative_voltage_v = x[idx + 2]
+        leg.last_command_time_s = _statcom_unpack_rel_age(bt, x[idx + 3], leg.last_command_time_s)
+        idx += 4
+    end
     for valve in _statcom_devices(rt)
+        valve.last_conductance = max(0.0, x[idx])
+        valve.last_history_current_a = x[idx + 1]
+        valve.last_voltage = x[idx + 2]
+        valve.last_forward_current_a = max(0.0, x[idx + 3])
+        valve.last_reverse_diode_current_a = max(0.0, x[idx + 4])
+        valve.last_semiconductor_loss_w = max(0.0, x[idx + 5])
+        valve.previous_semiconductor_loss_w = max(0.0, x[idx + 6])
+        valve.last_transition_time_s = _statcom_unpack_rel_age(bt, x[idx + 7], valve.last_transition_time_s)
+        idx += 8
+        drv = valve.gate_driver
+        if drv !== nothing
+            drv.last_command_time_s = _statcom_unpack_rel_age(bt, x[idx], drv.last_command_time_s)
+            drv.last_turn_on_time_s = _statcom_unpack_rel_age(bt, x[idx + 1], drv.last_turn_on_time_s)
+            drv.last_turn_off_time_s = _statcom_unpack_rel_age(bt, x[idx + 2], drv.last_turn_off_time_s)
+            idx += 3
+        end
         sn = valve.snubber
         fid = something(valve.extended_fidelity)
         jc = fid.junction_charge
@@ -654,22 +873,31 @@ function _statcom_unpack_elec_ctrl_vector!(integrator::STATCOMIntegrator, x::Vec
         sn.previous_current_a = x[idx + 1]
         sn.last_current_a = x[idx + 2]
         sn.last_branch_voltage_v = x[idx + 3]
-        idx += 4
+        sn.last_resistor_loss_w = max(0.0, x[idx + 4])
+        idx += 5
         jc.previous_voltage_v = x[idx]
         jc.previous_charge_c = x[idx + 1]
         jc.last_charge_c = x[idx + 2]
-        jc.last_displacement_current_a = x[idx + 3]
-        idx += 4
+        jc.last_capacitance_f = max(0.0, x[idx + 3])
+        jc.last_displacement_current_a = x[idx + 4]
+        idx += 5
         fid.previous_terminal_voltage_v = x[idx]
         fid.previous_terminal_current_a = x[idx + 1]
         idx += 2
+        if fid.switching_energy !== nothing
+            fid.switching_energy.last_event_energy_j = max(0.0, x[idx])
+            idx += 1
+        end
         rc = fid.recovered_charge
         if rc !== nothing
             rc.stored_charge_c = max(0.0, x[idx])
             rc.previous_stored_charge_c = max(0.0, x[idx + 1])
             rc.last_recovery_current_a = min(0.0, x[idx + 2])
             rc.peak_reverse_current_a = min(0.0, x[idx + 3])
-            idx += 4
+            rc.last_recovery_duration_s = max(0.0, x[idx + 4])
+            rc.recovery_start_time_s = _statcom_unpack_rel_age(bt, x[idx + 5], rc.recovery_start_time_s)
+            rc.last_recovery_zero_time_s = _statcom_unpack_rel_age(bt, x[idx + 6], rc.last_recovery_zero_time_s)
+            idx += 7
         end
         tl = fid.turn_off_tail
         if tl !== nothing
@@ -724,6 +952,7 @@ function _statcom_unpack_elec_ctrl_vector!(integrator::STATCOMIntegrator, x::Vec
     cmd_vp = max(0.0, x[idx + 4])
     cmd_vn = max(0.0, x[idx + 5])
     cmd_vz = max(0.0, x[idx + 6])
+    idx += 7
     new_cmd = typeof(cmd)(
         cmd.controller_family, cmd.wire_form, hd, hp,
         cmd_iref, cmd_ang, cmd_freq,
@@ -732,6 +961,17 @@ function _statcom_unpack_elec_ctrl_vector!(integrator::STATCOMIntegrator, x::Vec
     )
     rt.held_command = new_cmd
     integrator.controller_task.held_output = new_cmd
+    for task in integrator.pwm_tasks
+        d_req = clamp(x[idx], 0.0, 1.0)
+        d_q = clamp(x[idx + 1], 0.0, 1.0)
+        task.last_requested_duty = d_req
+        task.last_quantized_duty = rt.subtick_pwm_enabled ? d_req :
+            round(Int, d_q * task.carrier_period_ticks) / task.carrier_period_ticks
+        idx += 2
+    end
+    idx == length(x) + 1 || throw(DimensionMismatch(
+        "STATCOM periodic state unpack consumed $(idx - 1) of $(length(x)) elements",
+    ))
     return integrator
 end
 
@@ -973,8 +1213,15 @@ function _statcom_transfer_periodic_state_to_study(
 )
     src = periodic_integrator.runtime
     src_lin = _statcom_linear_system(src)
-    target = prepare_switching_detailed_statcom(study; periodic_operating_point=true)
+    target = prepare_switching_detailed_statcom(
+        study;
+        periodic_operating_point=true,
+        subtick_pwm_enabled=src.subtick_pwm_enabled,
+    )
+    target isa parentmodule(@__MODULE__).SolverUnavailableResult && return target
     dst = target.runtime
+    dst.subtick_pwm_enabled = src.subtick_pwm_enabled
+    copyto!(dst.subtick_pwm_fall_time_s, src.subtick_pwm_fall_time_s)
     dst_lin = _statcom_linear_system(dst)
     copyto!(dst_lin.v, src_lin.v)
     dst.dc_link_capacitor.i_prev = src.dc_link_capacitor.i_prev
@@ -1147,10 +1394,13 @@ function _statcom_transfer_periodic_state_to_study(
     dst.last_kcl_residual_a = 0.0
     dst.maximum_relative_charge_residual = 0.0
     dst.maximum_relative_flux_residual = 0.0
-    dst.post_event_damping_pending = false
+    dst.post_event_damping_pending = src.post_event_damping_pending
     empty!(dst.events)
     target.transaction = TimestepTransaction(dst)
-    dst.network.transaction = StableStructureTimestepTransaction(dst.network.accepted_state)
+    dst.network.transaction = TimestepTransaction(dst.network.accepted_state)
+    nn_mod = parentmodule(typeof(dst.network))
+    isdefined(nn_mod, :_invalidate_system_scratch!) &&
+        nn_mod._invalidate_system_scratch!(dst.network)
     dst.network.solve_count = 0
     _record_statcom_sample!(target.recorder, dst, 1, 0.0)
     return target
@@ -1316,6 +1566,11 @@ function _statcom_observer_thermal_native_score(
     return score
 end
 
+"""
+Evaluate the aggregate shortlist merit across non-observer electrical, winding,
+PLL/PI, and held-command P/Q rows under native denominators. Used to shortlist
+fixed-chamber candidates; full four-family release scoring remains authoritative.
+"""
 function _statcom_non_observer_native_score(
     cand_in::STATCOMIntegrator,
     out_raw::STATCOMIntegrator,
@@ -1345,6 +1600,7 @@ function _statcom_non_observer_native_score(
         end
     end
     cs0, cs1 = rt0.control_state, rt1.control_state
+    hc0, hc1 = rt0.held_command, rt1.held_command
     da = rem(cs1.angle_rad - cs0.angle_rad, 2pi, RoundNearest)
     score = max(
         score,
@@ -1353,6 +1609,8 @@ function _statcom_non_observer_native_score(
         native_ratio(cs0.pll_integral_rad_per_s, cs1.pll_integral_rad_per_s),
         native_ratio(cs0.direct_current_integral_v, cs1.direct_current_integral_v),
         native_ratio(cs0.quadrature_current_integral_v, cs1.quadrature_current_integral_v),
+        native_ratio(hc0.active_power_w, hc1.active_power_w),
+        native_ratio(hc0.reactive_power_var, hc1.reactive_power_var),
     )
     return score
 end
@@ -1479,6 +1737,9 @@ function _statcom_polish_fixed_chamber_orbit!(
             anchor_ticks = ticks_out
         end
 
+        # Bound the selected aggregate infinity-norm shortlist merits
+        # (full_score, non_obs_score, obs_th_score) rather than per-row
+        # coordinate dominance; full four-family release scoring remains external.
         better_candidate = if flips == 0 && best_flips > 0
             true
         elseif flips > 0 && best_flips == 0
@@ -1666,6 +1927,332 @@ function _statcom_polish_fixed_chamber_orbit!(
     )
 end
 
+function _statcom_boundary_modes_match(a::STATCOMIntegrator, b::STATCOMIntegrator)::Bool
+    rta, rtb = a.runtime, b.runtime
+    rta.post_event_damping_pending == rtb.post_event_damping_pending || return false
+    for (va, vb) in zip(_statcom_devices(rta), _statcom_devices(rtb))
+        (va.closed == vb.closed &&
+         va.reverse_diode_conducting == vb.reverse_diode_conducting &&
+         va.conduction_direction == vb.conduction_direction) || return false
+        da, db = va.gate_driver, vb.gate_driver
+        if da !== nothing && db !== nothing
+            (da.commanded_on == db.commanded_on &&
+             da.applied_on == db.applied_on &&
+             da.pending_state == db.pending_state) || return false
+        end
+    end
+    for (la, lb) in zip(rta.bridge_legs, rtb.bridge_legs)
+        (la.requested_upper_on == lb.requested_upper_on &&
+         la.requested_lower_on == lb.requested_lower_on &&
+         la.blocked == lb.blocked) || return false
+    end
+    for (ta, tb) in zip(a.pwm_tasks, b.pwm_tasks)
+        (ta.next_carrier_tick == tb.next_carrier_tick &&
+         ta.next_edge_tick == tb.next_edge_tick &&
+         ta.gate_high == tb.gate_high &&
+         ta.last_edge_tick == tb.last_edge_tick) || return false
+    end
+    return true
+end
+
+function _statcom_full_periodic_merit(
+    cand_in::STATCOMIntegrator,
+    out_raw::STATCOMIntegrator,
+    ang_indices::Tuple{Int,Int},
+    policy::FACTSLCCSystems.FACTSLCCPeriodicInitializationPolicy,
+)
+    mode_closed = _statcom_boundary_modes_match(cand_in, out_raw)
+    atol = policy.absolute_state_tolerance
+    rtol = policy.relative_state_tolerance
+    x0 = _statcom_pack_elec_ctrl_vector(cand_in)
+    x1 = _statcom_pack_elec_ctrl_vector(out_raw)
+    s0 = _statcom_pack_sequence_vec(cand_in.runtime.control_state.sequence)
+    s1 = _statcom_pack_sequence_vec(out_raw.runtime.control_state.sequence)
+    T0 = _statcom_flatten_thermal(_statcom_pack_thermal(cand_in.runtime))
+    T1 = _statcom_flatten_thermal(_statcom_pack_thermal(out_raw.runtime))
+    max_ratio = 0.0
+    max_abs = 0.0
+    for i in eachindex(x0, x1)
+        d = (i == ang_indices[1] || i == ang_indices[2]) ?
+            rem(x1[i] - x0[i], 2pi, RoundNearest) : (x1[i] - x0[i])
+        ad = abs(d)
+        allow = (i == ang_indices[1] || i == ang_indices[2]) ? (atol + rtol) :
+            (atol + rtol * max(abs(x0[i]), abs(x1[i]), 1.0))
+        max_abs = max(max_abs, ad)
+        max_ratio = max(max_ratio, ad / allow)
+    end
+    for i in eachindex(s0, s1)
+        ad = abs(s1[i] - s0[i])
+        allow = atol + rtol * max(abs(s0[i]), abs(s1[i]), 1.0)
+        max_abs = max(max_abs, ad)
+        max_ratio = max(max_ratio, ad / allow)
+    end
+    for i in eachindex(T0, T1)
+        r0 = T0[i] - cand_in.runtime.controlled_valves[1].extended_fidelity.thermal.ambient_temperature_k
+        r1 = T1[i] - out_raw.runtime.controlled_valves[1].extended_fidelity.thermal.ambient_temperature_k
+        ad = abs(T1[i] - T0[i])
+        allow = atol + rtol * max(abs(r0), abs(r1), 1.0)
+        max_abs = max(max_abs, ad)
+        max_ratio = max(max_ratio, ad / allow)
+    end
+    return mode_closed, max_ratio, max_abs
+end
+
+function _statcom_solve_subtick_periodic_orbit(
+    study::FACTSLCCSystems.SwitchingDetailedSTATCOMStudy,
+    policy::FACTSLCCSystems.FACTSLCCPeriodicInitializationPolicy,
+    period_s::Float64,
+    period_ticks::Int,
+    carrier_ticks::Int,
+)
+    dt = study.specification.timing.fixed_step_s
+    clean_study = _statcom_build_clean_periodic_study(study, period_s)
+    seed = prepare_switching_detailed_statcom(
+        clean_study;
+        periodic_operating_point=true,
+        subtick_pwm_enabled=true,
+    )
+    seed isa parentmodule(@__MODULE__).SolverUnavailableResult && return seed
+    ang_indices, slow_indices = _statcom_elec_ctrl_angle_And_slow_indices(seed)
+    thermal_group_params, group_of_device = _statcom_thermal_groups(seed.runtime)
+    props_period = [_cauer_stage_propagator(C, R, dt)^period_ticks for (C, R) in thermal_group_params]
+    T_seed = _statcom_pack_thermal(seed.runtime)
+
+    cur, ticks_prev, max_kcl_a = _statcom_eval_exact_pwm_period(seed, period_ticks, period_s, carrier_ticks)
+    maps_used = 1
+
+    cur_closed = _statcom_build_exact_floquet_closure_candidate(
+        seed, cur, period_s, props_period, group_of_device, policy,
+    )
+    # Use cur's electrical/control states with analytically closed thermal and open-loop observer states
+    x_cur = _statcom_pack_elec_ctrl_vector(cur)
+    if _statcom_observer_lpf_is_open_loop(cur.runtime)
+        cur_obs = deepcopy(cur)
+        _statcom_set_observer_lpf4!(cur_obs, _statcom_observer_lpf_fixed_point4(seed, cur, period_s))
+        _statcom_sync_non_causal_held_diagnostics!(cur_obs, cur)
+        x_cur = _statcom_pack_elec_ctrl_vector(cur_obs)
+    end
+    seq_cur = _statcom_pack_sequence_vec(cur.runtime.control_state.sequence)
+    T_flat_cur = _statcom_flatten_thermal(_statcom_pack_thermal(cur_closed.runtime))
+
+    nx = length(x_cur)
+    ns = length(seq_cur)
+    nT = length(T_flat_cur)
+    atol = policy.absolute_state_tolerance
+    rtol = policy.relative_state_tolerance
+    aa_scales = Vector{Float64}(undef, nx + ns + nT)
+    for i in 1:nx
+        aa_scales[i] = (i == ang_indices[1] || i == ang_indices[2]) ? (atol + rtol) :
+            (atol + rtol * max(abs(x_cur[i]), 1.0))
+    end
+    for idx_slow in slow_indices
+        aa_scales[idx_slow] *= 0.2
+    end
+    for i in 1:ns
+        aa_scales[nx + i] = atol + rtol * max(abs(seq_cur[i]), 1.0)
+    end
+    amb_k = seed.runtime.controlled_valves[1].extended_fidelity.thermal.ambient_temperature_k
+    for i in 1:nT
+        aa_scales[nx + ns + i] = atol + rtol * max(abs(T_flat_cur[i] - amb_k), 1.0)
+    end
+
+    template = deepcopy(cur)
+    Z_hist = Vector{Vector{Float64}}()
+    F_hist = Vector{Vector{Float64}}()
+    G_hist = Vector{Vector{Float64}}()
+    aa_depth = policy.slow_state_anderson_acceleration ? 11 : 0
+
+    converged = false
+    iterations_used = 0
+    last_abs_residual = Inf
+    last_scaled_residual = Inf
+    last_flips = typemax(Int)
+    converged_state = cur
+    best_start = seed
+    best_stop = cur
+    best_flips = typemax(Int)
+    best_merit_ratio = Inf
+    best_mode_closed = false
+    best_abs_residual = Inf
+    best_scaled_residual = Inf
+    best_iteration = 0
+
+    for iter in 1:policy.maximum_iterations
+        iterations_used = iter
+        cand = deepcopy(template)
+        _statcom_unpack_elec_ctrl_vector!(cand, x_cur)
+        _statcom_unpack_sequence_vec!(cand.runtime.control_state.sequence, seq_cur)
+        T_in = _statcom_unflatten_thermal(T_flat_cur, T_seed)
+        _statcom_unpack_thermal!(cand.runtime, T_in)
+
+        out, ticks_out, kcl_it = _statcom_eval_exact_pwm_period(cand, period_ticks, period_s, carrier_ticks)
+        maps_used += 1
+        max_kcl_a = max(max_kcl_a, kcl_it)
+        flips = sum(sum(ticks_prev[c][l] != ticks_out[c][l] for l in 1:3) for c in eachindex(ticks_out))
+        last_flips = flips
+        ticks_prev = ticks_out
+
+        mode_closed, merit_ratio, abs_res = _statcom_full_periodic_merit(cand, out, ang_indices, policy)
+        last_abs_residual = abs_res
+        last_scaled_residual = merit_ratio * rtol
+        converged_state = out
+
+        better = (mode_closed && !best_mode_closed) ||
+            (mode_closed == best_mode_closed && merit_ratio < best_merit_ratio)
+        if better
+            best_start = deepcopy(cand)
+            best_stop = deepcopy(out)
+            best_flips = flips
+            best_mode_closed = mode_closed
+            best_merit_ratio = merit_ratio
+            best_abs_residual = last_abs_residual
+            best_scaled_residual = last_scaled_residual
+            best_iteration = iter
+        end
+
+        early_target = iter >= policy.maximum_iterations ? 0.85 : 0.25
+        if mode_closed && merit_ratio <= early_target
+            polish, ticks_pol, kcl_pol = _statcom_eval_exact_pwm_period(out, period_ticks, period_s, carrier_ticks)
+            maps_used += 1
+            max_kcl_a = max(max_kcl_a, kcl_pol)
+            pol_flips = sum(sum(ticks_out[c][l] != ticks_pol[c][l] for l in 1:3) for c in eachindex(ticks_pol))
+            pol_closed, pol_ratio, pol_abs = _statcom_full_periodic_merit(out, polish, ang_indices, policy)
+            if pol_closed && pol_ratio <= 0.85
+                last_abs_residual = pol_abs
+                last_scaled_residual = pol_ratio * rtol
+                last_flips = pol_flips
+                converged_state = polish
+                best_start = deepcopy(out)
+                best_stop = deepcopy(polish)
+                best_flips = pol_flips
+                best_mode_closed = true
+                best_merit_ratio = pol_ratio
+                best_abs_residual = pol_abs
+                best_scaled_residual = last_scaled_residual
+                best_iteration = iter
+                converged = true
+                break
+            end
+        end
+
+        iter == policy.maximum_iterations && break
+
+        out_closed = deepcopy(out)
+        T_out = _statcom_pack_thermal(out.runtime)
+        T_target = policy.thermal_anderson_acceleration ?
+            _statcom_cauer_exact_closure(T_in, T_out, props_period, group_of_device) :
+            T_out
+        T_flat_target = clamp.(_statcom_flatten_thermal(T_target), 290.0, 450.0)
+        _statcom_unpack_thermal!(out_closed.runtime, _statcom_unflatten_thermal(T_flat_target, T_seed))
+        if _statcom_observer_lpf_is_open_loop(out_closed.runtime)
+            _statcom_set_observer_lpf4!(out_closed, _statcom_observer_lpf_fixed_point4(cand, out, period_s))
+            _statcom_sync_non_causal_held_diagnostics!(out_closed, out)
+        end
+
+        x_in_nat = _statcom_pack_elec_ctrl_vector(cand)
+        seq_in = _statcom_pack_sequence_vec(cand.runtime.control_state.sequence)
+        T_flat_in = _statcom_flatten_thermal(T_in)
+        z_in = vcat(x_in_nat, seq_in, T_flat_in)
+
+        x_next_closed = _statcom_pack_elec_ctrl_vector(out_closed)
+        seq_next = _statcom_pack_sequence_vec(out_closed.runtime.control_state.sequence)
+        if !isempty(Z_hist)
+            z_ref = Z_hist[1]
+            for ai in ang_indices
+                z_in[ai] = z_ref[ai] + rem(z_in[ai] - z_ref[ai], 2pi, RoundNearest)
+            end
+        end
+        for ai in ang_indices
+            x_next_closed[ai] = z_in[ai] + rem(x_next_closed[ai] - z_in[ai], 2pi, RoundNearest)
+        end
+        g_z = vcat(x_next_closed, seq_next, T_flat_target)
+        template = deepcopy(out_closed)
+
+        if aa_depth == 0
+            x_cur = g_z[1:nx]
+            seq_cur = g_z[(nx + 1):(nx + ns)]
+            T_flat_cur = clamp.(g_z[(nx + ns + 1):end], 290.0, 450.0)
+            continue
+        end
+
+        f_z = (g_z .- z_in) ./ aa_scales
+        push!(Z_hist, z_in)
+        push!(F_hist, f_z)
+        push!(G_hist, g_z)
+        if length(F_hist) > aa_depth + 1
+            popfirst!(Z_hist)
+            popfirst!(F_hist)
+            popfirst!(G_hist)
+        end
+        m_k = length(F_hist) - 1
+        if m_k == 0
+            x_cur = g_z[1:nx]
+            seq_cur = g_z[(nx + 1):(nx + ns)]
+            T_flat_cur = clamp.(g_z[(nx + ns + 1):end], 290.0, 450.0)
+        else
+            dF = hcat([F_hist[j + 1] .- F_hist[j] for j in 1:m_k]...)
+            dG = hcat([G_hist[j + 1] .- G_hist[j] for j in 1:m_k]...)
+            col_norms = [max(norm(dF[:, j]), 1.0e-30) for j in 1:m_k]
+            dFs = dF ./ col_norms'
+            Fsvd = svd(dFs)
+            smax = isempty(Fsvd.S) ? 0.0 : Fsvd.S[1]
+            reg = 1.0e-11 * smax
+            gamma_s = zeros(m_k)
+            for j in eachindex(Fsvd.S)
+                s = Fsvd.S[j]
+                if s > 1.0e-12 * smax
+                    w = s / (s^2 + reg^2)
+                    gamma_s .+= (dot(Fsvd.U[:, j], f_z) * w) .* Fsvd.Vt[j, :]
+                end
+            end
+            gamma = gamma_s ./ col_norms
+            if sum(abs, gamma) > 20.0
+                gamma .*= (20.0 / sum(abs, gamma))
+            end
+            z_aa = g_z .- dG * gamma
+            step_norm = norm((z_aa .- z_in) ./ aa_scales)
+            res_norm = max(norm(f_z), 1.0e-30)
+            z_new = if !all(isfinite, z_aa)
+                g_z
+            elseif step_norm > 25.0 * res_norm
+                alpha_damp = (25.0 * res_norm) / step_norm
+                (1.0 - alpha_damp) .* g_z .+ alpha_damp .* z_aa
+            else
+                z_aa
+            end
+            x_cur = z_new[1:nx]
+            seq_cur = z_new[(nx + 1):(nx + ns)]
+            T_flat_cur = clamp.(z_new[(nx + ns + 1):end], 290.0, 450.0)
+        end
+    end
+
+    u_star = (
+        converged_state.runtime.control_state.direct_current_integral_v,
+        converged_state.runtime.control_state.quadrature_current_integral_v,
+    )
+    return (
+        converged=converged,
+        iterations_used=iterations_used,
+        maps_used=maps_used,
+        period_s=period_s,
+        period_ticks=period_ticks,
+        carrier_ticks=carrier_ticks,
+        max_kcl_a=max_kcl_a,
+        last_abs_residual=last_abs_residual,
+        last_scaled_residual=last_scaled_residual,
+        last_flips=last_flips,
+        converged_state=converged_state,
+        best_start=best_start,
+        best_stop=best_stop,
+        best_flips=best_flips,
+        best_abs_residual=best_abs_residual,
+        best_scaled_residual=best_scaled_residual,
+        best_iteration=best_iteration,
+        pinned_pi_integrals_v=u_star,
+        state_dim=nx + ns + nT,
+    )
+end
+
 function _statcom_solve_clean_periodic_orbit(
     study::FACTSLCCSystems.SwitchingDetailedSTATCOMStudy,
     policy::FACTSLCCSystems.FACTSLCCPeriodicInitializationPolicy,
@@ -1687,8 +2274,14 @@ function _statcom_solve_clean_periodic_orbit(
             "STATCOM periodic initialization requires an integer number of fixed steps per fundamental period",
         ))
     carrier_ticks = round(Int, inv(p.carrier_frequency_hz * dt))
+    if policy.subtick_pwm_resolution
+        return _solve_general_vsc_subspace_periodic_orbit(
+            study, policy, period_s, period_ticks, carrier_ticks,
+        )
+    end
     clean_study = _statcom_build_clean_periodic_study(study, period_s)
     seed = prepare_switching_detailed_statcom(clean_study; periodic_operating_point=true)
+    seed isa parentmodule(@__MODULE__).SolverUnavailableResult && return seed
 
     thermal_group_params, group_of_device = _statcom_thermal_groups(seed.runtime)
     props_period = [_cauer_stage_propagator(C, R, dt)^period_ticks for (C, R) in thermal_group_params]
@@ -1930,6 +2523,7 @@ function prepare_switching_detailed_statcom(
     policy::FACTSLCCSystems.FACTSLCCPeriodicInitializationPolicy,
 )
     orbit = _statcom_solve_clean_periodic_orbit(study, policy)
+    orbit isa parentmodule(@__MODULE__).SolverUnavailableResult && return orbit
     orbit.converged || throw(ArgumentError(
         "STATCOM periodic initialization did not converge within $(policy.maximum_iterations) iterations on the exact sampled-PWM map (abs=$(orbit.last_abs_residual), scaled=$(orbit.last_scaled_residual), pwm_edge_flips=$(orbit.last_flips), best_scaled=$(orbit.best_scaled_residual), best_flips=$(orbit.best_flips))",
     ))
@@ -1957,6 +2551,7 @@ function prepare_switching_detailed_statcom(
     ))
 
     seeded = _statcom_transfer_periodic_state_to_study(converged_state, study)
+    seeded isa parentmodule(@__MODULE__).SolverUnavailableResult && return seeded
     inventory = _statcom_periodic_state_inventory(seeded.runtime)
     state_sig = bytes2hex(sha256(join((
         study.specification.signature_sha256,

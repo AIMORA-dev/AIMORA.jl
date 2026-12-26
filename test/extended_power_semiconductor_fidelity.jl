@@ -402,6 +402,117 @@ end
     @test !rounded_tail.active
 end
 
+@testset "turn-off tail left-limit continuity across cutoff rounding" begin
+    # Verify that evaluating the pre-event left limit at the analytically scheduled
+    # tail cutoff time t_cut = t_off + tau * log(I0 / I_cut) never drops the full
+    # cutoff current to zero due to 1-ULP IEEE-754 rounding across tiny I0 perturbations.
+    tau_s = 100.0e-6
+    i_cut_a = 1.0e-3
+    base_i0_a = 42.173918273645
+    t_off_s = 3.137648291e-3
+    left_currents = Float64[]
+    for k in -6:6
+        i0_a = base_i0_a * (1.0 + k * eps(Float64))
+        tail = AIMORA.Nonlinear.TurnOffTailFidelity(tau_s; cutoff_current_a=i_cut_a)
+        tail.active = true
+        tail.initial_current_a = i0_a
+        tail.current_a = i0_a
+        tail.turn_off_time_s = t_off_s
+        igbt = AIMORA.Nonlinear.IGBTSwitch(
+            1,
+            0;
+            off_conductance=1.0e-6,
+            extended_fidelity=AIMORA.Nonlinear.PowerSemiconductorExtendedFidelity(
+                turn_off_tail=tail,
+            ),
+        )
+        AIMORA.Nonlinear.power_semiconductor_event_localization!(igbt)
+        t_cut_s = AIMORA.Nonlinear.power_semiconductor_tail_cutoff_time(igbt)
+        @test t_cut_s !== nothing && isfinite(t_cut_s)
+        step_s = 1.0e-6
+        prepare_nonlinear_device_step!(igbt, t_cut_s, step_s, :BackwardEulerCompanion)
+        i_term = zeros(Float64, 2)
+        j_term = zeros(Float64, 2, 2)
+        nonlinear_current_jacobian!(i_term, j_term, igbt, [10.0, 0.0], t_cut_s)
+        push!(left_currents, i_term[1])
+        accept_nonlinear_device_state!(igbt, [10.0, 0.0], i_term, j_term, t_cut_s)
+        finish_nonlinear_device_step!(igbt)
+        # On the pre-event left limit, tail remains conducting right at i_cut_a until
+        # apply_power_semiconductor_tail_cutoff! commits the cutoff transition.
+        @test tail.active
+        @test isapprox(tail.current_a, i_cut_a; rtol=1.0e-12, atol=1.0e-15)
+        AIMORA.Nonlinear.apply_power_semiconductor_tail_cutoff!(igbt, t_cut_s)
+        @test !tail.active
+        @test tail.current_a == 0.0
+        @test tail.cutoff_event_count == 1
+    end
+    @test maximum(left_currents) - minimum(left_currents) < 1.0e-12
+    @test all(c -> isapprox(c, i_cut_a + 1.0e-6 * 10.0; rtol=1.0e-12, atol=1.0e-15), left_currents)
+end
+
+@testset "localized diode forward-extinction left-limit recovery guard" begin
+    # At a localized forward-extinction root (device.closed == true), root-finder
+    # tolerance can leave channel_current_a at +1e-14 A or -1e-14 A. Reverse recovery
+    # must not start spuriously on the forward-conducting left limit; both signs must
+    # yield identical pre-extinction state and identical post-extinction recovery onset.
+    function run_extinction_probe(i_root_a::Float64)
+        table = synthetic_semiconductor_energy_table()
+        recovery = AIMORA.Nonlinear.RecoveredChargeFidelity(
+            100.0e-6;
+            initial_charge_c=5.0e-8,
+        )
+        diode = AIMORA.Nonlinear.DiodeValveSwitch(
+            1,
+            0;
+            on_conductance=5.0,
+            off_conductance=1.0e-6,
+            forward_voltage_drop_v=0.7,
+            initially_closed=true,
+            extended_fidelity=AIMORA.Nonlinear.PowerSemiconductorExtendedFidelity(
+                recovered_charge=recovery,
+                switching_energy=table,
+            ),
+        )
+        AIMORA.Nonlinear.power_semiconductor_event_localization!(diode)
+        t_ext_s = 2.9e-6
+        v_ext = 0.7 + i_root_a / 5.0
+        prepare_nonlinear_device_step!(diode, t_ext_s, t_ext_s, :BackwardEulerCompanion)
+        i_term = zeros(Float64, 2)
+        j_term = zeros(Float64, 2, 2)
+        nonlinear_current_jacobian!(i_term, j_term, diode, [v_ext, 0.0], t_ext_s)
+        accept_nonlinear_device_state!(diode, [v_ext, 0.0], i_term, j_term, t_ext_s)
+        finish_nonlinear_device_step!(diode)
+        pre_state = (
+            active=recovery.recovery_active,
+            start_s=recovery.recovery_start_time_s,
+            i_rec=recovery.last_recovery_current_a,
+            err_j=table.cumulative_reverse_recovery_energy_j,
+        )
+        AIMORA.Nonlinear.apply_power_semiconductor_forward_extinction!(diode, t_ext_s)
+        t_rec_s = 4.0e-6
+        step_rec_s = t_rec_s - t_ext_s
+        prepare_nonlinear_device_step!(diode, t_rec_s, step_rec_s, :BackwardEulerCompanion)
+        nonlinear_current_jacobian!(i_term, j_term, diode, [-1.0, 0.0], t_rec_s)
+        accept_nonlinear_device_state!(diode, [-1.0, 0.0], i_term, j_term, t_rec_s)
+        finish_nonlinear_device_step!(diode)
+        post_state = (
+            start_s=recovery.recovery_start_time_s,
+            err_j=table.cumulative_reverse_recovery_energy_j,
+            last_rr_s=table.last_reverse_recovery_start_time_s,
+        )
+        return pre_state, post_state
+    end
+    pre_pos, post_pos = run_extinction_probe(+1.0e-14)
+    pre_neg, post_neg = run_extinction_probe(-1.0e-14)
+    @test !pre_pos.active && !pre_neg.active
+    @test isinf(pre_pos.start_s) && isinf(pre_neg.start_s)
+    @test pre_pos.i_rec == 0.0 && pre_neg.i_rec == 0.0
+    @test pre_pos.err_j == 0.0 && pre_neg.err_j == 0.0
+    @test post_pos.start_s == post_neg.start_s == 4.0e-6
+    @test post_pos.last_rr_s == post_neg.last_rr_s == 4.0e-6
+    @test isapprox(post_pos.err_j, post_neg.err_j; rtol=1.0e-12, atol=1.0e-18)
+end
+
 @testset "physical event energy rollback and single retry deposition" begin
     energy_table = synthetic_semiconductor_energy_table()
     fidelity = AIMORA.Nonlinear.PowerSemiconductorExtendedFidelity(
