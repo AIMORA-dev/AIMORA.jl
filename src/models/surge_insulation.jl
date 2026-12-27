@@ -5,6 +5,7 @@ using Random
 using SHA
 using Statistics
 
+using ..AIMORA: AbstractAIMORASolverBackend, SolverCapability, active_solver_backend
 using ..NonlinearNetwork
 using ..CoupledLineRuntime: CoupledLineRuntimePreparation
 using ..ProtectionStudy: EMTBreakerSpecification

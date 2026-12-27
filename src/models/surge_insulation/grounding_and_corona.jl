@@ -5,6 +5,8 @@ export PositiveRealGroundingModel,
        grounding_impedance_ohm,
        ground_potential_rise_v,
        ionized_radius_m,
+       ground_expansion_rate_m2_per_v_s,
+       IONIZING_GROUND_SI_UNITS,
        grounding_dissipated_energy_j,
        corona_charge_c,
        corona_dissipated_energy_j
@@ -75,14 +77,30 @@ end
 grounding_impedance_ohm(model::PositiveRealGroundingModel, frequency_hz::Real) =
     inv(grounding_admittance_s(model, frequency_hz))
 
-"""Compact dissipative soil-ionization branch with bounded effective radius state."""
+const IONIZING_GROUND_SI_UNITS =
+    "ohm, metre, volt per metre, square metre per volt-second, and inverse second"
+const _GROUND_LEGACY_UNITS =
+    "ohm, metre, volt per metre, metre per volt-second, and inverse second"
+
+# Check the stored value directly. Inverting it again can overflow for
+# the rounded conductance of a valid resistance near floatmax(Float64).
+_checked_ground_conductance(value::Real) =
+    _positive_finite(value, "linear ground conductance")
+
+"""Bounded soil-ionization branch. Specify expansion_rate_m2_per_v_s in m²/(V s).
+
+For custom SI provenance use IONIZING_GROUND_SI_UNITS. The deprecated
+expansion_rate_m_per_v_s preserves historical arithmetic and snapshot identity
+for replay only. Its numeric value is never converted or assigned SI units.
+"""
 mutable struct IonizingGroundBranch <: NonlinearNetwork.AbstractNonlinearCurrentDevice
     node::Int
     linear_conductance_s::Float64
     electrode_radius_m::Float64
     maximum_ionized_radius_m::Float64
     critical_field_v_per_m::Float64
-    expansion_rate_m_per_v_s::Float64
+    expansion_rate_m_per_v_s::Union{Nothing,Float64}
+    expansion_rate_m2_per_v_s::Union{Nothing,Float64}
     recovery_rate_per_s::Float64
     accepted_ionized_radius_m::Float64
     accepted_voltage_v::Float64
@@ -91,57 +109,120 @@ mutable struct IonizingGroundBranch <: NonlinearNetwork.AbstractNonlinearCurrent
     accepted_time_s::Float64
     trial_step_s::Float64
     provenance::SurgeParameterProvenance
+
+    function IonizingGroundBranch(
+        node::Integer;
+        linear_resistance_ohm::Real,
+        electrode_radius_m::Real,
+        maximum_ionized_radius_m::Real,
+        critical_field_v_per_m::Real,
+        expansion_rate_m2_per_v_s::Union{Nothing,Real}=nothing,
+        expansion_rate_m_per_v_s::Union{Nothing,Real}=nothing,
+        recovery_rate_per_s::Real,
+        provenance::Union{Nothing,SurgeParameterProvenance}=nothing,
+    )
+        legacy = isnothing(expansion_rate_m2_per_v_s)
+        legacy != isnothing(expansion_rate_m_per_v_s) ||
+            throw(ArgumentError("specify exactly one soil expansion coefficient"))
+        units = legacy ? _GROUND_LEGACY_UNITS : IONIZING_GROUND_SI_UNITS
+        if isnothing(provenance)
+            provenance = _surge_default_provenance(
+                units,
+                "compact positive dissipative effective-radius soil-ionization model",
+            )
+        elseif legacy
+            # Historical units were free text. Only the exact new declaration
+            # is a contract. Never parse prose or infer a conversion from it.
+            provenance.units == IONIZING_GROUND_SI_UNITS &&
+                throw(ArgumentError("SI expansion units conflict with legacy replay"))
+        elseif provenance.units != units
+            throw(ArgumentError("SI soil expansion requires IONIZING_GROUND_SI_UNITS"))
+        end
+        checked_node = Int(node)
+        checked_node > 0 || throw(ArgumentError("ionizing ground node must be positive"))
+        resistance = _positive_finite(linear_resistance_ohm, "linear grounding resistance")
+        radius = _positive_finite(electrode_radius_m, "ground electrode radius")
+        maximum_radius = _positive_finite(maximum_ionized_radius_m, "maximum ionized radius")
+        maximum_radius >= radius || throw(ArgumentError(
+            "maximum ionized radius must be at least the electrode radius",
+        ))
+        critical_field = _positive_finite(critical_field_v_per_m, "critical soil field")
+        expansion_rate = _positive_finite(
+            legacy ? expansion_rate_m_per_v_s : expansion_rate_m2_per_v_s,
+            "soil ionization expansion rate",
+        )
+        recovery_rate = _positive_finite(recovery_rate_per_s, "soil recovery rate")
+        _require_physical_provenance(provenance, "ionizing ground")
+        if legacy
+            @warn "Legacy expansion_rate_m_per_v_s replays the original field law without conversion. Verify the source before specifying expansion_rate_m2_per_v_s in m²/(V s)."
+        end
+        return new(
+            checked_node,
+            _checked_ground_conductance(inv(resistance)),
+            radius,
+            maximum_radius,
+            critical_field,
+            legacy ? expansion_rate : nothing,
+            legacy ? nothing : expansion_rate,
+            recovery_rate,
+            radius,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            provenance,
+        )
+    end
 end
 
-function IonizingGroundBranch(
-    node::Integer;
-    linear_resistance_ohm::Real,
-    electrode_radius_m::Real,
-    maximum_ionized_radius_m::Real,
-    critical_field_v_per_m::Real,
-    expansion_rate_m_per_v_s::Real,
-    recovery_rate_per_s::Real,
-    provenance::SurgeParameterProvenance=_surge_default_provenance(
-        "ohm, metre, volt per metre, metre per volt-second, and inverse second",
-        "compact positive dissipative effective-radius soil-ionization model",
-    ),
-)
-    checked_node = Int(node)
-    checked_node > 0 || throw(ArgumentError("ionizing ground node must be positive"))
-    resistance = _positive_finite(linear_resistance_ohm, "linear grounding resistance")
-    radius = _positive_finite(electrode_radius_m, "ground electrode radius")
-    maximum_radius = _positive_finite(maximum_ionized_radius_m, "maximum ionized radius")
-    maximum_radius >= radius || throw(ArgumentError(
-        "maximum ionized radius must be at least the electrode radius",
-    ))
-    critical_field = _positive_finite(critical_field_v_per_m, "critical soil field")
-    expansion_rate = _positive_finite(
-        expansion_rate_m_per_v_s,
-        "soil ionization expansion rate",
-    )
-    recovery_rate = _positive_finite(recovery_rate_per_s, "soil recovery rate")
-    _require_physical_provenance(provenance, "ionizing ground")
-    return IonizingGroundBranch(
-        checked_node,
-        inv(resistance),
-        radius,
-        maximum_radius,
-        critical_field,
-        expansion_rate,
-        recovery_rate,
-        radius,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        0.0,
-        provenance,
-    )
+# Transactions restore every field with setfield!. Keep the storage writable
+# while preventing public assignment from changing the unit contract in place.
+function Base.setproperty!(device::IonizingGroundBranch, field::Symbol, value)
+    if field === :linear_conductance_s
+        return setfield!(device, field, _checked_ground_conductance(value))
+    elseif field === :expansion_rate_m_per_v_s || field === :expansion_rate_m2_per_v_s
+        if isnothing(getfield(device, field)) || !(value isa Real)
+            throw(ArgumentError("reconstruct the ground branch to change coefficient units"))
+        end
+        return setfield!(device, field, _positive_finite(value, "soil expansion rate"))
+    elseif field === :provenance
+        throw(ArgumentError("reconstruct the ground branch to change provenance"))
+    end
+    return setfield!(device, field, convert(fieldtype(IonizingGroundBranch, field), value))
+end
+
+"""Read the explicitly declared SI coefficient. Legacy replay has no certified SI value."""
+function ground_expansion_rate_m2_per_v_s(device::IonizingGroundBranch)
+    rate = device.expansion_rate_m2_per_v_s
+    isnothing(rate) && throw(ArgumentError("legacy ground coefficient has no SI declaration"))
+    return rate
 end
 
 NonlinearNetwork.nonlinear_terminal_nodes(device::IonizingGroundBranch) = (device.node, 0)
-NonlinearNetwork.nonlinear_device_formulation(::IonizingGroundBranch) =
-    NonlinearNetwork.PhysicalConstitutiveCurrent
+# Nonlinear systems can receive a checkpoint even when the branch predates
+# activation. Require the active backend to attest its installed restore path.
+_ground_checkpoint_capability(::AbstractAIMORASolverBackend) = nothing
+
+function NonlinearNetwork.nonlinear_device_formulation(device::IonizingGroundBranch)
+    _checked_ground_conductance(device.linear_conductance_s)
+    backend = active_solver_backend()
+    if backend === nothing
+        # The runtime may be visible during installation or after a late failure.
+        isdefined(parentmodule(@__MODULE__), :NonlinearNodal) && throw(ArgumentError(
+            "ionizing ground checkpoint support requires completed solver activation",
+        ))
+    else
+        capability = _ground_checkpoint_capability(backend)
+        capability === SolverCapability(
+            :ionizing_ground_checkpoint, :state_space, :production, v"1.0.0",
+        ) || throw(ArgumentError(
+            "ionizing ground checkpoint support v1.0.0 required from the active solver",
+        ))
+    end
+    return NonlinearNetwork.PhysicalConstitutiveCurrent
+end
+
 NonlinearNetwork.nonlinear_device_provenance(device::IonizingGroundBranch) = device.provenance
 
 function NonlinearNetwork.prepare_nonlinear_device_step!(
@@ -153,18 +234,22 @@ function NonlinearNetwork.prepare_nonlinear_device_step!(
     isfinite(time_s) || throw(ArgumentError("ground trial time must be finite"))
     step_s > 0.0 && isfinite(step_s) || throw(ArgumentError("ground trial step must be positive"))
     _surge_companion_method(companion_method, "ionizing ground")
+    _checked_ground_conductance(device.linear_conductance_s)
     device.trial_step_s = step_s
     return nothing
 end
 
 function _ionizing_ground_trial(device::IonizingGroundBranch, voltage_v::Float64)
+    isfinite(voltage_v) || throw(ArgumentError("nonfinite ground voltage"))
+    base = _checked_ground_conductance(device.linear_conductance_s)
     radius = device.accepted_ionized_radius_m
     field = abs(voltage_v) / max(radius, device.electrode_radius_m)
     step = device.trial_step_s
     if field > device.critical_field_v_per_m
-        raw_radius = radius + step * device.expansion_rate_m_per_v_s *
+        rate = something(device.expansion_rate_m2_per_v_s, device.expansion_rate_m_per_v_s)
+        raw_radius = radius + step * rate *
             (field - device.critical_field_v_per_m)
-        derivative_radius = step * device.expansion_rate_m_per_v_s *
+        derivative_radius = step * rate *
             sign(voltage_v) / max(radius, device.electrode_radius_m)
     else
         raw_radius = radius - step * device.recovery_rate_per_s *
@@ -177,9 +262,11 @@ function _ionizing_ground_trial(device::IonizingGroundBranch, voltage_v::Float64
         device.maximum_ionized_radius_m,
     )
     candidate_radius == raw_radius || (derivative_radius = 0.0)
-    conductance = device.linear_conductance_s *
-        candidate_radius / device.electrode_radius_m
-    conductance_derivative = device.linear_conductance_s *
+    conductance = base * candidate_radius / device.electrode_radius_m
+    isfinite(conductance) && conductance > 0 || throw(ArgumentError(
+        "effective ground conductance must be finite and positive",
+    ))
+    conductance_derivative = base *
         derivative_radius / device.electrode_radius_m
     return candidate_radius, conductance, conductance_derivative
 end
@@ -199,7 +286,7 @@ function NonlinearNetwork.nonlinear_current_jacobian!(
     _, conductance, conductance_derivative = _ionizing_ground_trial(device, voltage)
     current = conductance * voltage
     differential = conductance + conductance_derivative * voltage
-    differential >= 0.0 && isfinite(differential) || throw(ArgumentError(
+    isfinite(current) && differential >= 0.0 && isfinite(differential) || throw(ArgumentError(
         "ionizing ground trial is nonfinite or nonpassive",
     ))
     return _fill_two_terminal_stamp!(
@@ -218,16 +305,25 @@ function NonlinearNetwork.accept_nonlinear_device_state!(
 )
     voltage = terminal_voltage_v[1] - terminal_voltage_v[2]
     current = terminal_current_a[1]
+    all(isfinite, (voltage, current, terminal_current_a[2])) ||
+        throw(ArgumentError("nonfinite ground terminal input"))
     radius, conductance, _ = _ionizing_ground_trial(device, voltage)
     expected = conductance * voltage
+    isfinite(expected) || throw(ArgumentError("nonfinite ground trial current"))
     abs(current - expected) <= 256.0 * eps(Float64) * max(abs(current), abs(expected), 1.0) ||
         throw(ArgumentError("accepted ground current does not match trial"))
     elapsed = time_s - device.accepted_time_s
-    elapsed >= 0.0 || throw(ArgumentError("ground accepted time must be nondecreasing"))
-    device.dissipated_energy_j += 0.5 * elapsed * max(
-        device.accepted_voltage_v * device.accepted_current_a + voltage * current,
-        0.0,
-    )
+    isfinite(elapsed) && elapsed >= 0.0 || throw(ArgumentError(
+        "ground elapsed time must be finite and nonnegative",
+    ))
+    previous = device.accepted_voltage_v * device.accepted_current_a
+    present = voltage * current
+    total = previous + present
+    increment = 0.5 * elapsed * max(total, 0.0)
+    energy = device.dissipated_energy_j + increment
+    all(isfinite, (previous, present, total, increment, energy)) ||
+        throw(ArgumentError("nonfinite ground power or energy"))
+    device.dissipated_energy_j = energy
     device.accepted_ionized_radius_m = radius
     device.accepted_voltage_v = voltage
     device.accepted_current_a = current

@@ -109,13 +109,16 @@ _surge_state(device::MetalOxideArrester) = (
     sparkover_count=device.sparkover_count,
 )
 
-_surge_identity_payload(device::IonizingGroundBranch) = (
+_surge_identity_payload(device::IonizingGroundBranch) = (;
     node=device.node,
-    linear_conductance_s=device.linear_conductance_s,
+    linear_conductance_s=_checked_ground_conductance(device.linear_conductance_s),
     electrode_radius_m=device.electrode_radius_m,
     maximum_ionized_radius_m=device.maximum_ionized_radius_m,
     critical_field_v_per_m=device.critical_field_v_per_m,
-    expansion_rate_m_per_v_s=device.expansion_rate_m_per_v_s,
+    # Preserve the exact legacy key and position in the v1 signature.
+    (isnothing(device.expansion_rate_m2_per_v_s) ?
+        (expansion_rate_m_per_v_s=device.expansion_rate_m_per_v_s,) :
+        (expansion_rate_m2_per_v_s=device.expansion_rate_m2_per_v_s,))...,
     recovery_rate_per_s=device.recovery_rate_per_s,
     provenance=device.provenance,
 )

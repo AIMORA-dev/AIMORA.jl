@@ -270,7 +270,7 @@ end
         electrode_radius_m=0.01,
         maximum_ionized_radius_m=1.0,
         critical_field_v_per_m=1.0e5,
-        expansion_rate_m_per_v_s=1.0e-6,
+        expansion_rate_m2_per_v_s=1.0e-6,
         recovery_rate_per_s=1.0e3,
     )
     AIMORA.NonlinearNetwork.prepare_nonlinear_device_step!(
@@ -630,4 +630,169 @@ end
 
     wrong_arrester = MetalOxideArrester(2, 0, characteristic)
     @test_throws ArgumentError restore_surge_device!(wrong_arrester, arrester_snapshot)
+end
+
+@testset "ionizing ground field coefficient and portable restart" begin
+    network = AIMORA.NonlinearNetwork
+    parameters = (
+        linear_resistance_ohm=20.0, electrode_radius_m=0.01,
+        maximum_ionized_radius_m=1.0, critical_field_v_per_m=1.0e5,
+        recovery_rate_per_s=1.0e3,
+    )
+    branch(; kw...) = IonizingGroundBranch(1; parameters..., kw...)
+    si = branch(expansion_rate_m2_per_v_s=1e-6)
+    legacy = @test_logs (:warn, r"Legacy expansion") branch(expansion_rate_m_per_v_s=1e-6)
+    @test ground_expansion_rate_m2_per_v_s(si) == 1e-6
+    @test isnothing(si.expansion_rate_m_per_v_s)
+    @test_throws ArgumentError ground_expansion_rate_m2_per_v_s(legacy)
+    @test_throws ArgumentError branch()
+    @test_throws ArgumentError branch(expansion_rate_m_per_v_s=1e-6, expansion_rate_m2_per_v_s=1e-6)
+    @test_throws ArgumentError branch(expansion_rate_m2_per_v_s=1e-6, provenance=legacy.provenance)
+    @test_throws ArgumentError branch(expansion_rate_m_per_v_s=1e-6, provenance=si.provenance)
+    for units in ("m**2/(V s)", "square metres per volt second", "electrode area mm²")
+        metadata = surge_physical_parameter_provenance(
+            "historical fixture", units, "unchanged", "unknown", "replay",
+        )
+        historical = @test_logs (:warn, r"Legacy expansion") branch(
+            expansion_rate_m_per_v_s=1e-6, provenance=metadata,
+        )
+        @test historical.provenance == metadata
+        @test_throws ArgumentError ground_expansion_rate_m2_per_v_s(historical)
+        @test_throws ArgumentError branch(expansion_rate_m2_per_v_s=1e-6, provenance=metadata)
+    end
+    @test_throws ArgumentError (legacy.expansion_rate_m2_per_v_s = 1e-6)
+    @test_throws ArgumentError (si.expansion_rate_m_per_v_s = 1e-6)
+    @test_throws ArgumentError (si.expansion_rate_m2_per_v_s = nothing)
+    @test_throws ArgumentError (si.provenance = legacy.provenance)
+    @test_throws ArgumentError (si.expansion_rate_m2_per_v_s = NaN)
+    for invalid in (0.0, -1.0, NaN, Inf)
+        @test_throws ArgumentError branch(expansion_rate_m2_per_v_s=invalid)
+    end
+    function step!(g, voltage)
+        v = [voltage, 0.0]
+        i, j = zeros(2), zeros(2, 2)
+        t = g.accepted_time_s
+        network.prepare_nonlinear_device_step!(g, t, 1e-6, :backward_euler)
+        network.nonlinear_current_jacobian!(i, j, g, v, t + 1e-6)
+        network.accept_nonlinear_device_state!(g, v, i, t + 1e-6)
+        return (i, j, snapshot_surge_device(g))
+    end
+    @testset "Finite positive ground conductance" begin
+        for key in (:expansion_rate_m2_per_v_s, :expansion_rate_m_per_v_s)
+            make = r -> branch(; linear_resistance_ohm=r, key => 1e-6)
+            @test_throws ArgumentError make(nextfloat(0.0))
+            weak = make(floatmax(Float64))
+            @test weak.linear_conductance_s == inv(floatmax(Float64)) > 0
+            @test step!(weak, 500.0)[1][1] > 0
+            weak.linear_conductance_s = nextfloat(0.0)
+            @test_throws ArgumentError step!(weak, 500.0)
+            @test weak.accepted_time_s == 1e-6
+        end
+        for device in (si, legacy), invalid in (-0.05, 0.0, -0.0, NaN, Inf, -Inf)
+            saved = snapshot_surge_device(device)
+            @test_throws ArgumentError (device.linear_conductance_s = invalid)
+            @test snapshot_surge_device(device) == saved
+            # Imported state can bypass the setter. No trial or restore may
+            # silently turn this branch into an open or active circuit.
+            bad = deepcopy(device)
+            setfield!(bad, :linear_conductance_s, invalid)
+            @test_throws ArgumentError network.nonlinear_device_formulation(bad)
+            @test_throws ArgumentError network.prepare_nonlinear_device_step!(
+                bad, 0.0, 1e-6, :trapezoidal,
+            )
+            @test bad.trial_step_s == 0
+            @test_throws ArgumentError snapshot_surge_device(bad)
+            @test_throws ArgumentError restore_surge_device!(bad, saved)
+            @test_throws ArgumentError network.nonlinear_current_jacobian!(
+                zeros(2), zeros(2, 2), bad, [500.0, 0.0], 1e-6,
+            )
+            @test_throws ArgumentError network.accept_nonlinear_device_state!(
+                bad, [500.0, 0.0], [500.0 * invalid, -500.0 * invalid], 1e-6,
+            )
+            @test bad.accepted_time_s == bad.dissipated_energy_j == 0
+        end
+    end
+    @testset "Ground current and work refusal is atomic" begin
+        for g in (si, legacy), sign in (-1.0, 1.0)
+            for args in ((500., Inf, -Inf, 1e-6), (500., -Inf, Inf, 1e-6),
+                         (500., 25., NaN, 1e-6), (Inf, 25., -25., 1e-6),
+                         (floatmax(Float64), 25., -25., 1e-6),
+                         (1e160, 5e160, -5e160, 1e-6),
+                         (500., 25., -25., Inf), (500., 25., -25., floatmax(Float64)))
+                v, i, back, t = args
+                bad = deepcopy(g)
+                network.prepare_nonlinear_device_step!(bad, 0., 1e-6, :backward_euler)
+                saved = snapshot_surge_device(bad)
+                @test_throws ArgumentError network.accept_nonlinear_device_state!(
+                    bad, [sign*v, 0.], [sign*i, sign*back], t,
+                )
+                @test snapshot_surge_device(bad) == saved
+                @test step!(bad, sign*500.) == step!(deepcopy(g), sign*500.)
+            end
+            for v in (floatmax(Float64), Inf, NaN)
+                i, j = zeros(2), zeros(2, 2)
+                @test_throws ArgumentError network.nonlinear_current_jacobian!(
+                    i, j, g, [sign*v, 0.], 0.,
+                )
+                @test all(iszero, i) && all(iszero, j)
+            end
+            for (prev_v, prev_i, energy, v, t) in (
+                (1e160, -1e160, 0., 500., 1e-6),
+                (1e154, 1e154, 0., 5e153, 1e-6),
+                (0., 0., floatmax(Float64), 5e153, 1e-6),
+            )
+                bad = deepcopy(g)
+                network.prepare_nonlinear_device_step!(bad, 0., t, :backward_euler)
+                bad.accepted_voltage_v = prev_v
+                bad.accepted_current_a = prev_i
+                bad.dissipated_energy_j = energy
+                saved = snapshot_surge_device(bad)
+                i = v == 500. ? 25. : 5v
+                @test_throws ArgumentError network.accept_nonlinear_device_state!(
+                    bad, [sign*v, 0.], [sign*i, -sign*i], t,
+                )
+                @test snapshot_surge_device(bad) == saved
+                if energy == floatmax(Float64)
+                    @test isfinite(0.5 * t * (v * i))
+                    control = deepcopy(g)
+                    control.dissipated_energy_j = energy
+                    @test step!(bad, sign * 500.0) == step!(control, sign * 500.0)
+                end
+            end
+        end
+    end
+    first_si = step!(si, 1e4)
+    first_old = step!(legacy, 1e4)
+    @test first_si[1:2] == first_old[1:2]
+    @test first_si[3].state == first_old[3].state
+    @test first_si[3].identity_signature != first_old[3].identity_signature
+    for (device, foreign) in ((si, first_old[3]), (legacy, first_si[3]),
+                              (branch(expansion_rate_m2_per_v_s=2e-6), first_si[3]))
+        before = snapshot_surge_device(device)
+        @test_throws ArgumentError restore_surge_device!(device, foreign)
+        @test snapshot_surge_device(device) == before
+    end
+    for device in (si, legacy)
+        saved = snapshot_surge_device(device)
+        next_step = step!(device, -1.2e4)
+        restore_surge_device!(device, saved)
+        @test step!(device, -1.2e4) == next_step
+        radius = ionized_radius_m(device)
+        step!(device, 0.0)
+        @test ionized_radius_m(device) ≈ radius - 1e-3 * (radius - 0.01)
+    end
+    for voltage in (-1e4, 1e4)
+        g = branch(expansion_rate_m2_per_v_s=1e-6, electrode_radius_m=0.02)
+        i, j, _ = step!(g, voltage)
+        @test ionized_radius_m(g) ≈ 0.0200004
+        @test i[1] ≈ voltage * 0.05 * 0.0200004 / 0.02
+        @test j[1, 1] ≈ 0.05 * (0.0200004 + 0.0000005) / 0.02
+        @test i[1] == -i[2]
+    end
+    capped = branch(expansion_rate_m2_per_v_s=1.0, maximum_ionized_radius_m=0.02)
+    step!(capped, 1000.0)
+    @test ionized_radius_m(capped) == 0.01
+    _, tangent, _ = step!(capped, 1e4)
+    @test ionized_radius_m(capped) == 0.02
+    @test tangent[1, 1] ≈ 0.1
 end
