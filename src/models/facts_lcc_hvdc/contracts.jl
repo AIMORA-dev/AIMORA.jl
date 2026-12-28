@@ -309,6 +309,7 @@ struct FACTSLCCPeriodicInitializationPolicy
     first_step_scaled_discontinuity_tolerance::Float64
     thermal_anderson_acceleration::Bool
     slow_state_anderson_acceleration::Bool
+    subtick_pwm_resolution::Bool
 
     function FACTSLCCPeriodicInitializationPolicy(;
         maximum_iterations::Integer=24,
@@ -317,6 +318,7 @@ struct FACTSLCCPeriodicInitializationPolicy
         first_step_scaled_discontinuity_tolerance::Real=2.0e-8,
         thermal_anderson_acceleration::Bool=true,
         slow_state_anderson_acceleration::Bool=true,
+        subtick_pwm_resolution::Bool=true,
     )
         iterations = Int(maximum_iterations)
         iterations >= 3 || throw(ArgumentError(
@@ -336,6 +338,7 @@ struct FACTSLCCPeriodicInitializationPolicy
             tolerances...,
             thermal_anderson_acceleration,
             slow_state_anderson_acceleration,
+            subtick_pwm_resolution,
         )
     end
 end

@@ -409,4 +409,40 @@ if AIMORA.solver_available()
             @test !any(trace.commutation_failure)
         end
     end
+
+    @testset "general model initialization and checkpoint restart on LCC-HVDC" begin
+        systems = AIMORA.FACTSLCCSystems
+        lcc_study = _lcc_hvdc_test_study(
+            6,
+            systems.MetallicReturnMonopole;
+            fixed_step_s=10.0e-6,
+            stop_time_s=20.0e-3,
+        )
+        @test AIMORA.periodic_initialization_supported(lcc_study)
+        @test AIMORA.select_initialization_strategy(lcc_study).selected_strategy ===
+            AIMORA.PeriodicInitialization
+        lcc_roles = AIMORA.discover_model_state_roles(lcc_study)
+        @test :lcc_firing_and_pi_integrals in lcc_roles.inventory.differential
+        lcc_pol = AIMORA.ModelInitializationPolicy(
+            strategy=:automatic,
+            maximum_iterations=16,
+            relative_state_tolerance=2.0e-2,
+            first_step_scaled_discontinuity_tolerance=2.0e-2,
+        )
+        lcc_init = AIMORA.initialize_model(lcc_study, lcc_pol)
+        @test lcc_init.report !== nothing && lcc_init.report.status === :converged
+
+        lcc_full = deepcopy(lcc_init.prepared)
+        lcc_half = deepcopy(lcc_init.prepared)
+        AIMORA.advance_facts_lcc_system!(lcc_half, 100)
+        lcc_restarted = mktempdir() do dir
+            p = joinpath(dir, "lcc_periodic_half.bin")
+            serialize(p, lcc_half)
+            AIMORA.execute_facts_lcc_system!(deserialize(p))
+        end
+        lcc_unint = AIMORA.execute_facts_lcc_system!(lcc_full)
+        @test lcc_unint.result.initialization !== nothing
+        @test lcc_restarted.result.state.deterministic_signature_sha256 ==
+            lcc_unint.result.state.deterministic_signature_sha256
+    end
 end

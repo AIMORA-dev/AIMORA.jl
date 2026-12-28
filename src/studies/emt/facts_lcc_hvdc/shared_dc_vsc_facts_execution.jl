@@ -28,6 +28,8 @@ mutable struct SharedDCVSCFACTSUnitRuntime{P,R,C,M,H,N,T,L,V,D,K,X,B}
     next_boundary_index::Int
     dispatch_count::Int
     measurement_count::Int
+    subtick_pwm_enabled::Bool
+    subtick_pwm_fall_time_s::Vector{Float64}
 end
 
 mutable struct SharedDCVSCFACTSRuntime{S,N,U,F,G,B,Q,E}
@@ -109,6 +111,10 @@ mutable struct SharedDCVSCFACTSIntegrator{R,S,T,C,P}
     completed::Bool
     failed::Bool
     last_failure::Union{Nothing,String}
+    initialization_report::Union{
+        Nothing,
+        FACTSLCCSystems.FACTSLCCInitializationReport,
+    }
 end
 
 function SharedDCVSCFACTSRecorder(unit_count, line_count, sample_count)
@@ -548,7 +554,7 @@ _shared_dc_vsc_facts_unit_line_indices(
     ::FACTSLCCSystems.SwitchingDetailedIPFCStudy,
 ) = (1, 2)
 
-function _seed_shared_dc_vsc_facts(study)
+function _seed_shared_dc_vsc_facts(study; subtick_pwm_enabled::Bool=false)
     unit_definitions = study.units
     unit_count = length(unit_definitions)
     unit_count == 2 || throw(ArgumentError(
@@ -815,6 +821,8 @@ function _seed_shared_dc_vsc_facts(study)
             1,
             0,
             0,
+            subtick_pwm_enabled,
+            fill(Inf, length(legs)),
         )
     end
     return SharedDCVSCFACTSRuntime(
@@ -854,6 +862,7 @@ function _apply_shared_dc_vsc_facts_boundaries!(unit, time_s)
         ))
         if name === :commanded_block
             changed |= _extended_vsc_block!(unit, time_s, name)
+            fill!(unit.subtick_pwm_fall_time_s, Inf)
         elseif name === :commanded_restart
             changed |= _extended_vsc_restart!(unit, time_s, name)
         else
@@ -964,8 +973,150 @@ function _record_shared_dc_vsc_facts_sample!(recorder, runtime, index, residual_
     return recorder
 end
 
-function prepare_switching_detailed_shared_dc_vsc_facts(study)
-    runtime = _seed_shared_dc_vsc_facts(study)
+function _vsc_unit_fire_due_subtick_pwm_edges!(
+    unit,
+    scheduler,
+    unit_pwm_tasks,
+    current_time::Float64,
+    tolerance::Float64,
+)
+    merge_tol = max(tolerance, _STATCOM_SUBTICK_MERGE_TOLERANCE_S)
+    fired = false
+    for leg in eachindex(unit.subtick_pwm_fall_time_s)
+        t_fall = unit.subtick_pwm_fall_time_s[leg]
+        isfinite(t_fall) || continue
+        if t_fall <= current_time + merge_tol
+            t_fall < current_time - merge_tol && throw(ArgumentError(
+                "VSC unit $(unit.identity) sub-tick PWM falling edge on leg $leg was missed before $current_time s",
+            ))
+            unit.subtick_pwm_fall_time_s[leg] = Inf
+            fired |= _statcom_write_subtick_pwm_edge!(
+                unit_pwm_tasks[leg],
+                unit,
+                current_time,
+                scheduler,
+                false,
+            )
+        end
+    end
+    return fired
+end
+
+function _vsc_unit_schedule_subtick_pwm_carriers!(
+    unit,
+    scheduler,
+    unit_pwm_tasks,
+    current_time::Float64,
+    prev_cycles,
+)
+    tick_s = scheduler.tick_s
+    origin_s = scheduler.origin_s
+    merge_tol = _STATCOM_SUBTICK_MERGE_TOLERANCE_S
+    any_scheduled = false
+    for leg in eachindex(unit_pwm_tasks)
+        task = unit_pwm_tasks[leg]
+        task.cycle_count > prev_cycles[leg] || continue
+        d_req = task.last_requested_duty
+        task.last_quantized_duty = d_req
+        task.next_edge_tick = typemax(Int)
+        if unit.bridge_topology.blocked
+            unit.subtick_pwm_fall_time_s[leg] = Inf
+            continue
+        end
+        any_scheduled = true
+        carrier_period_s = task.carrier_period_ticks * tick_s
+        if d_req <= 0.0
+            _statcom_write_subtick_pwm_edge!(task, unit, current_time, scheduler, false)
+            unit.subtick_pwm_fall_time_s[leg] = Inf
+        elseif d_req >= 1.0
+            _statcom_write_subtick_pwm_edge!(task, unit, current_time, scheduler, true)
+            unit.subtick_pwm_fall_time_s[leg] = Inf
+        else
+            _statcom_write_subtick_pwm_edge!(task, unit, current_time, scheduler, true)
+            raw_fall_s = current_time + d_req * carrier_period_s
+            nearest_grid_s = origin_s + round(Int, (raw_fall_s - origin_s) / tick_s) * tick_s
+            snapped_fall_s = abs(raw_fall_s - nearest_grid_s) <= merge_tol ? nearest_grid_s : raw_fall_s
+            if snapped_fall_s <= current_time + merge_tol
+                _statcom_write_subtick_pwm_edge!(task, unit, current_time, scheduler, false)
+                unit.subtick_pwm_fall_time_s[leg] = Inf
+            elseif snapped_fall_s >= current_time + carrier_period_s - merge_tol
+                unit.subtick_pwm_fall_time_s[leg] = Inf
+            else
+                unit.subtick_pwm_fall_time_s[leg] = snapped_fall_s
+            end
+        end
+    end
+    return any_scheduled
+end
+
+function _merge_multi_unit_subtick_pwm_edges!(units, merge_tol::Float64)
+    refs = Tuple{Int,Int}[]
+    for (ui, u) in enumerate(units)
+        u.subtick_pwm_enabled || continue
+        for li in eachindex(u.subtick_pwm_fall_time_s)
+            isfinite(u.subtick_pwm_fall_time_s[li]) && push!(refs, (ui, li))
+        end
+    end
+    n_refs = length(refs)
+    for a in 1:n_refs, b in (a + 1):n_refs
+        ui, li = refs[a]
+        uj, lj = refs[b]
+        ti = units[ui].subtick_pwm_fall_time_s[li]
+        tj = units[uj].subtick_pwm_fall_time_s[lj]
+        (isfinite(ti) && isfinite(tj)) || continue
+        dt_i = units[ui].parameters.commutation_dead_time_s
+        dt_j = units[uj].parameters.commutation_dead_time_s
+        if abs(ti - tj) <= merge_tol
+            units[uj].subtick_pwm_fall_time_s[lj] = ti
+        elseif abs((ti + dt_i) - tj) <= merge_tol
+            units[uj].subtick_pwm_fall_time_s[lj] = ti + dt_i
+        elseif abs((tj + dt_j) - ti) <= merge_tol
+            units[ui].subtick_pwm_fall_time_s[li] = tj + dt_j
+        end
+    end
+    return nothing
+end
+
+function _vsc_unit_next_subtick_event_time(
+    unit,
+    current_time::Float64,
+    endpoint_time_s::Float64,
+    tolerance::Float64,
+)
+    unit.subtick_pwm_enabled || return Inf
+    merge_tol = max(tolerance, _STATCOM_SUBTICK_MERGE_TOLERANCE_S)
+    next_time = Inf
+    for t_fall in unit.subtick_pwm_fall_time_s
+        if isfinite(t_fall) && t_fall > current_time + merge_tol && t_fall <= endpoint_time_s + merge_tol
+            snapped = abs(t_fall - endpoint_time_s) <= merge_tol ? endpoint_time_s : min(t_fall, endpoint_time_s)
+            next_time = min(next_time, snapped)
+        end
+    end
+    for valve in unit.controlled_valves
+        driver = valve.gate_driver
+        driver === nothing && continue
+        driver.pending_state === nothing && continue
+        t_pend = driver.pending_transition_time_s
+        if isfinite(t_pend) && t_pend > current_time + merge_tol && t_pend <= endpoint_time_s + merge_tol
+            snapped = abs(t_pend - endpoint_time_s) <= merge_tol ? endpoint_time_s : min(t_pend, endpoint_time_s)
+            next_time = min(next_time, snapped)
+        end
+    end
+    return next_time
+end
+
+function prepare_switching_detailed_shared_dc_vsc_facts(
+    study;
+    subtick_pwm_enabled::Bool=false,
+)
+    runtime = _seed_shared_dc_vsc_facts(study; subtick_pwm_enabled)
+    if subtick_pwm_enabled &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :prepare_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     scheduler_records = map(runtime.units) do unit
         _extended_vsc_scheduler(unit)
     end
@@ -989,20 +1140,28 @@ function prepare_switching_detailed_shared_dc_vsc_facts(study)
         false,
         false,
         nothing,
+        nothing,
     )
-    task_states = Tuple(map(schedulers) do scheduler
-        sampled_task_checkpoint.(scheduler.tasks)
-    end)
-    occurrence_counts = length.(getfield.(schedulers, :occurrences))
+    task_states, occurrence_counts, saved_falls = _shared_dc_vsc_facts_task_states(integrator)
     begin_timestep_transaction!(integrator.transaction)
     try
-        for (unit, scheduler) in zip(runtime.units, schedulers)
+        any_sched = false
+        for (unit, scheduler, unit_pwm) in zip(runtime.units, schedulers, pwm_tasks)
+            prev_cycles = ntuple(leg -> unit_pwm[leg].cycle_count, length(unit_pwm))
             run_due_sampled_tasks!(scheduler, unit, study.start_time_s)
+            if unit.subtick_pwm_enabled
+                any_sched |= _vsc_unit_schedule_subtick_pwm_carriers!(
+                    unit, scheduler, unit_pwm, Float64(study.start_time_s), prev_cycles,
+                )
+            end
             Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
                 unit.bridge_topology,
                 study.start_time_s,
             )
         end
+        any_sched && _merge_multi_unit_subtick_pwm_edges!(
+            runtime.units, _STATCOM_SUBTICK_MERGE_TOLERANCE_S,
+        )
         linear = _shared_dc_vsc_facts_linear_system(runtime)
         for unit in runtime.units
             for phase in 1:3
@@ -1032,11 +1191,12 @@ function prepare_switching_detailed_shared_dc_vsc_facts(study)
     catch
         timestep_transaction_active(integrator.transaction) &&
             restore_timestep_transaction!(integrator.transaction)
-        for (scheduler, states, count) in
-            zip(schedulers, task_states, occurrence_counts)
-            foreach(restore_sampled_task_checkpoint!, scheduler.tasks, states)
-            resize!(scheduler.occurrences, count)
-        end
+        _restore_shared_dc_vsc_facts_task_states!(
+            integrator,
+            task_states,
+            occurrence_counts,
+            saved_falls,
+        )
         rethrow()
     end
     _record_shared_dc_vsc_facts_sample!(integrator.recorder, runtime, 1, 0.0)
@@ -1047,6 +1207,8 @@ function _shared_dc_vsc_facts_network_window!(integrator, start_time_s, endpoint
     runtime = integrator.runtime
     current_time = start_time_s
     tolerance = runtime.units[1].parameters.scheduler_tick_s * 1.0e-9
+    configured_step = runtime.study.specification.timing.fixed_step_s
+    any_subtick = any(u -> u.subtick_pwm_enabled, runtime.units)
     step_energy_residual_j = 0.0
     while current_time < endpoint_time_s - tolerance
         previous_stored_energy = _shared_dc_vsc_facts_stored_energy(runtime)
@@ -1062,7 +1224,8 @@ function _shared_dc_vsc_facts_network_window!(integrator, start_time_s, endpoint
         topology_changed = runtime.post_event_damping_pending
         conduction_changed_units = Bool[]
         accepted_v = nonlinear_linear_system(runtime.network).v
-        for (unit, scheduler) in zip(runtime.units, integrator.schedulers)
+        any_sched = false
+        for (unit, scheduler, unit_pwm) in zip(runtime.units, integrator.schedulers, integrator.pwm_tasks)
             unit_devices = _shared_dc_vsc_facts_unit_devices(unit)
             pre_counts = ntuple(i -> unit_devices[i].topology_transition_count, length(unit_devices))
             pre_voltages = ntuple(
@@ -1073,7 +1236,26 @@ function _shared_dc_vsc_facts_network_window!(integrator, start_time_s, endpoint
                 unit,
                 current_time,
             )
-            run_due_sampled_tasks!(scheduler, unit, current_time)
+            if unit.subtick_pwm_enabled
+                _vsc_unit_fire_due_subtick_pwm_edges!(
+                    unit, scheduler, unit_pwm, Float64(current_time), tolerance,
+                )
+                prev_cycles = ntuple(leg -> unit_pwm[leg].cycle_count, length(unit_pwm))
+                run_due_sampled_tasks!(scheduler, unit, current_time)
+                any_sched |= _vsc_unit_schedule_subtick_pwm_carriers!(
+                    unit, scheduler, unit_pwm, Float64(current_time), prev_cycles,
+                )
+                for valve in unit.controlled_valves
+                    driver = valve.gate_driver
+                    if driver !== nothing && driver.pending_state !== nothing &&
+                       isfinite(driver.pending_transition_time_s) &&
+                       abs(driver.pending_transition_time_s - current_time) <= _STATCOM_SUBTICK_MERGE_TOLERANCE_S
+                        driver.pending_transition_time_s = Float64(current_time)
+                    end
+                end
+            else
+                run_due_sampled_tasks!(scheduler, unit, current_time)
+            end
             previous_applied = BitVector(
                 valve.gate_driver.applied_on for valve in unit.controlled_valves
             )
@@ -1104,6 +1286,9 @@ function _shared_dc_vsc_facts_network_window!(integrator, start_time_s, endpoint
             topology_changed |=
                 sampled_task_scheduler_last_run_invalidated_power(scheduler)
         end
+        any_sched && _merge_multi_unit_subtick_pwm_edges!(
+            runtime.units, _STATCOM_SUBTICK_MERGE_TOLERANCE_S,
+        )
         task_time = minimum(map(integrator.schedulers) do scheduler
             next_sampled_task_time(
                 scheduler,
@@ -1115,13 +1300,25 @@ function _shared_dc_vsc_facts_network_window!(integrator, start_time_s, endpoint
         boundary_time = minimum(map(runtime.units) do unit
             _next_shared_dc_vsc_facts_boundary(unit, current_time, endpoint_time_s)
         end)
-        segment_endpoint = min(endpoint_time_s, task_time, boundary_time)
+        subtick_time = minimum(map(runtime.units) do unit
+            _vsc_unit_next_subtick_event_time(
+                unit, Float64(current_time), Float64(endpoint_time_s), tolerance,
+            )
+        end)
+        segment_endpoint = min(endpoint_time_s, task_time, boundary_time, subtick_time)
         segment_step = _vsc_series_segment_duration(
             runtime, current_time, segment_endpoint, start_time_s, endpoint_time_s, tolerance,
+        )
+        representation_tolerance = 64eps(Float64) * max(
+            abs(segment_endpoint),
+            abs(current_time),
+            1.0,
         )
         segment_step > tolerance || throw(ArgumentError(
             "shared-DC VSC FACTS scheduler produced a nonadvancing interval",
         ))
+        subtick_split = any_subtick &&
+            segment_step < configured_step - representation_tolerance
         accepted_voltage = nonlinear_linear_system(runtime.network).v
         for (unit, changed) in zip(runtime.units, conduction_changed_units)
             changed && Branches.refresh_accepted_dependents!(
@@ -1134,37 +1331,58 @@ function _shared_dc_vsc_facts_network_window!(integrator, start_time_s, endpoint
             unit -> _extended_vsc_source_boundary_at(unit, segment_endpoint),
             runtime.units,
         )
-        topology_changed |= endpoint_source_changed
+        topology_changed |= endpoint_source_changed ||
+            (any_subtick && runtime.post_event_damping_pending)
         accounting = SharedDCVSCFACTSBalanceAccounting(runtime)
-        result = advance_nonlinear_step!(
-            runtime.network,
-            segment_endpoint,
-            segment_step;
-            require_event_root_value=true,
-            directed_conduction_events=true,
-            discontinuity_treatment=topology_changed ?
-                :two_backward_euler_half_steps : :none,
-            discontinuity_reason=topology_changed ? :topology_change : :none,
-            declared_endpoint_jump=endpoint_source_changed,
-            accepted_substep_observer=(system, time_s, substep_s,
-                companion_method, substep_index) ->
-                _observe_shared_dc_vsc_facts_substep!(
-                    accounting,
-                    runtime,
-                    system,
-                    time_s,
-                    substep_s,
-                    companion_method,
-                    substep_index,
-                ),
-            accepted_event_observer=(_system, time_s, _events) ->
-                _rebase_shared_dc_vsc_facts_balance_accounting!(
-                    accounting,
-                    runtime,
-                    time_s,
-                ),
-            defer_endpoint_gate_events=true,
-        )
+        substep_obs = (system, time_s, substep_s,
+            companion_method, substep_index) ->
+            _observe_shared_dc_vsc_facts_substep!(
+                accounting,
+                runtime,
+                system,
+                time_s,
+                substep_s,
+                companion_method,
+                substep_index,
+            )
+        event_obs = (_system, time_s, _events) ->
+            _rebase_shared_dc_vsc_facts_balance_accounting!(
+                accounting,
+                runtime,
+                time_s,
+            )
+        result = if subtick_split
+            advance_nonlinear_step!(
+                runtime.network,
+                segment_endpoint,
+                segment_step;
+                require_event_root_value=true,
+                directed_conduction_events=true,
+                discontinuity_treatment=topology_changed ?
+                    :two_backward_euler_half_steps : :none,
+                discontinuity_reason=topology_changed ? :topology_change : :none,
+                declared_endpoint_jump=endpoint_source_changed,
+                event_localized_trapezoidal=true,
+                accepted_substep_observer=substep_obs,
+                accepted_event_observer=event_obs,
+                defer_endpoint_gate_events=true,
+            )
+        else
+            advance_nonlinear_step!(
+                runtime.network,
+                segment_endpoint,
+                segment_step;
+                require_event_root_value=true,
+                directed_conduction_events=true,
+                discontinuity_treatment=topology_changed ?
+                    :two_backward_euler_half_steps : :none,
+                discontinuity_reason=topology_changed ? :topology_change : :none,
+                declared_endpoint_jump=endpoint_source_changed,
+                accepted_substep_observer=substep_obs,
+                accepted_event_observer=event_obs,
+                defer_endpoint_gate_events=true,
+            )
+        end
         result.accepted || throw(something(result.failure))
         runtime.post_event_damping_pending =
             result.diagnostics.discontinuity_reason === :localized_event ||
@@ -1227,13 +1445,17 @@ function _shared_dc_vsc_facts_task_states(integrator)
         sampled_task_checkpoint.(scheduler.tasks)
     end)
     counts = length.(getfield.(integrator.schedulers, :occurrences))
-    return states, counts
+    falls = Tuple(copy(u.subtick_pwm_fall_time_s) for u in integrator.runtime.units)
+    return states, counts, falls
 end
 
-function _restore_shared_dc_vsc_facts_task_states!(integrator, states, counts)
-    for (scheduler, unit_states, count) in zip(integrator.schedulers, states, counts)
+function _restore_shared_dc_vsc_facts_task_states!(integrator, states, counts, falls)
+    for (scheduler, unit_states, count, unit, ft) in zip(
+        integrator.schedulers, states, counts, integrator.runtime.units, falls,
+    )
         foreach(restore_sampled_task_checkpoint!, scheduler.tasks, unit_states)
         resize!(scheduler.occurrences, count)
+        copyto!(unit.subtick_pwm_fall_time_s, ft)
     end
     return integrator
 end
@@ -1253,7 +1475,7 @@ function _advance_switching_detailed_shared_dc_vsc_facts!(integrator)
         return false
     end
     endpoint = study.start_time_s + next_step * step
-    task_states, occurrence_counts = _shared_dc_vsc_facts_task_states(integrator)
+    task_states, occurrence_counts, saved_falls = _shared_dc_vsc_facts_task_states(integrator)
     recorder_index = integrator.recorder.write_index
     begin_timestep_transaction!(integrator.transaction)
     try
@@ -1279,6 +1501,7 @@ function _advance_switching_detailed_shared_dc_vsc_facts!(integrator)
             integrator,
             task_states,
             occurrence_counts,
+            saved_falls,
         )
         integrator.recorder.write_index = recorder_index
         integrator.failed = true
@@ -1299,6 +1522,13 @@ function advance_switching_detailed_shared_dc_vsc_facts!(
     count <= final_step - integrator.accepted_step_index || throw(ArgumentError(
         "shared-DC VSC FACTS advancement exceeds its configured horizon",
     ))
+    if count > 0 && any(u -> u.subtick_pwm_enabled, integrator.runtime.units) &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(integrator.runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :advance_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     for _ in 1:count
         _advance_switching_detailed_shared_dc_vsc_facts!(integrator) ||
             throw(ArgumentError(
@@ -1433,6 +1663,7 @@ function _switching_detailed_shared_dc_vsc_facts_result(integrator)
         state;
         accepted=integrator.completed && !integrator.failed,
         status=integrator.completed && !integrator.failed ? :ok : :incomplete,
+        initialization=integrator.initialization_report,
         events=runtime.events,
         maximum_kcl_residual_a=maximum(recorder.kcl_residual_a),
         relative_charge_residual=runtime.maximum_relative_charge_residual,
@@ -1474,6 +1705,13 @@ end
 function execute_switching_detailed_shared_dc_vsc_facts!(
     integrator::SharedDCVSCFACTSIntegrator,
 )
+    if !integrator.completed && any(u -> u.subtick_pwm_enabled, integrator.runtime.units) &&
+       !_nonlinear_step_supports_event_localized_trapezoidal(integrator.runtime.network)
+        return _event_localized_trapezoidal_unavailable(
+            :execute_facts_lcc_system,
+            :facts_lcc_hvdc_systems,
+        )
+    end
     while _advance_switching_detailed_shared_dc_vsc_facts!(integrator)
     end
     return _switching_detailed_shared_dc_vsc_facts_result(integrator)

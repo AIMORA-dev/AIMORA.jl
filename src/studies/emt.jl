@@ -7,6 +7,8 @@ using ..PortableSnapshots
 using ..Sources: AnalyticSourceSignal
 import ..CoupledLineRuntime: _coupled_line_runtime_clock, _coupled_line_substep_clock_valid
 import ..Lines
+import ..GeneralCircuits
+import ..NonlinearNetwork
 
 include(joinpath(@__DIR__, "emt", "source_signal_program.jl"))
 include(joinpath(@__DIR__, "emt", "types_and_horizons.jl"))
@@ -83,10 +85,12 @@ include(joinpath(@__DIR__, "emt", "portable_hybrid_snapshot.jl"))
 include(joinpath(@__DIR__, "emt", "restart_execution.jl"))
 include(joinpath(@__DIR__, "emt", "deck_timestep_orchestration.jl"))
 include(joinpath(@__DIR__, "emt", "case_sequence_execution.jl"))
+include(joinpath(@__DIR__, "emt", "general_circuit_execution.jl"))
 include(joinpath(@__DIR__, "emt", "consistent_initialization", "frequency_and_residuals.jl"))
 include(joinpath(@__DIR__, "emt", "consistent_initialization", "state_digest.jl"))
 include(joinpath(@__DIR__, "emt", "consistent_initialization", "machine_initialization.jl"))
 include(joinpath(@__DIR__, "emt", "consistent_initialization", "converter_and_api.jl"))
+include(joinpath(@__DIR__, "emt", "consistent_initialization", "general_framework.jl"))
 include(joinpath(@__DIR__, "emt", "snapshot_results_and_json.jl"))
 include(joinpath(@__DIR__, "emt", "result_serialization.jl"))
 include(joinpath(@__DIR__, "emt", "simulation_adapters.jl"))
