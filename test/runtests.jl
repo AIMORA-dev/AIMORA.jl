@@ -23,6 +23,7 @@ include("converter_systems.jl")
 include("facts_lcc_thyristor_systems.jl")
 include("facts_lcc_vsc_systems.jl")
 include("facts_lcc_hvdc_systems.jl")
+include("companion_boundary_and_models.jl")
 
 @testset "public package isolation" begin
     for module_name in (
@@ -860,7 +861,8 @@ else
         @test AIMORA.solver_status().mode == :open_core
         @test AIMORA.solver_status().backend === nothing
         @test !isdefined(AIMORA, :Nodal)
-        @test !isdefined(AIMORA, :Nonlinear)
+        @test !isdefined(AIMORA, :NonlinearNodal)
+        @test !isdefined(AIMORA, :EMTStudy)
         @test_throws ErrorException AIMORA.require_solver()
     end
 end
