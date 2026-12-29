@@ -302,27 +302,51 @@ function _canonical_options_pairs(extra_options)
     return Tuple(pairs_vec)
 end
 
+const _VALID_INITIALIZATION_SUCCESS_STATUSES = (:converged, :prepared)
+
+function _initialization_report_valid(rep)::Bool
+    rep === nothing && return false
+    rep isa SolverUnavailableResult && return false
+    has_conv = hasproperty(rep, :converged)
+    has_stat = hasproperty(rep, :status)
+    if has_conv
+        rep.converged === true || return false
+    end
+    if has_stat
+        rep.status in _VALID_INITIALIZATION_SUCCESS_STATUSES || return false
+    end
+    return has_conv || has_stat
+end
+
 function _initialization_result_converged(result)::Bool
     result === nothing && return false
+    result isa SolverUnavailableResult && return false
     if result isa InitializedModelResult
         result.prepared === nothing && return false
+        result.prepared isa SolverUnavailableResult && return false
         rep = result.report
         rep === nothing && return false
-        if hasproperty(rep, :converged)
-            return rep.converged === true
-        elseif hasproperty(rep, :status)
-            return rep.status === :converged
+        if hasproperty(rep, :converged) || hasproperty(rep, :status)
+            return _initialization_report_valid(rep)
         end
         return result.selection.selected_strategy === SteadyStateInitialization
     end
-    if hasproperty(result, :converged)
-        return result.converged === true
-    elseif hasproperty(result, :status)
-        return result.status === :converged
-    elseif hasproperty(result, :report) && result.report !== nothing
-        return _initialization_result_converged(result.report)
+    hasproperty(result, :prepared) || return false
+    prep = result.prepared
+    (prep === nothing || prep isa SolverUnavailableResult) && return false
+    has_conv = hasproperty(result, :converged)
+    has_stat = hasproperty(result, :status)
+    has_rep = hasproperty(result, :report) && result.report !== nothing
+    if has_conv
+        result.converged === true || return false
     end
-    return true
+    if has_stat
+        result.status in _VALID_INITIALIZATION_SUCCESS_STATUSES || return false
+    end
+    if has_rep
+        _initialization_report_valid(result.report) || return false
+    end
+    return has_conv || has_stat || has_rep
 end
 
 function _clone_evidence_record(record::InitializationEvidenceRecord)::InitializationEvidenceRecord
@@ -474,6 +498,19 @@ function lookup_initialization_evidence(
         )
     end
     stored = cache.entries[slot]
+    if !_initialization_result_converged(stored.result)
+        delete!(cache.entries, slot)
+        filter!(!=(slot), cache.insertion_order)
+        cache.invalidation_count += 1
+        cache.miss_count += 1
+        return (
+            hit=false,
+            invalidated=true,
+            mismatched_components=Symbol[:result_validity],
+            fingerprint=current_fp,
+            record=nothing,
+        )
+    end
     compat = initialization_evidence_compatible(stored.fingerprint, current_fp)
     if compat.compatible
         cache.hit_count += 1
@@ -514,9 +551,9 @@ function record_initialization_evidence!(
     clean_seed::Bool=true,
     recorded_at_utc::AbstractString="",
 )::InitializationEvidenceRecord
-    if result isa InitializedModelResult && !_initialization_result_converged(result)
+    if !_initialization_result_converged(result)
         throw(ArgumentError(
-            "cannot record non-converged InitializedModelResult in InitializationEvidenceCache",
+            "cannot record unsupported, unavailable, non-converged, or inconsistent initialization result in InitializationEvidenceCache",
         ))
     end
     eng_rev, sol_rev = _resolve_revisions(engine_revision, solver_revision, backend; require_nonempty=true)

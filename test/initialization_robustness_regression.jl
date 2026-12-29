@@ -270,21 +270,27 @@ using AIMORA
 
         # 2. Mutating a stored or returned cached object MUST NOT mutate the cache entry:
         cache = InitializationEvidenceCache(; max_entries=8)
-        mutable_payload = (state=Float64[1.0, 2.0, 3.0], converged=true)
+        sel_a = select_initialization_strategy(st_a)
+        mutable_payload = InitializedModelResult(
+            (state=Float64[1.0, 2.0, 3.0],),
+            sel_a,
+            st_a.analysis.state_roles,
+            (status=:converged, converged=true),
+        )
         rec_stored = record_initialization_evidence!(cache, st_a, mutable_payload; target_key="mut_iso")
-        mutable_payload.state[1] = 999.0
-        rec_stored.result.state[2] = -888.0
+        mutable_payload.prepared.state[1] = 999.0
+        rec_stored.result.prepared.state[2] = -888.0
         hit1 = lookup_initialization_evidence(cache, st_a; target_key="mut_iso")
         @test hit1.hit
-        @test hit1.record.result.state == [1.0, 2.0, 3.0]
-        hit1.record.result.state[3] = 777.0
+        @test hit1.record.result.prepared.state == [1.0, 2.0, 3.0]
+        hit1.record.result.prepared.state[3] = 777.0
         hit2 = lookup_initialization_evidence(cache, st_a; target_key="mut_iso")
         @test hit2.hit
-        @test hit2.record.result.state == [1.0, 2.0, 3.0]
+        @test hit2.record.result.prepared.state == [1.0, 2.0, 3.0]
 
         # 3. Default revisions are auto-populated and non-empty; explicit empty revisions are refused for caching:
         @test_throws ArgumentError record_initialization_evidence!(
-            cache, st_a, (converged=true,); target_key="empty_rev", engine_revision="",
+            cache, st_a, mutable_payload; target_key="empty_rev", engine_revision="",
         )
         @test_throws ArgumentError lookup_initialization_evidence(
             cache, st_a; target_key="empty_rev", solver_revision="",
@@ -296,7 +302,7 @@ using AIMORA
         @test fp_opt1.policy_sha256 != fp_opt2.policy_sha256
         @test fp_opt1.combined_sha256 != fp_opt2.combined_sha256
         record_initialization_evidence!(
-            cache, st_a, (converged=true, v=1); target_key="opt_slot", extra_options=(warmup_periods=1,),
+            cache, st_a, mutable_payload; target_key="opt_slot", extra_options=(warmup_periods=1,),
         )
         miss_opt = lookup_initialization_evidence(
             cache, st_a; target_key="opt_slot", extra_options=(warmup_periods=2,),
@@ -305,18 +311,49 @@ using AIMORA
         @test miss_opt.invalidated
         @test :policy in miss_opt.mismatched_components
 
-        # 5. Non-converged InitializedModelResult MUST be refused from cache even when prepared !== nothing:
+        # 5. Non-converged, unavailable, missing-prepared, unknown, or contradictory results MUST be refused without clobbering valid entries:
         sel = select_initialization_strategy(st_a)
-        nonconv_res = InitializedModelResult(
-            (dummy_prepared=true,),
-            sel,
-            st_a.analysis.state_roles,
-            (status=:non_convergent, converged=false),
-        )
-        @test_throws ArgumentError record_initialization_evidence!(
-            cache, st_a, nonconv_res; target_key="nonconv_slot",
-        )
-        @test !haskey(cache.entries, "nonconv_slot")
+        unavail = AIMORA.SolverUnavailableResult(:initialize_model, :periodic_initialization, :open_core, "no solver")
+        invalid_candidates = Any[
+            nothing,
+            unavail,
+            (foo=1,),
+            (converged=true,),
+            (converged=false, status=:failed, prepared=nothing),
+            (converged=true, status=:failed, prepared=(ok=true,)),
+            (converged=false, status=:converged, prepared=(ok=true,)),
+            (converged=true, prepared=nothing),
+            (converged=true, prepared=unavail),
+            InitializedModelResult(nothing, sel, st_a.analysis.state_roles, (status=:converged, converged=true)),
+            InitializedModelResult(unavail, sel, st_a.analysis.state_roles, (status=:converged, converged=true)),
+            InitializedModelResult((dummy_prepared=true,), sel, st_a.analysis.state_roles, nothing),
+            InitializedModelResult((dummy_prepared=true,), sel, st_a.analysis.state_roles, (status=:non_convergent, converged=false)),
+            InitializedModelResult((dummy_prepared=true,), sel, st_a.analysis.state_roles, (status=:converged, converged=false)),
+            InitializedModelResult((dummy_prepared=true,), sel, st_a.analysis.state_roles, (status=:failed, converged=true)),
+        ]
+        for bad in invalid_candidates
+            @test_throws ArgumentError record_initialization_evidence!(
+                cache, st_a, bad; target_key="nonconv_slot",
+            )
+            @test !haskey(cache.entries, "nonconv_slot")
+            # Rejecting an invalid write onto an existing valid slot must preserve the valid entry:
+            @test_throws ArgumentError record_initialization_evidence!(
+                cache, st_a, bad; target_key="mut_iso",
+            )
+        end
+        preserved = lookup_initialization_evidence(cache, st_a; target_key="mut_iso")
+        @test preserved.hit
+        @test preserved.record.result.prepared.state == [1.0, 2.0, 3.0]
+
+        # Lookup also defends against invalid/corrupted records in cache and evicts them with :result_validity:
+        fp_valid = compute_initialization_fingerprint(st_a)
+        cache.entries["poisoned"] = InitializationEvidenceRecord(fp_valid, sel, unavail, true, "")
+        push!(cache.insertion_order, "poisoned")
+        poison_lookup = lookup_initialization_evidence(cache, st_a; target_key="poisoned")
+        @test !poison_lookup.hit
+        @test poison_lookup.invalidated
+        @test :result_validity in poison_lookup.mismatched_components
+        @test !haskey(cache.entries, "poisoned")
 
         # 6. BigFloat precision beyond Float64 mantissa is preserved in the fingerprint:
         bf1 = setprecision(BigFloat, 256) do; BigFloat(1) + ldexp(BigFloat(1), -100); end
