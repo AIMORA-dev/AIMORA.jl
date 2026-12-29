@@ -1,6 +1,6 @@
 module CompanionBoundary
 
-import ..AIMORA: _COMPANION_BOUNDARY_ACTIVE, require_solver, solver_available
+import ..AIMORA: _COMPANION_BOUNDARY_ACTIVE, active_solver_backend, require_solver, solver_available
 
 export series_rl_companion,
        series_rlc_companion,
@@ -40,15 +40,14 @@ export series_rl_companion,
        past_internal_stator_history,
        past_delta_admittance_terms
 
-"""Zero-size static dispatch token extended by an activated solver backend."""
-struct _CompanionDispatch end
-
-@inline function _require_companion_solver()
+@inline function _require_companion_backend()
     solver_available() || require_solver()
     _COMPANION_BOUNDARY_ACTIVE[] || throw(ArgumentError(
-        "the active AIMORA solver backend does not advertise optional :companion_boundary support",
+        "the active AIMORA solver backend does not advertise compatible :companion_boundary (:typed_methods, v1.x) support",
     ))
-    return nothing
+    backend = active_solver_backend()
+    backend === nothing && require_solver()
+    return backend
 end
 
 _unimplemented_companion(name::Symbol) =
@@ -129,7 +128,7 @@ function past_machine_history_state(;
 end
 
 # ---------------------------------------------------------------------------
-# Typed solver boundary stubs (backend extensions specialize on `_CompanionDispatch`)
+# Typed solver boundary stubs (backend extensions specialize on their concrete `AbstractAIMORASolverBackend` type)
 # ---------------------------------------------------------------------------
 
 _series_rl_companion(::Any, r, l, i_prev, v_prev, dt) =
@@ -137,8 +136,8 @@ _series_rl_companion(::Any, r, l, i_prev, v_prev, dt) =
 @inline function series_rl_companion(
     r::Float64, l::Float64, i_prev::Float64, v_prev::Float64, dt::Float64,
 )
-    _require_companion_solver()
-    return _series_rl_companion(_CompanionDispatch(), r, l, i_prev, v_prev, dt)
+    backend = _require_companion_backend()
+    return _series_rl_companion(backend, r, l, i_prev, v_prev, dt)
 end
 
 _series_rlc_companion(::Any, r, l, c, i_prev, inductor_voltage_prev, capacitor_voltage_prev, dt) =
@@ -152,9 +151,9 @@ _series_rlc_companion(::Any, r, l, c, i_prev, inductor_voltage_prev, capacitor_v
     capacitor_voltage_prev::Float64,
     dt::Float64,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _series_rlc_companion(
-        _CompanionDispatch(), r, l, c, i_prev, inductor_voltage_prev, capacitor_voltage_prev, dt,
+        backend, r, l, c, i_prev, inductor_voltage_prev, capacitor_voltage_prev, dt,
     )
 end
 
@@ -163,8 +162,8 @@ _capacitor_companion(::Any, c, i_prev, v_prev, dt) =
 @inline function capacitor_companion(
     c::Float64, i_prev::Float64, v_prev::Float64, dt::Float64,
 )
-    _require_companion_solver()
-    return _capacitor_companion(_CompanionDispatch(), c, i_prev, v_prev, dt)
+    backend = _require_companion_backend()
+    return _capacitor_companion(backend, c, i_prev, v_prev, dt)
 end
 
 _series_rl_backward_euler_companion(::Any, r, l, i_prev, dt) =
@@ -172,8 +171,8 @@ _series_rl_backward_euler_companion(::Any, r, l, i_prev, dt) =
 @inline function series_rl_backward_euler_companion(
     r::Float64, l::Float64, i_prev::Float64, dt::Float64,
 )
-    _require_companion_solver()
-    return _series_rl_backward_euler_companion(_CompanionDispatch(), r, l, i_prev, dt)
+    backend = _require_companion_backend()
+    return _series_rl_backward_euler_companion(backend, r, l, i_prev, dt)
 end
 
 _series_rlc_backward_euler_companion(::Any, r, l, c, i_prev, capacitor_voltage_prev, dt) =
@@ -186,9 +185,9 @@ _series_rlc_backward_euler_companion(::Any, r, l, c, i_prev, capacitor_voltage_p
     capacitor_voltage_prev::Float64,
     dt::Float64,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _series_rlc_backward_euler_companion(
-        _CompanionDispatch(), r, l, c, i_prev, capacitor_voltage_prev, dt,
+        backend, r, l, c, i_prev, capacitor_voltage_prev, dt,
     )
 end
 
@@ -197,8 +196,8 @@ _capacitor_backward_euler_companion(::Any, c, v_prev, dt) =
 @inline function capacitor_backward_euler_companion(
     c::Float64, v_prev::Float64, dt::Float64,
 )
-    _require_companion_solver()
-    return _capacitor_backward_euler_companion(_CompanionDispatch(), c, v_prev, dt)
+    backend = _require_companion_backend()
+    return _capacitor_backward_euler_companion(backend, c, v_prev, dt)
 end
 
 _breqiv_modal_transform!(::Any, modal, phase_voltage) =
@@ -206,15 +205,15 @@ _breqiv_modal_transform!(::Any, modal, phase_voltage) =
 @inline function breqiv_modal_transform!(
     modal::AbstractVector{Float64}, phase_voltage::AbstractVector{Float64},
 )
-    _require_companion_solver()
-    return _breqiv_modal_transform!(_CompanionDispatch(), modal, phase_voltage)
+    backend = _require_companion_backend()
+    return _breqiv_modal_transform!(backend, modal, phase_voltage)
 end
 
 _breqiv_modal_transform(::Any, phase_voltage) =
     _unimplemented_companion(:breqiv_modal_transform)
 @inline function breqiv_modal_transform(phase_voltage::AbstractVector{Float64})
-    _require_companion_solver()
-    return _breqiv_modal_transform(_CompanionDispatch(), phase_voltage)
+    backend = _require_companion_backend()
+    return _breqiv_modal_transform(backend, phase_voltage)
 end
 
 _breqiv_branch_constants(::Any, r, l, c, rl, delta2) =
@@ -222,8 +221,8 @@ _breqiv_branch_constants(::Any, r, l, c, rl, delta2) =
 @inline function breqiv_branch_constants(
     r::Float64, l::Float64, c::Float64, rl::Float64, delta2::Float64,
 )
-    _require_companion_solver()
-    return _breqiv_branch_constants(_CompanionDispatch(), r, l, c, rl, delta2)
+    backend = _require_companion_backend()
+    return _breqiv_branch_constants(backend, r, l, c, rl, delta2)
 end
 
 _breqiv_initial_injection(::Any, previous_history, azr, modal_voltage) =
@@ -231,8 +230,8 @@ _breqiv_initial_injection(::Any, previous_history, azr, modal_voltage) =
 @inline function breqiv_initial_injection(
     previous_history::Float64, azr::Float64, modal_voltage::Float64,
 )
-    _require_companion_solver()
-    return _breqiv_initial_injection(_CompanionDispatch(), previous_history, azr, modal_voltage)
+    backend = _require_companion_backend()
+    return _breqiv_initial_injection(backend, previous_history, azr, modal_voltage)
 end
 
 _breqiv_branch_set!(::Any, rmfd, cikfd, imfd, phase_voltage, ikf, isfd, ibf, delta2) =
@@ -247,9 +246,9 @@ _breqiv_branch_set!(::Any, rmfd, cikfd, imfd, phase_voltage, ikf, isfd, ibf, del
     ibf::Int,
     delta2::Float64,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _breqiv_branch_set!(
-        _CompanionDispatch(), rmfd, cikfd, imfd, phase_voltage, ikf, isfd, ibf, delta2,
+        backend, rmfd, cikfd, imfd, phase_voltage, ikf, isfd, ibf, delta2,
     )
 end
 
@@ -266,9 +265,9 @@ _breqiv_branch_set!(::Any, rmfd, cikfd, imfd, phase_voltage, ikf, isfd, ibf, del
     delta2::Float64,
     modal::AbstractVector{Float64},
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _breqiv_branch_set!(
-        _CompanionDispatch(), rmfd, cikfd, imfd, phase_voltage, ikf, isfd, ibf, delta2, modal,
+        backend, rmfd, cikfd, imfd, phase_voltage, ikf, isfd, ibf, delta2, modal,
     )
 end
 
@@ -283,9 +282,9 @@ _breqiv_branch_state_from_arrays(::Any, rmfd, cikfd, imfd, nph, ikf, isfd, ibf) 
     isfd::Int,
     ibf::Int,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _breqiv_branch_state_from_arrays(
-        _CompanionDispatch(), rmfd, cikfd, imfd, nph, ikf, isfd, ibf,
+        backend, rmfd, cikfd, imfd, nph, ikf, isfd, ibf,
     )
 end
 
@@ -294,8 +293,8 @@ _breqiv_branch_state!(::Any, state, phase_voltage, delta2) =
 @inline function breqiv_branch_state!(
     state::BreqivBranchSetState, phase_voltage::AbstractVector{Float64}, delta2::Float64,
 )
-    _require_companion_solver()
-    return _breqiv_branch_state!(_CompanionDispatch(), state, phase_voltage, delta2)
+    backend = _require_companion_backend()
+    return _breqiv_branch_state!(backend, state, phase_voltage, delta2)
 end
 
 _write_breqiv_branch_state!(::Any, rmfd, cikfd, state) =
@@ -303,8 +302,8 @@ _write_breqiv_branch_state!(::Any, rmfd, cikfd, state) =
 @inline function write_breqiv_branch_state!(
     rmfd::AbstractVector{Float64}, cikfd::AbstractVector{Float64}, state::BreqivBranchSetState,
 )
-    _require_companion_solver()
-    return _write_breqiv_branch_state!(_CompanionDispatch(), rmfd, cikfd, state)
+    backend = _require_companion_backend()
+    return _write_breqiv_branch_state!(backend, rmfd, cikfd, state)
 end
 
 _modal_current_to_phase!(::Any, phase_current, modal_current) =
@@ -312,8 +311,8 @@ _modal_current_to_phase!(::Any, phase_current, modal_current) =
 @inline function modal_current_to_phase!(
     phase_current::AbstractVector{Float64}, modal_current::AbstractVector{Float64},
 )
-    _require_companion_solver()
-    return _modal_current_to_phase!(_CompanionDispatch(), phase_current, modal_current)
+    backend = _require_companion_backend()
+    return _modal_current_to_phase!(backend, phase_current, modal_current)
 end
 
 _fdcinj_branch_state!(::Any, phase_current, state, phase_voltage) =
@@ -323,8 +322,8 @@ _fdcinj_branch_state!(::Any, phase_current, state, phase_voltage) =
     state::BreqivBranchSetState,
     phase_voltage::AbstractVector{Float64},
 )
-    _require_companion_solver()
-    return _fdcinj_branch_state!(_CompanionDispatch(), phase_current, state, phase_voltage)
+    backend = _require_companion_backend()
+    return _fdcinj_branch_state!(backend, phase_current, state, phase_voltage)
 end
 
 _fdcinj_branch_state!(::Any, state, phase_voltage) =
@@ -332,8 +331,8 @@ _fdcinj_branch_state!(::Any, state, phase_voltage) =
 @inline function fdcinj_branch_state!(
     state::BreqivBranchSetState, phase_voltage::AbstractVector{Float64},
 )
-    _require_companion_solver()
-    return _fdcinj_branch_state!(_CompanionDispatch(), state, phase_voltage)
+    backend = _require_companion_backend()
+    return _fdcinj_branch_state!(backend, state, phase_voltage)
 end
 
 _past_stator_history(::Any, v1, v2, v3, c1, c2, c3, a1, a2) =
@@ -343,8 +342,8 @@ _past_stator_history(::Any, v1, v2, v3, c1, c2, c3, a1, a2) =
     c1::Float64, c2::Float64, c3::Float64,
     a1::Float64, a2::Float64,
 )
-    _require_companion_solver()
-    return _past_stator_history(_CompanionDispatch(), v1, v2, v3, c1, c2, c3, a1, a2)
+    backend = _require_companion_backend()
+    return _past_stator_history(backend, v1, v2, v3, c1, c2, c3, a1, a2)
 end
 
 _past_rotor_pair_history(
@@ -367,9 +366,9 @@ _past_rotor_pair_history(
     damping_gain_2::Float64,
     damrat::Float64,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _past_rotor_pair_history(
-        _CompanionDispatch(),
+        backend,
         source_current, rotor_current_1, rotor_current_2,
         source_gain_1, self_gain_1, mutual_gain_12,
         source_gain_2, mutual_gain_21, self_gain_2,
@@ -395,9 +394,9 @@ _past_rotor_history(
     damping_gains::NTuple{4,Float64},
     damrat::Float64,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _past_rotor_history(
-        _CompanionDispatch(),
+        backend,
         d_stator_current, q_stator_current,
         d_rotor_current_1, d_rotor_current_2,
         q_rotor_current_1, q_rotor_current_2,
@@ -430,9 +429,9 @@ _past_mechanical_backoff!(
     exciter_input::Float64 = 0.0,
     scale::Float64 = 1.0e-6,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _past_mechanical_backoff!(
-        _CompanionDispatch(),
+        backend,
         histq, shp, numask, nlocg, nloce,
         a1_current, a2_current, a3_current, afd, afq,
         coupling_gain, omega, delta2;
@@ -449,9 +448,9 @@ _past_mechanical_matrix_update!(::Any, histq, shp, numask; iht::Int = 0, ivk::In
     iht::Int = 0,
     ivk::Int = 0,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _past_mechanical_matrix_update!(
-        _CompanionDispatch(), histq, shp, numask; iht = iht, ivk = ivk,
+        backend, histq, shp, numask; iht = iht, ivk = ivk,
     )
 end
 
@@ -463,9 +462,9 @@ _past_saturable_admittance_offset!(::Any, elp, ap1, ap2; offset::Int = 0) =
     ap2::Float64;
     offset::Int = 0,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _past_saturable_admittance_offset!(
-        _CompanionDispatch(), elp, ap1, ap2; offset = offset,
+        backend, elp, ap1, ap2; offset = offset,
     )
 end
 
@@ -476,9 +475,9 @@ _past_accumulate_saturable_offsets(::Any, diagonals, off_diagonals, delta_flags)
     off_diagonals::AbstractVector{Float64},
     delta_flags::AbstractVector{Bool},
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _past_accumulate_saturable_offsets(
-        _CompanionDispatch(), diagonals, off_diagonals, delta_flags,
+        backend, diagonals, off_diagonals, delta_flags,
     )
 end
 
@@ -501,9 +500,9 @@ _past_internal_stator_history(
     field_q::Float64,
     omega::Float64,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _past_internal_stator_history(
-        _CompanionDispatch(),
+        backend,
         d_current, q_current, zero_sequence_history, zero_sequence_voltage,
         zero_sequence_gain, d_axis_history, q_axis_history, d_axis_gain, q_axis_gain,
         field_d, field_q, omega,
@@ -515,9 +514,9 @@ _past_delta_admittance_terms(::Any, diagonal, off_diagonal, is_delta) =
 @inline function past_delta_admittance_terms(
     diagonal::Float64, off_diagonal::Float64, is_delta::Bool,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _past_delta_admittance_terms(
-        _CompanionDispatch(), diagonal, off_diagonal, is_delta,
+        backend, diagonal, off_diagonal, is_delta,
     )
 end
 
@@ -535,9 +534,9 @@ _past_machine_history_update!(
     mechanical_matrix = nothing,
     saturable = nothing,
 )
-    _require_companion_solver()
+    backend = _require_companion_backend()
     return _past_machine_history_update!(
-        _CompanionDispatch(), state;
+        backend, state;
         stator = stator,
         rotor = rotor,
         internal_stator = internal_stator,
@@ -549,44 +548,44 @@ end
 
 _packed_symmetric_index(::Any, i, j) = _unimplemented_companion(:packed_symmetric_index)
 @inline function packed_symmetric_index(i::Int, j::Int)
-    _require_companion_solver()
-    return _packed_symmetric_index(_CompanionDispatch(), i, j)
+    backend = _require_companion_backend()
+    return _packed_symmetric_index(backend, i, j)
 end
 
 _qyqtr!(::Any, y, nphs, dy, q) = _unimplemented_companion(:qyqtr!)
 @inline function qyqtr!(y::AbstractVector{Float64}, nphs::Int, dy, q)
-    _require_companion_solver()
-    return _qyqtr!(_CompanionDispatch(), y, nphs, dy, q)
+    backend = _require_companion_backend()
+    return _qyqtr!(backend, y, nphs, dy, q)
 end
 
 _qyqtr(::Any, nphs, dy, q) = _unimplemented_companion(:qyqtr)
 @inline function qyqtr(nphs::Int, dy, q)
-    _require_companion_solver()
-    return _qyqtr(_CompanionDispatch(), nphs, dy, q)
+    backend = _require_companion_backend()
+    return _qyqtr(backend, nphs, dy, q)
 end
 
 _banmul!(::Any, ab, x, y, n) = _unimplemented_companion(:banmul!)
 @inline function banmul!(ab::AbstractVector{Float64}, x, y::AbstractVector{Float64}, n::Int)
-    _require_companion_solver()
-    return _banmul!(_CompanionDispatch(), ab, x, y, n)
+    backend = _require_companion_backend()
+    return _banmul!(backend, ab, x, y, n)
 end
 
 _banmul(::Any, ab, x, n) = _unimplemented_companion(:banmul)
 @inline function banmul(ab::AbstractVector{Float64}, x, n::Int = length(x))
-    _require_companion_solver()
-    return _banmul(_CompanionDispatch(), ab, x, n)
+    backend = _require_companion_backend()
+    return _banmul(backend, ab, x, n)
 end
 
 _bandel!(::Any, ab, n) = _unimplemented_companion(:bandel!)
 @inline function bandel!(ab::AbstractVector{Float64}, n::Int)
-    _require_companion_solver()
-    return _bandel!(_CompanionDispatch(), ab, n)
+    backend = _require_companion_backend()
+    return _bandel!(backend, ab, n)
 end
 
 _bandel(::Any, ab, n) = _unimplemented_companion(:bandel)
 @inline function bandel(ab::AbstractVector{Float64}, n::Int = length(ab) ÷ 2)
-    _require_companion_solver()
-    return _bandel(_CompanionDispatch(), ab, n)
+    backend = _require_companion_backend()
+    return _bandel(backend, ab, n)
 end
 
 end

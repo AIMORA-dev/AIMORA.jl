@@ -34,6 +34,22 @@
         @test_throws ErrorException AIMORA.CompanionBoundary.qyqtr(3, ones(3), Matrix{Float64}(I, 3, 3))
         @test_throws ErrorException AIMORA.CompanionBoundary.banmul(ones(4), ones(2), 2)
         @test_throws ErrorException AIMORA.CompanionBoundary.bandel(ones(4), 2)
+
+        # Failed runtime installation must query capabilities once and roll back cleanly.
+        mutable struct _FailingCompanionTestBackend <: AIMORA.AbstractAIMORASolverBackend
+            capability_calls::Int
+        end
+        AIMORA._install_solver_runtime!(::_FailingCompanionTestBackend) = error("simulated install failure")
+        function AIMORA.solver_capabilities(b::_FailingCompanionTestBackend)
+            b.capability_calls += 1
+            return [AIMORA.SolverCapability(:companion_boundary, :typed_methods, :production, v"1.0.0")]
+        end
+        failing_backend = _FailingCompanionTestBackend(0)
+        @test_throws ErrorException AIMORA.activate_solver!(failing_backend)
+        @test failing_backend.capability_calls == 1
+        @test !AIMORA.solver_available()
+        @test AIMORA.active_solver_backend() === nothing
+        @test !AIMORA._COMPANION_BOUNDARY_ACTIVE[]
     else
         for runtime_mod in (:Companion, :Branches, :Sources, :Switches, :Nonlinear, :TACS, :Lines, :Machines)
             @test isdefined(AIMORA, runtime_mod)

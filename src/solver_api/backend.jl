@@ -117,17 +117,32 @@ function activate_solver!(backend::AbstractAIMORASolverBackend)
             ))
             return active
         end
-        capabilities = solver_capabilities(backend)
-        all(capability -> capability isa SolverCapability, capabilities) ||
-            throw(ArgumentError("solver backend capabilities must use SolverCapability"))
-        SimulationRuns._bind_backend!(backend)
-        _install_solver_runtime!(backend)
+        raw_capabilities = solver_capabilities(backend)
+        capabilities = SolverCapability[]
+        for capability in raw_capabilities
+            capability isa SolverCapability || throw(ArgumentError(
+                "solver backend capabilities must use SolverCapability",
+            ))
+            push!(capabilities, capability)
+        end
+        companion_capable = any(
+            cap -> cap.id === :companion_boundary &&
+                   cap.representation === :typed_methods &&
+                   cap.version.major == 1 &&
+                   cap.version >= v"1.0.0",
+            capabilities,
+        )
+        previous_backend_source = SimulationRuns._BACKEND_SOURCE[]
+        try
+            SimulationRuns._bind_backend!(backend)
+            _install_solver_runtime!(backend)
+        catch
+            SimulationRuns._BACKEND_SOURCE[] = previous_backend_source
+            rethrow()
+        end
+        _COMPANION_BOUNDARY_ACTIVE[] = companion_capable
         _ACTIVE_SOLVER_BACKEND[] = backend
         _SOLVER_ACTIVE[] = true
-        _COMPANION_BOUNDARY_ACTIVE[] = any(
-            cap -> cap.id === :companion_boundary,
-            solver_capabilities(backend),
-        )
         return backend
     end
 end
