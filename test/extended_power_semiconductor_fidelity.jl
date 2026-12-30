@@ -1091,6 +1091,14 @@ end
         @test heat.heat ≈ heat.ambient+heat.storage atol=1e-15
         @test (sampled ? heat.on : heat.off) ≈ 4e-6 atol=1e-15
         @test heat.transitions==1
+        @test valve.extended_fidelity.pending_event_current_a == 0.0
+        @test valve.extended_fidelity.pending_event_blocking_voltage_v == 0.0
+        if !(valve isa DiodeValveSwitch)
+            # No-op localized gate event check must not populate stale pending coordinates
+            AIMORA.Nonlinear._apply_power_semiconductor_gate_event!(valve, 2h)
+            @test valve.extended_fidelity.pending_event_current_a == 0.0
+            @test valve.extended_fidelity.pending_event_blocking_voltage_v == 0.0
+        end
     end
 
     network, valve = impulse_circuit(;sampled=true,leakage=0.2,maximum_k=297.0)
@@ -1102,8 +1110,12 @@ end
     @test measure_heat(valve)==initial
     @test solver.nonlinear_linear_system(network).v==initial_voltage
     @test !valve.closed
+    @test valve.extended_fidelity.pending_event_current_a == 0.0
+    @test valve.extended_fidelity.pending_event_blocking_voltage_v == 0.0
     valve.extended_fidelity.thermal.maximum_temperature_k = 600.0
     @test accepted_impulse_step(network).accepted
+    @test valve.extended_fidelity.pending_event_current_a == 0.0
+    @test valve.extended_fidelity.pending_event_blocking_voltage_v == 0.0
     heat = measure_heat(valve)
     @test heat.on ≈ 4.1e-6 atol=1e-15
     @test heat.temperature ≈ ambient+0.1+4.1 atol=1e-12
@@ -1115,6 +1127,8 @@ end
     @test accepted_impulse_step(fresh).accepted
     solver.restore_nonlinear_nodal_checkpoint!(fresh,checkpoint)
     @test measure_heat(fresh_valve)==heat
+    @test fresh_valve.extended_fidelity.pending_event_current_a == 0.0
+    @test fresh_valve.extended_fidelity.pending_event_blocking_voltage_v == 0.0
     @test solver.advance_nonlinear_step!(network,3h,h).accepted
     @test solver.advance_nonlinear_step!(fresh,3h,h).accepted
     @test measure_heat(fresh_valve)==measure_heat(valve)

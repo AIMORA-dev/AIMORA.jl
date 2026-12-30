@@ -797,10 +797,12 @@ function _apply_power_semiconductor_gate_event!(
     event_lookups::Union{Nothing,_SemiconductorEventLookupCapture}=nothing,
 )
     fidelity = something(device.extended_fidelity)
-    fidelity.pending_event_current_a = abs(device.last_forward_current_a)
-    fidelity.pending_event_blocking_voltage_v = abs(device.last_voltage)
+    event_current_a = abs(device.last_forward_current_a)
+    event_blocking_voltage_v = abs(device.last_voltage)
     transitioned = apply_power_semiconductor_gate_transition!(device, time_s)
     transitioned || return device
+    fidelity.pending_event_current_a = event_current_a
+    fidelity.pending_event_blocking_voltage_v = event_blocking_voltage_v
     event_energy_j = _deposit_power_semiconductor_switching_energy!(
         device,
         device.last_voltage,
@@ -809,6 +811,8 @@ function _apply_power_semiconductor_gate_event!(
         event_lookups,
         accepted_side=:localized_boundary,
     )
+    fidelity.pending_event_current_a = 0.0
+    fidelity.pending_event_blocking_voltage_v = 0.0
     device.semiconductor_dissipated_energy_j += event_energy_j
     fidelity.companion_energy_residual_j -= event_energy_j
     return device
@@ -1930,9 +1934,13 @@ function _deposit_power_semiconductor_switching_energy!(
     if event_kind === :turn_on
         energy_table.cumulative_turn_on_energy_j += event_energy_j
         energy_table.last_event_transition_count = device.topology_transition_count
+        fidelity.pending_event_current_a = 0.0
+        fidelity.pending_event_blocking_voltage_v = 0.0
     elseif event_kind === :turn_off
         energy_table.cumulative_turn_off_energy_j += event_energy_j
         energy_table.last_event_transition_count = device.topology_transition_count
+        fidelity.pending_event_current_a = 0.0
+        fidelity.pending_event_blocking_voltage_v = 0.0
     else
         energy_table.cumulative_reverse_recovery_energy_j += event_energy_j
         energy_table.last_reverse_recovery_start_time_s = time_s
@@ -2316,6 +2324,10 @@ function _accept_power_semiconductor_state!(
     fidelity.previous_terminal_voltage_v = voltage_v
     fidelity.previous_terminal_current_a = current_a
     fidelity.accepted_topology_transition_count = device.topology_transition_count
+    if energy_table === nothing || energy_table.last_event_transition_count >= device.topology_transition_count
+        fidelity.pending_event_current_a = 0.0
+        fidelity.pending_event_blocking_voltage_v = 0.0
+    end
     if report_work
         backward_euler = fidelity.candidate_method === :backward_euler
         displacement = junction === nothing ? 0.0 : displacement_current_a

@@ -703,8 +703,8 @@ function _lcc_transformer_dissipated_energy(runtime)
 end
 
 function _lcc_resistive_loss(runtime, time_s=runtime.time_s)
-    source_rectifier = _lcc_source_currents(runtime, :rectifier)
-    source_inverter = _lcc_source_currents(runtime, :inverter)
+    source_rectifier = _lcc_source_currents(runtime, :rectifier, time_s)
+    source_inverter = _lcc_source_currents(runtime, :inverter, time_s)
     loss = runtime.study.rectifier_source_resistance_ohm * sum(abs2, source_rectifier) +
         runtime.study.inverter_source_resistance_ohm * sum(abs2, source_inverter)
     for (pole_index, pole) in enumerate(runtime.study.poles)

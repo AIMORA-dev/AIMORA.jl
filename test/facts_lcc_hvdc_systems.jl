@@ -384,6 +384,34 @@ if AIMORA.solver_available()
             trace.result.state.deterministic_signature_sha256
         @test restarted.pole_current_a == trace.pole_current_a
         @test restarted.conducting_state == trace.conducting_state
+
+        # Source-resistor resistive loss accounting must forward supplied substep time_s
+        # to both rectifier and inverter stations while preserving default runtime.time_s.
+        short_prep = AIMORA.prepare_facts_lcc_system(study)
+        rt_short = short_prep.runtime
+        @test AIMORA.EMTStudy._lcc_resistive_loss(rt_short) ==
+            AIMORA.EMTStudy._lcc_resistive_loss(rt_short, rt_short.time_s)
+        t_probe = rt_short.time_s + 2.5e-6
+        i_rec_0 = AIMORA.EMTStudy._lcc_source_currents(rt_short, :rectifier, rt_short.time_s)
+        i_inv_0 = AIMORA.EMTStudy._lcc_source_currents(rt_short, :inverter, rt_short.time_s)
+        i_rec_p = AIMORA.EMTStudy._lcc_source_currents(rt_short, :rectifier, t_probe)
+        i_inv_p = AIMORA.EMTStudy._lcc_source_currents(rt_short, :inverter, t_probe)
+        expected_delta =
+            study.rectifier_source_resistance_ohm * (sum(abs2, i_rec_p) - sum(abs2, i_rec_0)) +
+            study.inverter_source_resistance_ohm * (sum(abs2, i_inv_p) - sum(abs2, i_inv_0))
+        actual_delta =
+            AIMORA.EMTStudy._lcc_resistive_loss(rt_short, t_probe) -
+            AIMORA.EMTStudy._lcc_resistive_loss(rt_short, rt_short.time_s)
+        @test isapprox(actual_delta, expected_delta; rtol=1.0e-12, atol=1.0e-12)
+        @test abs(study.rectifier_source_resistance_ohm * (sum(abs2, i_rec_p) - sum(abs2, i_rec_0))) > 0.0
+        @test abs(study.inverter_source_resistance_ohm * (sum(abs2, i_inv_p) - sum(abs2, i_inv_0))) > 0.0
+
+        # Accepted split-step first 10 us macro step (subdivided at 5 us, 9.0343505193 us, and 10 us)
+        AIMORA.advance_facts_lcc_system!(short_prep, 1)
+        @test short_prep.accepted_step_index == 1
+        @test isapprox(short_prep.runtime.time_s, 10.0e-6; atol=1.0e-15)
+        @test isapprox(short_prep.runtime.source_energy_j, 1.403164331e-3; rtol=1.0e-6)
+        @test isapprox(short_prep.runtime.dissipated_energy_j, 52.124956e-6; rtol=1.0e-5)
     end
 
     @testset "switching-detailed LCC-HVDC pulse and pole matrix" begin
