@@ -49,11 +49,14 @@ export RMS_DYNAMICS_CONTRACT_VERSION,
        RMSPSSSpec,
        RMSSynchronousMachineSpec,
        RMSInductionMotorSpec,
+       RMSFFRControlSpec,
+       RMSIBRSpec,
        RMSEventSpec,
        RMSUFLSSpec,
        RMSDynamicsCase,
        RMSMachineInitPoint,
        RMSMotorInitPoint,
+       RMSIBRInitPoint,
        RMSInitializationResult,
        RMSNetworkDynamicModel,
        RMSDynamicResult,
@@ -81,6 +84,8 @@ const SUPPORTED_EVENT_KINDS = (
     :generator_trip,
     :load_step,
 )
+
+include("rms_ibr_models.jl")
 
 # ---------------------------------------------------------------------------
 # Typed Dynamic Equipment Specifications
@@ -348,6 +353,7 @@ struct RMSDynamicsCase
     power_flow_case::BalancedPowerFlowCase
     machines::Vector{RMSSynchronousMachineSpec}
     motors::Vector{RMSInductionMotorSpec}
+    ibrs::Vector{RMSIBRSpec}
     events::Vector{RMSEventSpec}
     ufls::Vector{RMSUFLSSpec}
     t_start_s::Float64
@@ -362,6 +368,7 @@ function RMSDynamicsCase(;
     power_flow_case::BalancedPowerFlowCase,
     machines::AbstractVector{RMSSynchronousMachineSpec},
     motors::AbstractVector{RMSInductionMotorSpec} = RMSInductionMotorSpec[],
+    ibrs::AbstractVector{RMSIBRSpec} = RMSIBRSpec[],
     events::AbstractVector{RMSEventSpec} = RMSEventSpec[],
     ufls::AbstractVector{RMSUFLSSpec} = RMSUFLSSpec[],
     t_start_s::Real = 0.0,
@@ -384,6 +391,7 @@ function RMSDynamicsCase(;
         power_flow_case,
         collect(RMSSynchronousMachineSpec, machines),
         collect(RMSInductionMotorSpec, motors),
+        collect(RMSIBRSpec, ibrs),
         collect(RMSEventSpec, events),
         collect(RMSUFLSSpec, ufls),
         Float64(t_start_s),
@@ -434,6 +442,7 @@ struct RMSInitializationResult
     diagnostics::Vector{String}
     machine_points::Vector{RMSMachineInitPoint}
     motor_points::Vector{RMSMotorInitPoint}
+    ibr_points::Vector{RMSIBRInitPoint}
     x0::Vector{Float64}
     y0::Vector{Float64}
     z0::Vector{Float64}
@@ -518,6 +527,7 @@ struct RMSNetworkDynamicModel <: AbstractPhasorDAEModel
     bus_loads::Vector{_IndexedBusLoad}
     machines::Vector{_IndexedMachine}
     motors::Vector{_IndexedMotor}
+    ibrs::Vector{_IndexedIBR}
     ufls::Vector{_IndexedUFLS}
     v_low_zip_pu::Float64
     load_freq_sensitivity::Float64
@@ -590,6 +600,25 @@ function state_inventory(m::RMSNetworkDynamicModel)
         push!(inv, DAEStateDescriptor(name = "$(sp.id).eqp", kind = :differential, unit = "pu"))
         push!(inv, DAEStateDescriptor(name = "$(sp.id).slip", kind = :differential, unit = "pu"))
     end
+    for ib in m.ibrs
+        sp = ib.spec
+        if sp.control_mode === :gfl
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).theta_pll", kind = :differential, unit = "rad"))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).omega_pll", kind = :differential, unit = "pu"))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).id", kind = :differential, unit = "pu"))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).iq", kind = :differential, unit = "pu"))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).x_df", kind = :differential, unit = "Hz"))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).p_ffr_mw", kind = :differential, unit = "MW", nominal_scale = max(1.0, sp.p_rated_mw)))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).soc", kind = :differential, unit = "pu", lower_limit = sp.soc_min, upper_limit = sp.soc_max))
+        else
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).theta_v", kind = :differential, unit = "rad"))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).omega_v", kind = :differential, unit = "pu"))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).ev", kind = :differential, unit = "pu"))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).x_df", kind = :differential, unit = "Hz"))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).p_ffr_mw", kind = :differential, unit = "MW", nominal_scale = max(1.0, sp.p_rated_mw)))
+            push!(inv, DAEStateDescriptor(name = "$(sp.id).soc", kind = :differential, unit = "pu", lower_limit = sp.soc_min, upper_limit = sp.soc_max))
+        end
+    end
     for bid in m.bus_ids
         push!(inv, DAEStateDescriptor(name = "$(bid).vr", kind = :algebraic, unit = "pu"))
         push!(inv, DAEStateDescriptor(name = "$(bid).vi", kind = :algebraic, unit = "pu"))
@@ -637,6 +666,27 @@ function mass_triplets!(I, J, V, m::RMSNetworkDynamicModel, x_off::Int)
         push!(I, k + 1); push!(J, k + 1); push!(V, mt.t0p_s)
         push!(I, k + 2); push!(J, k + 2); push!(V, mt.t0p_s)
         push!(I, k + 3); push!(J, k + 3); push!(V, 2.0 * mt.spec.h_s)
+    end
+    for ib in m.ibrs
+        sp = ib.spec
+        k = x_off + ib.x_offset
+        e_mws = 3600.0 * sp.energy_mwh
+        if sp.control_mode === :gfl
+            push!(I, k + 1); push!(J, k + 1); push!(V, 1.0)
+            push!(I, k + 2); push!(J, k + 2); push!(V, 1.0)
+            push!(I, k + 3); push!(J, k + 3); push!(V, sp.ti_s)
+            push!(I, k + 4); push!(J, k + 4); push!(V, sp.ti_s)
+            push!(I, k + 5); push!(J, k + 5); push!(V, sp.ffr.df_filter_tau_s)
+            push!(I, k + 6); push!(J, k + 6); push!(V, sp.ffr.response_tau_s)
+            push!(I, k + 7); push!(J, k + 7); push!(V, e_mws)
+        else
+            push!(I, k + 1); push!(J, k + 1); push!(V, 1.0)
+            push!(I, k + 2); push!(J, k + 2); push!(V, 2.0 * sp.h_vsm_s)
+            push!(I, k + 3); push!(J, k + 3); push!(V, sp.tv_s)
+            push!(I, k + 4); push!(J, k + 4); push!(V, sp.ffr.df_filter_tau_s)
+            push!(I, k + 5); push!(J, k + 5); push!(V, sp.ffr.response_tau_s)
+            push!(I, k + 6); push!(J, k + 6); push!(V, e_mws)
+        end
     end
     return nothing
 end
@@ -950,6 +1000,29 @@ function residual!(fx, fy, m::RMSNetworkDynamicModel, x_loc, y_loc, z_loc, _xg, 
         fx[k + 3] = Tm - Te
     end
 
+    # 5. Grid-following / grid-forming IBRs and BESS FFR sites
+    if !isempty(m.ibrs)
+        omega_coi = 1.0 + df_coi
+        @inbounds for ib in m.ibrs
+            b = ib.bus_idx
+            Vr = y_loc[2 * b - 1]
+            Vi = y_loc[2 * b]
+            xr = (ib.x_offset + 1):(ib.x_offset + ib.nx_local)
+            out = _eval_ibr_local!(
+                @view(fx[xr]),
+                ib,
+                @view(x_loc[xr]),
+                Vr,
+                Vi,
+                omega_coi,
+                m.frequency_hz,
+                m.omega_s,
+            )
+            fy[2 * b - 1] += out.kcl_r
+            fy[2 * b]     += out.kcl_i
+        end
+    end
+
     return nothing
 end
 
@@ -1247,6 +1320,75 @@ function jacobian_triplets!(
         push!(tr.gy_I, ib); push!(tr.gy_J, ib); push!(tr.gy_V, (gip - gi0) / ei)
     end
 
+    # 4. Local sparse IBR/BESS blocks (6-7 states + 2 terminal bus voltages + optional shared COI coupling)
+    if !isempty(m.ibrs)
+        omega_coi = 1.0 + df_coi
+        ke_den = 0.0
+        for mc in m.machines
+            z_loc[mc.z_online_idx] > 0.5 && (ke_den += mc.spec.h_s * mc.spec.mva_base)
+        end
+        for ib in m.ibrs
+            nx_i = ib.nx_local
+            b = ib.bus_idx
+            rb, ibus = y_off + 2 * b - 1, y_off + 2 * b
+            Vr = y_loc[2 * b - 1]
+            Vi = y_loc[2 * b]
+            xi = Float64[x_loc[ib.x_offset + j] for j in 1:nx_i]
+            fx0 = zeros(Float64, nx_i)
+            fxp = zeros(Float64, nx_i)
+            o0 = _eval_ibr_local!(fx0, ib, xi, Vr, Vi, omega_coi, m.frequency_hz, m.omega_s)
+
+            for j in 1:nx_i
+                eps_j = 1.0e-7 * max(1.0, abs(xi[j]))
+                old = xi[j]; xi[j] = old + eps_j
+                op = _eval_ibr_local!(fxp, ib, xi, Vr, Vi, omega_coi, m.frequency_hz, m.omega_s)
+                xi[j] = old
+                col_x = x_off + ib.x_offset + j
+                for i in 1:nx_i
+                    val = (fxp[i] - fx0[i]) / eps_j
+                    val != 0.0 && (push!(tr.fx_I, x_off + ib.x_offset + i); push!(tr.fx_J, col_x); push!(tr.fx_V, val))
+                end
+                dg_r = (op.kcl_r - o0.kcl_r) / eps_j
+                dg_i = (op.kcl_i - o0.kcl_i) / eps_j
+                dg_r != 0.0 && (push!(tr.gx_I, rb);   push!(tr.gx_J, col_x); push!(tr.gx_V, dg_r))
+                dg_i != 0.0 && (push!(tr.gx_I, ibus); push!(tr.gx_J, col_x); push!(tr.gx_V, dg_i))
+            end
+
+            er = 1.0e-7 * max(1.0, abs(Vr))
+            op_r = _eval_ibr_local!(fxp, ib, xi, Vr + er, Vi, omega_coi, m.frequency_hz, m.omega_s)
+            for i in 1:nx_i
+                val = (fxp[i] - fx0[i]) / er
+                val != 0.0 && (push!(tr.fy_I, x_off + ib.x_offset + i); push!(tr.fy_J, rb); push!(tr.fy_V, val))
+            end
+            push!(tr.gy_I, rb);   push!(tr.gy_J, rb); push!(tr.gy_V, (op_r.kcl_r - o0.kcl_r) / er)
+            push!(tr.gy_I, ibus); push!(tr.gy_J, rb); push!(tr.gy_V, (op_r.kcl_i - o0.kcl_i) / er)
+
+            ei = 1.0e-7 * max(1.0, abs(Vi))
+            op_i = _eval_ibr_local!(fxp, ib, xi, Vr, Vi + ei, omega_coi, m.frequency_hz, m.omega_s)
+            for i in 1:nx_i
+                val = (fxp[i] - fx0[i]) / ei
+                val != 0.0 && (push!(tr.fy_I, x_off + ib.x_offset + i); push!(tr.fy_J, ibus); push!(tr.fy_V, val))
+            end
+            push!(tr.gy_I, rb);   push!(tr.gy_J, ibus); push!(tr.gy_V, (op_i.kcl_r - o0.kcl_r) / ei)
+            push!(tr.gy_I, ibus); push!(tr.gy_J, ibus); push!(tr.gy_V, (op_i.kcl_i - o0.kcl_i) / ei)
+
+            # Shared-COI fleet feedback coupling df_ibr / d(omega_mc)
+            if ib.spec.ffr.sensing === :shared_coi && ib.spec.ffr.mode !== :none && ke_den > 0.0
+                ew = 1.0e-7
+                _eval_ibr_local!(fxp, ib, xi, Vr, Vi, omega_coi + ew, m.frequency_hz, m.omega_s)
+                for mc in m.machines
+                    z_loc[mc.z_online_idx] > 0.5 || continue
+                    w_frac = (mc.spec.h_s * mc.spec.mva_base) / ke_den
+                    col_w = x_off + mc.x_offset + 2
+                    for i in 1:nx_i
+                        val = ((fxp[i] - fx0[i]) / ew) * w_frac
+                        val != 0.0 && (push!(tr.fx_I, x_off + ib.x_offset + i); push!(tr.fx_J, col_w); push!(tr.fx_V, val))
+                    end
+                end
+            end
+        end
+    end
+
     return nothing
 end
 
@@ -1322,6 +1464,8 @@ function validate_rms_case(c::RMSDynamicsCase)::Vector{String}
         (mt.mva_base > 0.0 && mt.h_s > 0.0 && mt.xm_pu > 0.0 && mt.rr_pu > 0.0) ||
             push!(errors, "motor $(mt.id) parameters must be positive")
     end
+
+    _validate_ibr_specs!(errors, c.ibrs, bus_set, gen_set)
 
     for ev in c.events
         ev.kind in SUPPORTED_EVENT_KINDS || push!(errors, "unsupported event kind $(ev.kind) on $(ev.id)")
@@ -1643,6 +1787,54 @@ function _assemble_network_model_and_init(c::RMSDynamicsCase, op::BalancedOperat
         end
     end
 
+    # Initialize GFL / GFM IBRs and BESS FFR sites with exact zero-settling equilibrium
+    idx_ibrs = _IndexedIBR[]
+    ibr_points = RMSIBRInitPoint[]
+    for sp in c.ibrs
+        bi = bus_idx_map[sp.bus]
+        Vr, Vi = y0[2 * bi - 1], y0[2 * bi]
+        Vc = ComplexF64(Vr, Vi)
+        Vmag = abs(Vc)
+        v_ang = angle(Vc)
+        s_ratio = sp.mva_base / base_mva
+        p0_mw = 0.0
+        q0_mvar = 0.0
+        if sp.generator_id !== nothing
+            go = gen_op_map[sp.generator_id]
+            p0_mw = go.p_mw
+            q0_mvar = go.q_mvar
+        end
+        p0_pu = p0_mw / sp.mva_base
+        q0_pu = q0_mvar / sp.mva_base
+        x_off_i = length(x0)
+        lim_viols = String[]
+
+        if sp.control_mode === :gfl
+            id0 = p0_pu / max(Vmag, sp.v_floor_pu)
+            iq0 = -q0_pu / max(Vmag, sp.v_floor_pu)
+            if hypot(id0, iq0) > sp.i_max_pu
+                msg = "IBR $(sp.id) initial current $(round(hypot(id0, iq0); digits=4)) pu exceeds i_max=$(sp.i_max_pu) pu"
+                push!(lim_viols, msg); push!(diags, msg)
+            end
+            push!(x0, v_ang, 1.0, id0, iq0, 0.0, 0.0, sp.soc_init)
+            theta0 = v_ang
+            e_ref = Vmag
+        else
+            Ic = conj(ComplexF64(p0_pu, q0_pu) / Vc)
+            if abs(Ic) > sp.i_max_pu
+                msg = "GFM IBR $(sp.id) initial current $(round(abs(Ic); digits=4)) pu exceeds i_max=$(sp.i_max_pu) pu"
+                push!(lim_viols, msg); push!(diags, msg)
+            end
+            Ev_c = Vc + ComplexF64(sp.rv_pu, sp.xv_pu) * Ic
+            theta0 = angle(Ev_c)
+            e_ref = abs(Ev_c)
+            push!(x0, theta0, 1.0, e_ref, 0.0, 0.0, sp.soc_init)
+        end
+
+        push!(idx_ibrs, _IndexedIBR(sp, bi, s_ratio, x_off_i, _ibr_state_count(sp), p0_pu, q0_pu, e_ref))
+        push!(ibr_points, RMSIBRInitPoint(sp.id, sp.bus, sp.control_mode, theta0, p0_mw, q0_mvar, sp.soc_init, e_ref, lim_viols))
+    end
+
     # Discrete state z0
     n_ufls = length(c.ufls)
     z0 = zeros(Float64, 5 * n_bus + n_br + n_mach + n_ufls)
@@ -1673,6 +1865,7 @@ function _assemble_network_model_and_init(c::RMSDynamicsCase, op::BalancedOperat
         bus_loads,
         idx_machines,
         idx_motors,
+        idx_ibrs,
         idx_ufls,
         c.v_low_zip_pu,
         c.load_freq_sensitivity,
@@ -1703,6 +1896,7 @@ function _assemble_network_model_and_init(c::RMSDynamicsCase, op::BalancedOperat
         diags,
         mach_points,
         motor_points,
+        ibr_points,
         x0,
         y0,
         z0,
@@ -1795,6 +1989,7 @@ struct RMSDynamicResult
     initialization::RMSInitializationResult
     bus_ids::Vector{String}
     machine_ids::Vector{String}
+    ibr_ids::Vector{String}
     time_s::Vector{Float64}
     bus_voltage_pu::Matrix{Float64}
     bus_angle_rad::Matrix{Float64}
@@ -1805,6 +2000,13 @@ struct RMSDynamicResult
     machine_qe_mvar::Matrix{Float64}
     machine_pm_mw::Matrix{Float64}
     machine_efd_pu::Matrix{Float64}
+    ibr_p_requested_mw::Matrix{Float64}
+    ibr_p_delivered_mw::Matrix{Float64}
+    ibr_q_delivered_mvar::Matrix{Float64}
+    ibr_soc::Matrix{Float64}
+    ibr_current_pu::Matrix{Float64}
+    total_bess_delivered_mw::Vector{Float64}
+    total_bess_energy_mwh::Float64
     online_kinetic_energy_mws::Vector{Float64}
     max_angle_spread_deg::Float64
     min_bus_voltage_pu::Float64
@@ -1827,6 +2029,7 @@ function _extract_rms_result(
     nt = length(dae_res.time_s)
     n_bus = length(m.bus_ids)
     n_mach = length(m.machines)
+    n_ibr = length(m.ibrs)
 
     bus_v = Matrix{Float64}(undef, n_bus, nt)
     bus_a = Matrix{Float64}(undef, n_bus, nt)
@@ -1837,7 +2040,14 @@ function _extract_rms_result(
     m_qe = Matrix{Float64}(undef, n_mach, nt)
     m_pm = Matrix{Float64}(undef, n_mach, nt)
     m_efd = Matrix{Float64}(undef, n_mach, nt)
+    ibr_preq = Matrix{Float64}(undef, n_ibr, nt)
+    ibr_pdel = Matrix{Float64}(undef, n_ibr, nt)
+    ibr_qdel = Matrix{Float64}(undef, n_ibr, nt)
+    ibr_soc = Matrix{Float64}(undef, n_ibr, nt)
+    ibr_imag = Matrix{Float64}(undef, n_ibr, nt)
+    tot_bess_mw = zeros(Float64, nt)
     ke_mws = Vector{Float64}(undef, nt)
+    fx_ibr_scratch = zeros(Float64, 7)
 
     min_v = Inf
     max_spread_deg = 0.0
@@ -1855,7 +2065,8 @@ function _extract_rms_result(
             min_v = min(min_v, vm)
         end
 
-        coi_f[ti] = m.frequency_hz * _coi_omega_pu(m, xt, zt)
+        omega_coi = _coi_omega_pu(m, xt, zt)
+        coi_f[ti] = m.frequency_hz * omega_coi
 
         ke = 0.0
         dmin = Inf
@@ -1868,7 +2079,6 @@ function _extract_rms_result(
             m_delta[mi, ti] = ph.delta
             m_omega[mi, ti] = ph.omega
             m_pe[mi, ti] = ph.Pe * mc.spec.mva_base
-            # Terminal Q_e = Vq*Id - Vd*Iq (on machine base -> Mvar)
             m_qe[mi, ti] = (online ? (ph.Vq * ph.Id - ph.Vd * ph.Iq) : 0.0) * mc.spec.mva_base
             m_pm[mi, ti] = ph.Pm * mc.spec.mva_base
             m_efd[mi, ti] = ph.Efd
@@ -1882,6 +2092,37 @@ function _extract_rms_result(
         if isfinite(dmin) && isfinite(dmax)
             max_spread_deg = max(max_spread_deg, rad2deg(dmax - dmin))
         end
+
+        bess_sum = 0.0
+        for (ii, ib) in enumerate(m.ibrs)
+            b = ib.bus_idx
+            vr, vi = yt[2 * b - 1], yt[2 * b]
+            xr = (ib.x_offset + 1):(ib.x_offset + ib.nx_local)
+            out = _eval_ibr_local!(
+                @view(fx_ibr_scratch[1:ib.nx_local]),
+                ib,
+                @view(xt[xr]),
+                vr,
+                vi,
+                omega_coi,
+                m.frequency_hz,
+                m.omega_s,
+            )
+            ibr_preq[ii, ti] = out.p_req_mw
+            ibr_pdel[ii, ti] = out.p_deliv_mw
+            ibr_qdel[ii, ti] = out.q_deliv_mvar
+            ibr_soc[ii, ti] = out.soc
+            ibr_imag[ii, ti] = out.i_mag_pu
+            bess_sum += (out.p_deliv_mw - ib.p0_pu * ib.spec.mva_base)
+        end
+        tot_bess_mw[ti] = bess_sum
+    end
+
+    # Trapezoidal integral of net delivered BESS energy (MWh)
+    tot_bess_mwh = 0.0
+    @inbounds for ti in 2:nt
+        dt_h = (dae_res.time_s[ti] - dae_res.time_s[ti - 1]) / 3600.0
+        tot_bess_mwh += 0.5 * (tot_bess_mw[ti - 1] + tot_bess_mw[ti]) * dt_h
     end
 
     stable = (dae_res.status === :converged) && (max_spread_deg < stability_angle_limit_deg)
@@ -1895,6 +2136,7 @@ function _extract_rms_result(
         init_res,
         copy(m.bus_ids),
         [mc.spec.id for mc in m.machines],
+        [ib.spec.id for ib in m.ibrs],
         dae_res.time_s,
         bus_v,
         bus_a,
@@ -1905,6 +2147,13 @@ function _extract_rms_result(
         m_qe,
         m_pm,
         m_efd,
+        ibr_preq,
+        ibr_pdel,
+        ibr_qdel,
+        ibr_soc,
+        ibr_imag,
+        tot_bess_mw,
+        tot_bess_mwh,
         ke_mws,
         max_spread_deg,
         min_v,
@@ -2012,6 +2261,7 @@ function compute_critical_clearing_time(
             power_flow_case = base_case.power_flow_case,
             machines = base_case.machines,
             motors = base_case.motors,
+            ibrs = base_case.ibrs,
             events = evs,
             ufls = base_case.ufls,
             t_start_s = base_case.t_start_s,
