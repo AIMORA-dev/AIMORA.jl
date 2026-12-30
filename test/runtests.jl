@@ -24,6 +24,7 @@ include("facts_lcc_thyristor_systems.jl")
 include("facts_lcc_vsc_systems.jl")
 include("facts_lcc_hvdc_systems.jl")
 include("dc_power_flow.jl")
+include("balanced_power_flow.jl")
 
 @testset "public package isolation" begin
     for module_name in (
