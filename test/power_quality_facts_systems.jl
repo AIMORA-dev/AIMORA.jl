@@ -465,6 +465,19 @@ end
                 @test tr_a.load_voltage_v == tr_b.load_voltage_v
                 @test tr_a.shunt_converter_current_a == tr_b.shunt_converter_current_a
             end
+
+            # Backward, non-finite, or non-commensurate stop_time_s must throw before mutating state
+            t_before = ig_u.runtime.time_s
+            step_before = ig_u.accepted_step_index
+            @test_throws ArgumentError E.run_power_quality_facts!(ig_u; stop_time_s=t_before - 5.0e-6)
+            @test_throws ArgumentError E.run_power_quality_facts!(ig_u; stop_time_s=NaN)
+            @test_throws ArgumentError E.run_power_quality_facts!(ig_u; stop_time_s=Inf)
+            @test_throws ArgumentError E.run_power_quality_facts!(ig_u; stop_time_s=t_before + 3.75e-6)
+            @test ig_u.runtime.time_s == t_before
+            @test ig_u.accepted_step_index == step_before
+
+            # Negative periodic_warmup_cycles must be refused
+            @test_throws ArgumentError AIMORA.initialize_model(upqc; periodic_warmup_cycles=-1)
         end
     end
 end
