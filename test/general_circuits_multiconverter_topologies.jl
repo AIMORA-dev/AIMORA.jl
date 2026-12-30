@@ -91,6 +91,10 @@ using AIMORA
         gc.add_resistor!(cb, :R_lb, 7, 9; resistance_ohm=24.0)
         gc.add_resistor!(cb, :R_lc, 8, 9; resistance_ohm=24.0)
         gc.add_resistor!(cb, :R_n_gnd, 9, 0; resistance_ohm=100.0)
+        gc.add_probe!(cb, gc.BranchCurrentProbe(:i_a, :L_a))
+        gc.add_probe!(cb, gc.BranchCurrentProbe(:i_b, :L_b))
+        gc.add_probe!(cb, gc.BranchCurrentProbe(:i_c, :L_c))
+        gc.add_probe!(cb, gc.BranchCurrentProbe(:i_n, :L_n))
 
         # Balanced 3-phase modulation references + zero neutral modulation
         gc.add_control!(cb, gc.ReferenceSignalBlock(:ref_a, :m_a; amplitude=0.65, frequency_hz=50.0, phase_rad=0.0))
@@ -238,6 +242,15 @@ using AIMORA
         @test st_aper.analysis.aperiodic_reason === :incommensurate_frequencies
         @test st_aper.analysis.recommended_strategy === AIMORA.TransientInitialization
         @test AIMORA.select_initialization_strategy(st_aper).selected_strategy === AIMORA.TransientInitialization
+        err_aper = try
+            AIMORA.initialize_model(st_aper; strategy=AIMORA.PeriodicInitialization)
+            nothing
+        catch err
+            err
+        end
+        @test err_aper isa gc.CircuitPeriodicInitializationError
+        @test err_aper.diagnostic_code === :incommensurate_frequencies
+        @test err_aper.dominant_state_owner === :excitation_sources
 
         if !AIMORA.solver_available()
             @test AIMORA.initialize_model(st_acdcac) isa AIMORA.SolverUnavailableResult
@@ -247,6 +260,30 @@ using AIMORA
     end
 
     if AIMORA.solver_available()
+        rms_vec(v) = sqrt(sum(abs2, v) / length(v))
+        function signal_series(res, name::Symbol)
+            idx = findfirst(==(name), res.trace.signal_names)
+            idx === nothing && error("missing signal $(name) in $(res.trace.signal_names)")
+            return vec(res.trace.signal_values[idx, :])
+        end
+        function assert_full_restart_parity(res_rt, res_full)
+            @test res_rt.deterministic_signature_sha256 == res_full.deterministic_signature_sha256
+            @test res_rt.switching_event_count == res_full.switching_event_count
+            @test res_rt.maximum_kcl_residual_a == res_full.maximum_kcl_residual_a
+            @test res_rt.maximum_energy_balance_residual_j == res_full.maximum_energy_balance_residual_j
+            tr_rt, tr_full = res_rt.trace, res_full.trace
+            @test tr_rt.time_s == tr_full.time_s
+            @test tr_rt.node_voltage_v == tr_full.node_voltage_v
+            @test tr_rt.component_current_a == tr_full.component_current_a
+            @test tr_rt.signal_values == tr_full.signal_values
+            @test tr_rt.switch_conducting == tr_full.switch_conducting
+            @test tr_rt.stored_energy_j == tr_full.stored_energy_j
+            @test tr_rt.source_power_w == tr_full.source_power_w
+            @test tr_rt.dissipated_power_w == tr_full.dissipated_power_w
+            @test tr_rt.kcl_residual_a == tr_full.kcl_residual_a
+            @test tr_rt.energy_balance_residual_j == tr_full.energy_balance_residual_j
+        end
+
         @testset "Unseen Multi-Converter Topology A: Back-to-back AC-DC-AC link auto-init and exact restart" begin
             pol = AIMORA.ModelInitializationPolicy(
                 strategy=:automatic,
@@ -272,7 +309,7 @@ using AIMORA
             res_full = AIMORA.execute_circuit_study!(prep_full)
             @test res_full.maximum_kcl_residual_a < 1.0e-7
             @test res_full.switching_event_count > 40
-            @test res_rt.deterministic_signature_sha256 == res_full.deterministic_signature_sha256
+            assert_full_restart_parity(res_rt, res_full)
         end
 
         @testset "Unseen Multi-Converter Topology B: Custom 4-leg unbalanced inverter auto-init and exact restart" begin
@@ -300,7 +337,15 @@ using AIMORA
             res_full = AIMORA.execute_circuit_study!(prep_full)
             @test res_full.maximum_kcl_residual_a < 1.0e-7
             @test res_full.switching_event_count > 60
-            @test res_rt.deterministic_signature_sha256 == res_full.deterministic_signature_sha256
+            assert_full_restart_parity(res_rt, res_full)
+            # Quantitative active 4-leg neutral return under 12/24/24 Ohm unbalanced wye load
+            i_a_rms = rms_vec(signal_series(res_full, :i_a))
+            i_b_rms = rms_vec(signal_series(res_full, :i_b))
+            i_c_rms = rms_vec(signal_series(res_full, :i_c))
+            i_n_rms = rms_vec(signal_series(res_full, :i_n))
+            @test i_a_rms > 1.3 * i_b_rms
+            @test isapprox(i_b_rms, i_c_rms; rtol=0.15)
+            @test i_n_rms > 1.0
         end
 
         @testset "Unseen Multi-Converter Topology C: Parallel shared-DC interleaved converters with droop sharing" begin
@@ -328,7 +373,12 @@ using AIMORA
             res_full = AIMORA.execute_circuit_study!(prep_full)
             @test res_full.maximum_kcl_residual_a < 1.0e-7
             @test res_full.switching_event_count > 40
-            @test res_rt.deterministic_signature_sha256 == res_full.deterministic_signature_sha256
+            assert_full_restart_parity(res_rt, res_full)
+            # Quantitative current sharing across asymmetric 0.25 Ohm / 0.30 Ohm parallel filter branches
+            i1_rms = rms_vec(signal_series(res_full, :i_1))
+            i2_rms = rms_vec(signal_series(res_full, :i_2))
+            @test i1_rms > 1.0 && i2_rms > 1.0
+            @test abs(i1_rms - i2_rms) / max(i1_rms, i2_rms) < 0.25
         end
 
         @testset "Negative diagnostic: incommensurate multi-frequency circuit selects transient and refuses periodic" begin
@@ -336,7 +386,9 @@ using AIMORA
             @test init_tr.selection.selected_strategy === AIMORA.TransientInitialization
             res_aper = AIMORA.execute_circuit_study!(init_tr.prepared)
             @test res_aper.maximum_kcl_residual_a < 1.0e-8
-            @test_throws Exception AIMORA.initialize_model(st_aper; strategy=AIMORA.PeriodicInitialization)
+            @test_throws gc.CircuitPeriodicInitializationError AIMORA.initialize_model(
+                st_aper; strategy=AIMORA.PeriodicInitialization,
+            )
         end
     end
 end
