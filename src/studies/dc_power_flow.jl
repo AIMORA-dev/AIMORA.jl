@@ -2,7 +2,7 @@ module DCPowerFlowStudy
 
 using ..StudyCore
 import ..AIMORA
-using SHA: sha256
+using SHA
 
 export AC_LINEARIZED_CONTRACT_VERSION,
        PHYSICAL_DC_CONTRACT_VERSION,
@@ -502,32 +502,123 @@ end
 # Canonical Input Signatures & Invalidation
 # ---------------------------------------------------------------------------
 
-function _canonical_hash(payload)::String
-    return bytes2hex(sha256(repr(payload; context = :limit => false)))
+function _hash_u64!(ctx, buf::Vector{UInt8}, x::UInt64)
+    @inbounds for i in 1:8
+        buf[i] = UInt8((x >> (8 * (i - 1))) & 0xff)
+    end
+    SHA.update!(ctx, buf)
+    return nothing
 end
 
-function ac_linearized_signature(c::ACLinearizedPowerFlowCase)::String
-    return _canonical_hash((
-        "aimora.ac_linearized_power_flow",
-        AC_LINEARIZED_CONTRACT_VERSION,
-        c.revision,
-        c.base_mva,
-        c.frequency_hz,
-        c.buses,
-        c.branches,
-        c.settings,
-    ))
+@inline _hash_f64!(ctx, buf::Vector{UInt8}, x::Float64) =
+    _hash_u64!(ctx, buf, reinterpret(UInt64, iszero(x) ? 0.0 : x))
+
+@inline function _hash_opt_f64!(ctx, buf::Vector{UInt8}, x::Union{Nothing,Float64})
+    if x === nothing
+        _hash_u64!(ctx, buf, UInt64(0))
+    else
+        _hash_u64!(ctx, buf, UInt64(1))
+        _hash_f64!(ctx, buf, x)
+    end
+    return nothing
+end
+
+function _hash_str!(ctx, buf::Vector{UInt8}, s::AbstractString)
+    cu = codeunits(String(s))
+    _hash_u64!(ctx, buf, UInt64(length(cu)))
+    SHA.update!(ctx, cu)
+    return nothing
+end
+
+@inline _hash_sym!(ctx, buf::Vector{UInt8}, s::Symbol) = _hash_str!(ctx, buf, String(s))
+@inline _hash_bool!(ctx, buf::Vector{UInt8}, b::Bool) = _hash_u64!(ctx, buf, b ? UInt64(1) : UInt64(0))
+
+function ac_linearized_signature(
+    c::ACLinearizedPowerFlowCase;
+    p_gen_mw_override::Union{Nothing,AbstractVector{<:Real}} = nothing,
+    p_load_mw_override::Union{Nothing,AbstractVector{<:Real}} = nothing,
+    compute_ptdf_override::Union{Nothing,Bool} = nothing,
+)::String
+    ctx = SHA.SHA2_256_CTX()
+    buf = Vector{UInt8}(undef, 8)
+    _hash_str!(ctx, buf, "aimora.ac_linearized_power_flow.v2")
+    _hash_str!(ctx, buf, string(AC_LINEARIZED_CONTRACT_VERSION))
+    _hash_str!(ctx, buf, c.revision)
+    _hash_f64!(ctx, buf, c.base_mva)
+    _hash_f64!(ctx, buf, c.frequency_hz)
+    _hash_u64!(ctx, buf, UInt64(length(c.buses)))
+    @inbounds for i in eachindex(c.buses)
+        b = c.buses[i]
+        pg = p_gen_mw_override === nothing ? b.p_gen_mw : Float64(p_gen_mw_override[i])
+        pl = p_load_mw_override === nothing ? b.p_load_mw : Float64(p_load_mw_override[i])
+        _hash_str!(ctx, buf, b.id)
+        _hash_f64!(ctx, buf, b.nominal_kv)
+        _hash_sym!(ctx, buf, b.bus_type)
+        _hash_f64!(ctx, buf, pg)
+        _hash_f64!(ctx, buf, pl)
+        _hash_f64!(ctx, buf, b.g_shunt_mw)
+        _hash_f64!(ctx, buf, b.reference_angle_deg)
+        _hash_f64!(ctx, buf, b.slack_weight)
+    end
+    _hash_u64!(ctx, buf, UInt64(length(c.branches)))
+    @inbounds for br in c.branches
+        _hash_str!(ctx, buf, br.id)
+        _hash_str!(ctx, buf, br.from_bus)
+        _hash_str!(ctx, buf, br.to_bus)
+        _hash_f64!(ctx, buf, br.x_pu)
+        _hash_f64!(ctx, buf, br.tap_ratio)
+        _hash_f64!(ctx, buf, br.phase_shift_deg)
+        _hash_opt_f64!(ctx, buf, br.rating_mw)
+        _hash_bool!(ctx, buf, br.closed)
+    end
+    ptdf_flag = compute_ptdf_override === nothing ? c.settings.compute_ptdf : compute_ptdf_override
+    _hash_sym!(ctx, buf, c.settings.island_policy)
+    _hash_f64!(ctx, buf, c.settings.tolerance_pu)
+    _hash_bool!(ctx, buf, ptdf_flag)
+    return bytes2hex(SHA.digest!(ctx))
 end
 
 function physical_dc_signature(c::PhysicalDCNetworkCase)::String
-    return _canonical_hash((
-        "aimora.physical_dc_power_flow",
-        PHYSICAL_DC_CONTRACT_VERSION,
-        c.revision,
-        c.buses,
-        c.branches,
-        c.settings,
-    ))
+    ctx = SHA.SHA2_256_CTX()
+    buf = Vector{UInt8}(undef, 8)
+    _hash_str!(ctx, buf, "aimora.physical_dc_power_flow.v2")
+    _hash_str!(ctx, buf, string(PHYSICAL_DC_CONTRACT_VERSION))
+    _hash_str!(ctx, buf, c.revision)
+    _hash_u64!(ctx, buf, UInt64(length(c.buses)))
+    @inbounds for b in c.buses
+        _hash_str!(ctx, buf, b.id)
+        _hash_f64!(ctx, buf, b.nominal_v)
+        _hash_sym!(ctx, buf, b.bus_type)
+        _hash_f64!(ctx, buf, b.v_spec_v)
+        _hash_f64!(ctx, buf, b.p_gen_w)
+        _hash_f64!(ctx, buf, b.p_load_w)
+        _hash_f64!(ctx, buf, b.zip_z)
+        _hash_f64!(ctx, buf, b.zip_i)
+        _hash_f64!(ctx, buf, b.zip_p)
+        _hash_f64!(ctx, buf, b.g_shunt_s)
+        _hash_f64!(ctx, buf, b.droop_v_per_w)
+        _hash_f64!(ctx, buf, b.p_min_w)
+        _hash_f64!(ctx, buf, b.p_max_w)
+    end
+    _hash_u64!(ctx, buf, UInt64(length(c.branches)))
+    @inbounds for br in c.branches
+        _hash_str!(ctx, buf, br.id)
+        _hash_str!(ctx, buf, br.from_bus)
+        _hash_str!(ctx, buf, br.to_bus)
+        _hash_f64!(ctx, buf, br.r_ohm)
+        _hash_sym!(ctx, buf, br.kind)
+        _hash_f64!(ctx, buf, br.voltage_ratio)
+        _hash_opt_f64!(ctx, buf, br.ampacity_a)
+        _hash_bool!(ctx, buf, br.closed)
+    end
+    st = c.settings
+    _hash_u64!(ctx, buf, UInt64(st.max_iterations))
+    _hash_f64!(ctx, buf, st.current_tolerance_a)
+    _hash_f64!(ctx, buf, st.power_tolerance_w)
+    _hash_f64!(ctx, buf, st.voltage_tolerance_v)
+    _hash_f64!(ctx, buf, st.min_voltage_pu)
+    _hash_u64!(ctx, buf, UInt64(st.max_active_set_iterations))
+    return bytes2hex(SHA.digest!(ctx))
 end
 
 current_result(c::ACLinearizedPowerFlowCase, r::ACLinearizedPowerFlowResult)::Bool =
