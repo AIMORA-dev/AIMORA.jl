@@ -28,6 +28,7 @@ include("balanced_power_flow.jl")
 include("inertia_estimation.jl")
 include("phasor_dae_model_api.jl")
 include("rms_dynamics.jl")
+include("frequency_response.jl")
 
 @testset "public package isolation" begin
     for module_name in (
