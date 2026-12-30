@@ -410,7 +410,14 @@ struct SwitchingDetailedVSCHVDCStudy
     end
 end
 
-vsc_hvdc_signature(s::SwitchingDetailedVSCHVDCStudy) = s.signature_sha256
+function vsc_hvdc_signature(s::SwitchingDetailedVSCHVDCStudy)
+    return _hvdc_signature_hash(
+        :vsc_hvdc_v1, s.identity, s.pole_topology, s.terminals, s.dc_lines,
+        s.choppers, s.dc_fault,
+        detailed_chopper_semiconductor_signatures(s.detailed_semiconductor),
+        s.nominal_dc_voltage_v, s.timestep_s, s.start_time_s, s.stop_time_s,
+    )
+end
 
 struct VSCHVDCReadiness
     pole_topology::VSCHVDCPoleTopology

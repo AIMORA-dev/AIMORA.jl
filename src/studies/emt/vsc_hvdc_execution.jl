@@ -871,8 +871,30 @@ function advance_vsc_hvdc_system!(ig::VSCHVDCIntegrator)
 end
 
 function run_vsc_hvdc_system!(ig::VSCHVDCIntegrator; stop_time_s::Union{Nothing,Real}=nothing)
-    target_step = stop_time_s === nothing ? ig.total_steps :
-        min(ig.total_steps, round(Int, (Float64(stop_time_s) - ig.runtime.study.start_time_s) / ig.timestep_s))
+    ig.failed && throw(ArgumentError(
+        "VSC-HVDC integrator is terminally failed: $(ig.last_failure)",
+    ))
+    target_step = if stop_time_s === nothing
+        ig.total_steps
+    else
+        t_req = Float64(stop_time_s)
+        isfinite(t_req) || throw(ArgumentError("stop_time_s must be finite"))
+        t0 = ig.runtime.study.start_time_s
+        t_cur = t0 + ig.accepted_step_index * ig.timestep_s
+        t_req >= t_cur - 1.0e-12 * max(1.0, abs(t_cur)) || throw(ArgumentError(
+            "stop_time_s=$(t_req) precedes current integrator time $(t_cur)",
+        ))
+        t_req <= ig.runtime.study.stop_time_s + 1.0e-12 * max(1.0, abs(ig.runtime.study.stop_time_s)) ||
+            throw(ArgumentError(
+                "stop_time_s=$(t_req) exceeds configured study stop_time_s=$(ig.runtime.study.stop_time_s)",
+            ))
+        raw_steps = (t_req - t0) / ig.timestep_s
+        step_idx = round(Int, raw_steps)
+        isapprox(raw_steps, step_idx; atol=1.0e-9, rtol=1.0e-9) || throw(ArgumentError(
+            "stop_time_s=$(t_req) is not commensurate with start_time_s=$(t0) and timestep_s=$(ig.timestep_s)",
+        ))
+        step_idx
+    end
     while ig.accepted_step_index < target_step && !ig.completed && !ig.failed
         advance_vsc_hvdc_system!(ig)
     end
@@ -896,7 +918,7 @@ function vsc_hvdc_trace(ig::VSCHVDCIntegrator)
         rec.stored_energy_j[1:n],
         rec.kcl_residual_a[1:n],
         rec.energy_balance_residual_j[1:n],
-        n,
+        ig.accepted_step_index,
     )
 end
 
@@ -955,6 +977,9 @@ function execute_general_model_initialization(
     policy::parentmodule(@__MODULE__).ModelInitializationPolicy;
     periodic_warmup_steps::Int=20,
 )
+    periodic_warmup_steps >= 0 || throw(ArgumentError(
+        "periodic_warmup_steps must be nonnegative (got $(periodic_warmup_steps))",
+    ))
     engine = parentmodule(@__MODULE__)
     sel = engine.select_initialization_strategy(
         study;
@@ -981,6 +1006,7 @@ function execute_general_model_initialization(
         strategy=sel.selected_strategy,
         status=:warmup_only,
         warmup_steps=steps,
+        accepted_steps=ig.accepted_step_index,
         terminal_dc_voltage_v=vdc_vec,
         last_kcl_residual_a=ig.runtime.last_kcl_residual_a,
         signature_sha256=VSCHVDCSystems.vsc_hvdc_signature(study),

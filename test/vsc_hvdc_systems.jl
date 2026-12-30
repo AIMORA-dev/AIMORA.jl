@@ -372,5 +372,76 @@ end
                 @test tr_a.chopper_energy_j == tr_b.chopper_energy_j
             end
         end
+
+        @testset "Input validation, live signature mutation rejection, and zero-step trace indexing" begin
+            ig_val = E.prepare_vsc_hvdc_system(study_bipole)
+            # Zero-step trace before advancing uses accepted_step_index (0) cleanly
+            tr0 = E.vsc_hvdc_trace(ig_val)
+            @test ig_val.accepted_step_index == 0
+            @test tr0.time_s == [0.0]
+
+            # Zero warmup steps reports 0 (never -1), negative periodic_warmup_steps is refused
+            init0 = AIMORA.initialize_model(study_bipole; periodic_warmup_steps=0)
+            @test init0.report.warmup_steps == 0
+            @test_throws ArgumentError AIMORA.initialize_model(study_bipole; periodic_warmup_steps=-1)
+
+            # Advance slightly, then verify backward / non-finite / non-commensurate stop_time_s throws without mutating state
+            E.run_vsc_hvdc_system!(ig_val; stop_time_s=0.05e-3)
+            t_before = ig_val.runtime.time_s
+            step_before = ig_val.accepted_step_index
+            @test_throws ArgumentError E.run_vsc_hvdc_system!(ig_val; stop_time_s=t_before - 5.0e-6)
+            @test_throws ArgumentError E.run_vsc_hvdc_system!(ig_val; stop_time_s=NaN)
+            @test_throws ArgumentError E.run_vsc_hvdc_system!(ig_val; stop_time_s=Inf)
+            @test_throws ArgumentError E.run_vsc_hvdc_system!(ig_val; stop_time_s=t_before + 3.75e-6)
+            @test ig_val.runtime.time_s == t_before
+            @test ig_val.accepted_step_index == step_before
+
+            # In-place mutation of expected_study.dc_lines or terminals must change live signature and fail checkpoint verification
+            mktempdir() do dir
+                ckpt = joinpath(dir, "hvdc_mut.ckpt")
+                E.write_vsc_hvdc_checkpoint(ckpt, ig_val)
+                # Unchanged study replays cleanly
+                ig_ok = E.read_vsc_hvdc_checkpoint(ckpt; expected_study=study_bipole)
+                @test ig_ok.accepted_step_index == step_before
+                # In-place line edit must fail
+                mut_line_study = deepcopy(study_bipole)
+                orig_line = mut_line_study.dc_lines[1]
+                mut_line_study.dc_lines[1] = HV.DCLineSegmentSpec(
+                    identity=orig_line.identity,
+                    from_terminal=orig_line.from_terminal,
+                    to_terminal=orig_line.to_terminal,
+                    length_km=orig_line.length_km,
+                    resistance_ohm=orig_line.resistance_ohm * 1.5,
+                    inductance_h=orig_line.inductance_h,
+                    shunt_capacitance_f=orig_line.shunt_capacitance_f,
+                    return_resistance_ohm=orig_line.return_resistance_ohm,
+                    return_inductance_h=orig_line.return_inductance_h,
+                    breaker_technology=orig_line.breaker_technology,
+                    breaker_overcurrent_trip_a=orig_line.breaker_overcurrent_trip_a,
+                )
+                @test HV.vsc_hvdc_signature(mut_line_study) != HV.vsc_hvdc_signature(study_bipole)
+                @test_throws ArgumentError E.read_vsc_hvdc_checkpoint(ckpt; expected_study=mut_line_study)
+                # In-place terminal edit must also fail
+                mut_term_study = deepcopy(study_bipole)
+                orig_term = mut_term_study.terminals[1]
+                mut_term_study.terminals[1] = HV.VSCHVDCTerminalSpec(
+                    identity=orig_term.identity,
+                    vsc_parameters=orig_term.vsc_parameters,
+                    plant_request=orig_term.plant_request,
+                    control_mode=orig_term.control_mode,
+                    active_power_reference_w=orig_term.active_power_reference_w,
+                    reactive_power_reference_var=orig_term.reactive_power_reference_var,
+                    dc_voltage_reference_v=orig_term.dc_voltage_reference_v,
+                    dc_droop_gain_w_per_v=orig_term.dc_droop_gain_w_per_v,
+                    ac_frequency_hz=orig_term.ac_frequency_hz,
+                    ac_source_phase_peak_voltage_v=orig_term.ac_source_phase_peak_voltage_v,
+                    ac_source_resistance_ohm=orig_term.ac_source_resistance_ohm * 1.25,
+                    ac_source_inductance_h=orig_term.ac_source_inductance_h,
+                    dc_capacitance_f=orig_term.dc_capacitance_f,
+                )
+                @test HV.vsc_hvdc_signature(mut_term_study) != HV.vsc_hvdc_signature(study_bipole)
+                @test_throws ArgumentError E.read_vsc_hvdc_checkpoint(ckpt; expected_study=mut_term_study)
+            end
+        end
     end
 end
