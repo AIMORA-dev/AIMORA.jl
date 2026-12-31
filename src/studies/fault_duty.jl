@@ -46,6 +46,13 @@ struct StandardReference
             :iec_61660_dc,
             :time_domain_dc,
             :fault_location,
+            :protection_coordination,
+            :arc_flash,
+            :harmonic_analysis,
+            :opf,
+            :contingency_security,
+            :hosting_capacity,
+            :hybrid_emt_phasor,
         ) || throw(ArgumentError("unsupported standard method_family: $method_family"))
         conformance_claim in (
             :analytical_implementation,
