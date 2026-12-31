@@ -1034,7 +1034,8 @@ function residual!(fx, fy, m::RMSNetworkDynamicModel, x_loc, y_loc, z_loc, _xg, 
     # 5. Grid-following / grid-forming IBRs and BESS FFR sites
     if !isempty(m.ibrs)
         omega_coi = 1.0 + df_coi
-        @inbounds for ib in m.ibrs
+        fleet_alloc = _compute_fleet_ffr_dispatch(m.ibrs, x_loc, omega_coi, m.frequency_hz)
+        @inbounds for (ii, ib) in enumerate(m.ibrs)
             b = ib.bus_idx
             Vr = y_loc[2 * b - 1]
             Vi = y_loc[2 * b]
@@ -1047,7 +1048,8 @@ function residual!(fx, fy, m::RMSNetworkDynamicModel, x_loc, y_loc, z_loc, _xg, 
                 Vi,
                 omega_coi,
                 m.frequency_hz,
-                m.omega_s,
+                m.omega_s;
+                p_req_override_mw = fleet_alloc[ii],
             )
             fy[2 * b - 1] += out.kcl_r
             fy[2 * b]     += out.kcl_i
@@ -1381,14 +1383,18 @@ function jacobian_triplets!(
         push!(tr.gy_I, ib); push!(tr.gy_J, ib); push!(tr.gy_V, (gip - gi0) / ei)
     end
 
-    # 4. Local sparse IBR/BESS blocks (6-7 states + 2 terminal bus voltages + optional shared COI coupling)
+    # 4. Local sparse IBR/BESS blocks (6-7 states + 2 terminal bus voltages + optional shared COI fleet coupling)
     if !isempty(m.ibrs)
         omega_coi = 1.0 + df_coi
+        fleet_alloc0 = _compute_fleet_ffr_dispatch(m.ibrs, x_loc, omega_coi, m.frequency_hz)
         ke_den = 0.0
         for mc in m.machines
             z_loc[mc.z_online_idx] > 0.5 && (ke_den += mc.spec.h_s * mc.spec.mva_base)
         end
-        for ib in m.ibrs
+        has_shared_fleet = any(ib -> ib.spec.ffr.sensing === :shared_coi && ib.spec.ffr.mode !== :none, m.ibrs)
+        fleet_alloc_w = has_shared_fleet ? _compute_fleet_ffr_dispatch(m.ibrs, x_loc, omega_coi + 1.0e-7, m.frequency_hz) : fleet_alloc0
+        x_pert = has_shared_fleet ? collect(Float64, x_loc) : Float64[]
+        for (ii, ib) in enumerate(m.ibrs)
             nx_i = ib.nx_local
             b = ib.bus_idx
             rb, ibus = y_off + 2 * b - 1, y_off + 2 * b
@@ -1397,12 +1403,30 @@ function jacobian_triplets!(
             xi = Float64[x_loc[ib.x_offset + j] for j in 1:nx_i]
             fx0 = zeros(Float64, nx_i)
             fxp = zeros(Float64, nx_i)
-            o0 = _eval_ibr_local!(fx0, ib, xi, Vr, Vi, omega_coi, m.frequency_hz, m.omega_s)
+            o0 = _eval_ibr_local!(fx0, ib, xi, Vr, Vi, omega_coi, m.frequency_hz, m.omega_s; p_req_override_mw = fleet_alloc0[ii])
 
             for j in 1:nx_i
                 eps_j = 1.0e-7 * max(1.0, abs(xi[j]))
                 old = xi[j]; xi[j] = old + eps_j
-                op = _eval_ibr_local!(fxp, ib, xi, Vr, Vi, omega_coi, m.frequency_hz, m.omega_s)
+                p_ov = fleet_alloc0[ii]
+                if has_shared_fleet && !isnan(p_ov) && (j == nx_i || j == nx_i - 2)
+                    x_pert[ib.x_offset + j] = old + eps_j
+                    fa_p = _compute_fleet_ffr_dispatch(m.ibrs, x_pert, omega_coi, m.frequency_hz)
+                    p_ov = fa_p[ii]
+                    # Also stamp cross-site fleet redistribution derivatives df_other / d(xi[j])
+                    col_x_cross = x_off + ib.x_offset + j
+                    for (jj, ib_o) in enumerate(m.ibrs)
+                        jj == ii && continue
+                        isnan(fleet_alloc0[jj]) && continue
+                        dp_cross = (fa_p[jj] - fleet_alloc0[jj]) / eps_j
+                        if abs(dp_cross) > 1.0e-12
+                            row_ffr_o = x_off + ib_o.x_offset + (ib_o.spec.control_mode === :gfl ? 6 : 5)
+                            push!(tr.fx_I, row_ffr_o); push!(tr.fx_J, col_x_cross); push!(tr.fx_V, dp_cross)
+                        end
+                    end
+                    x_pert[ib.x_offset + j] = old
+                end
+                op = _eval_ibr_local!(fxp, ib, xi, Vr, Vi, omega_coi, m.frequency_hz, m.omega_s; p_req_override_mw = p_ov)
                 xi[j] = old
                 col_x = x_off + ib.x_offset + j
                 for i in 1:nx_i
@@ -1416,7 +1440,7 @@ function jacobian_triplets!(
             end
 
             er = 1.0e-7 * max(1.0, abs(Vr))
-            op_r = _eval_ibr_local!(fxp, ib, xi, Vr + er, Vi, omega_coi, m.frequency_hz, m.omega_s)
+            op_r = _eval_ibr_local!(fxp, ib, xi, Vr + er, Vi, omega_coi, m.frequency_hz, m.omega_s; p_req_override_mw = fleet_alloc0[ii])
             for i in 1:nx_i
                 val = (fxp[i] - fx0[i]) / er
                 val != 0.0 && (push!(tr.fy_I, x_off + ib.x_offset + i); push!(tr.fy_J, rb); push!(tr.fy_V, val))
@@ -1425,7 +1449,7 @@ function jacobian_triplets!(
             push!(tr.gy_I, ibus); push!(tr.gy_J, rb); push!(tr.gy_V, (op_r.kcl_i - o0.kcl_i) / er)
 
             ei = 1.0e-7 * max(1.0, abs(Vi))
-            op_i = _eval_ibr_local!(fxp, ib, xi, Vr, Vi + ei, omega_coi, m.frequency_hz, m.omega_s)
+            op_i = _eval_ibr_local!(fxp, ib, xi, Vr, Vi + ei, omega_coi, m.frequency_hz, m.omega_s; p_req_override_mw = fleet_alloc0[ii])
             for i in 1:nx_i
                 val = (fxp[i] - fx0[i]) / ei
                 val != 0.0 && (push!(tr.fy_I, x_off + ib.x_offset + i); push!(tr.fy_J, ibus); push!(tr.fy_V, val))
@@ -1436,7 +1460,7 @@ function jacobian_triplets!(
             # Shared-COI fleet feedback coupling df_ibr / d(omega_mc)
             if ib.spec.ffr.sensing === :shared_coi && ib.spec.ffr.mode !== :none && ke_den > 0.0
                 ew = 1.0e-7
-                _eval_ibr_local!(fxp, ib, xi, Vr, Vi, omega_coi + ew, m.frequency_hz, m.omega_s)
+                _eval_ibr_local!(fxp, ib, xi, Vr, Vi, omega_coi + ew, m.frequency_hz, m.omega_s; p_req_override_mw = fleet_alloc_w[ii])
                 for mc in m.machines
                     z_loc[mc.z_online_idx] > 0.5 || continue
                     w_frac = (mc.spec.h_s * mc.spec.mva_base) / ke_den
@@ -2280,6 +2304,22 @@ function initialize_rms_dynamics(c::RMSDynamicsCase, op::BalancedOperatingPointR
     return init_res
 end
 
+function _rms_event_payload_digest(ev::RMSEventSpec)::String
+    ctx = SHA.SHA2_256_CTX()
+    buf = Vector{UInt8}(undef, 8)
+    for s in (String(ev.kind), ev.target_id)
+        cu = codeunits(s)
+        SHA.update!(ctx, reinterpret(UInt8, [htol(UInt64(length(cu)))]))
+        SHA.update!(ctx, cu)
+    end
+    for x in (ev.r_fault_pu, ev.x_fault_pu, ev.delta_p_mw, ev.delta_q_mvar, ev.tap_multiplier, ev.delta_setpoint)
+        v = x == 0.0 ? 0.0 : Float64(x)
+        buf .= reinterpret(UInt8, [htol(reinterpret(UInt64, v))])
+        SHA.update!(ctx, buf)
+    end
+    return bytes2hex(SHA.digest!(ctx))
+end
+
 function _build_scheduled_events(c::RMSDynamicsCase, m::RMSNetworkDynamicModel)::Vector{ScheduledDAEEvent}
     bus_map = Dict{String,Int}(bid => i for (i, bid) in enumerate(m.bus_ids))
     br_map = Dict{String,Int}(br.id => i for (i, br) in enumerate(m.branches))
@@ -2288,53 +2328,54 @@ function _build_scheduled_events(c::RMSDynamicsCase, m::RMSNetworkDynamicModel):
     base_mva = m.base_mva
     out = ScheduledDAEEvent[]
     for ev in c.events
+        pdig = _rms_event_payload_digest(ev)
         if ev.kind === :bus_fault
             bi = bus_map[ev.target_id]
             yf = inv(ComplexF64(ev.r_fault_pu, ev.x_fault_pu))
             gf, bf = real(yf), imag(yf)
             zg, zb = _z_fault_g(m, bi), _z_fault_b(m, bi)
-            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zg] += gf; z[zb] += bf; nothing)))
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, payload_digest = pdig, apply! = (_x, _y, z, _t) -> (z[zg] += gf; z[zb] += bf; nothing)))
         elseif ev.kind === :clear_fault
             bi = bus_map[ev.target_id]
             zg, zb = _z_fault_g(m, bi), _z_fault_b(m, bi)
-            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zg] = 0.0; z[zb] = 0.0; nothing)))
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, payload_digest = pdig, apply! = (_x, _y, z, _t) -> (z[zg] = 0.0; z[zb] = 0.0; nothing)))
         elseif ev.kind === :branch_trip
             ki = br_map[ev.target_id]
             zk = _z_branch(m, ki)
-            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zk] = 0.0; nothing)))
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, payload_digest = pdig, apply! = (_x, _y, z, _t) -> (z[zk] = 0.0; nothing)))
         elseif ev.kind === :branch_reclose
             ki = br_map[ev.target_id]
             zk = _z_branch(m, ki)
-            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zk] = 1.0; nothing)))
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, payload_digest = pdig, apply! = (_x, _y, z, _t) -> (z[zk] = 1.0; nothing)))
         elseif ev.kind === :generator_trip
             mi = mc_map[ev.target_id]
             zm = _z_mach(m, mi)
-            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zm] = 0.0; nothing)))
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, payload_digest = pdig, apply! = (_x, _y, z, _t) -> (z[zm] = 0.0; nothing)))
         elseif ev.kind === :load_step
             bi = bus_map[ev.target_id]
             zdp = _z_load_dp(m, bi)
             zdq = _z_load_dq(m, bi)
             dp_pu = ev.delta_p_mw / base_mva
             dq_pu = ev.delta_q_mvar / base_mva
-            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zdp] += dp_pu; z[zdq] += dq_pu; nothing)))
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, payload_digest = pdig, apply! = (_x, _y, z, _t) -> (z[zdp] += dp_pu; z[zdq] += dq_pu; nothing)))
         elseif ev.kind === :facts_block
             fc = fc_map[ev.target_id]
             zb = fc.z_block_idx
-            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zb] = 1.0; nothing)))
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, payload_digest = pdig, apply! = (_x, _y, z, _t) -> (z[zb] = 1.0; nothing)))
         elseif ev.kind === :facts_unblock
             fc = fc_map[ev.target_id]
             zb = fc.z_block_idx
-            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zb] = 0.0; nothing)))
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, payload_digest = pdig, apply! = (_x, _y, z, _t) -> (z[zb] = 0.0; nothing)))
         elseif ev.kind === :facts_tap_step
             fc = fc_map[ev.target_id]
             zt = fc.z_tap_idx
             tm = ev.tap_multiplier
-            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zt] = tm; nothing)))
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, payload_digest = pdig, apply! = (_x, _y, z, _t) -> (z[zt] = tm; nothing)))
         elseif ev.kind === :facts_setpoint_step
             fc = fc_map[ev.target_id]
             zs = fc.z_setpoint_idx
             ds = ev.delta_setpoint
-            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zs] += ds; nothing)))
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, payload_digest = pdig, apply! = (_x, _y, z, _t) -> (z[zs] += ds; nothing)))
         end
     end
     return out
@@ -2493,6 +2534,7 @@ function _extract_rms_result(
         end
 
         bess_sum = 0.0
+        fleet_alloc_t = isempty(m.ibrs) ? Float64[] : _compute_fleet_ffr_dispatch(m.ibrs, xt, omega_coi, m.frequency_hz)
         for (ii, ib) in enumerate(m.ibrs)
             b = ib.bus_idx
             vr, vi = yt[2 * b - 1], yt[2 * b]
@@ -2505,7 +2547,8 @@ function _extract_rms_result(
                 vi,
                 omega_coi,
                 m.frequency_hz,
-                m.omega_s,
+                m.omega_s;
+                p_req_override_mw = fleet_alloc_t[ii],
             )
             ibr_preq[ii, ti] = out.p_req_mw
             ibr_pdel[ii, ti] = out.p_deliv_mw
@@ -2646,12 +2689,19 @@ struct RMSCCTResult
     cct_estimate_s::Float64
     bracket_found::Bool
     evaluations::Int
+    status::Symbol                # :bracketed, :unbracketed, :indeterminate
+    indeterminate_reason::String
 end
+
+RMSCCTResult(fb::String, ft::Float64, lo::Float64, hi::Float64, est::Float64, bf::Bool, ev::Int) =
+    RMSCCTResult(fb, ft, lo, hi, est, bf, ev, bf ? :bracketed : :unbracketed, "")
 
 """
 Compute Critical Clearing Time (CCT) by deterministic bisection over clearing time
 `t_clear = t_fault + dt_clear` for a three-phase fault at `fault_bus` (with optional
-post-fault `trip_branch_id`).
+post-fault `trip_branch_id`). Distinguishes physical angle instability from solver
+nonconvergence: any nonconverged evaluation returns `status === :indeterminate`
+with `bracket_found = false` and `cct_estimate_s = NaN`.
 """
 function compute_critical_clearing_time(
     base_case::RMSDynamicsCase,
@@ -2680,7 +2730,7 @@ function compute_critical_clearing_time(
     tol = Float64(tolerance_s)
     evals = 0
 
-    function is_stable_for(dt_clear::Float64)::Bool
+    function classify_clearing(dt_clear::Float64)::Tuple{Symbol,String}
         evals += 1
         evs = RMSEventSpec[
             RMSEventSpec(id = "cct_fault", time_s = t_f, kind = :bus_fault, target_id = fault_bus, r_fault_pu = r_fault_pu, x_fault_pu = x_fault_pu, priority = 1),
@@ -2705,24 +2755,36 @@ function compute_critical_clearing_time(
             dae_settings = base_case.dae_settings,
         )
         res = run_rms_dynamics(sc, op; stability_angle_limit_deg = stability_angle_limit_deg)
-        return res.stable
+        if res.status !== :converged
+            return (:indeterminate, "solver nonconvergence (status=$(res.status)) at dt_clear=$(dt_clear) s: $(res.failure_message)")
+        end
+        return (res.stable ? :stable : :unstable, "")
     end
 
-    st_lo = is_stable_for(lo)
-    st_hi = is_stable_for(hi)
-    if !st_lo || st_hi
-        return RMSCCTResult(String(fault_bus), t_f, lo, hi, st_lo ? hi : lo, false, evals)
+    st_lo, msg_lo = classify_clearing(lo)
+    if st_lo === :indeterminate
+        return RMSCCTResult(String(fault_bus), t_f, lo, hi, NaN, false, evals, :indeterminate, msg_lo)
+    end
+    st_hi, msg_hi = classify_clearing(hi)
+    if st_hi === :indeterminate
+        return RMSCCTResult(String(fault_bus), t_f, lo, hi, NaN, false, evals, :indeterminate, msg_hi)
+    end
+    if st_lo !== :stable || st_hi === :stable
+        return RMSCCTResult(String(fault_bus), t_f, lo, hi, st_lo === :stable ? hi : lo, false, evals, :unbracketed, "")
     end
 
     while (hi - lo) > tol
         mid = 0.5 * (lo + hi)
-        if is_stable_for(mid)
+        st_m, msg_m = classify_clearing(mid)
+        if st_m === :indeterminate
+            return RMSCCTResult(String(fault_bus), t_f, lo, hi, NaN, false, evals, :indeterminate, msg_m)
+        elseif st_m === :stable
             lo = mid
         else
             hi = mid
         end
     end
-    return RMSCCTResult(String(fault_bus), t_f, lo, hi, 0.5 * (lo + hi), true, evals)
+    return RMSCCTResult(String(fault_bus), t_f, lo, hi, 0.5 * (lo + hi), true, evals, :bracketed, "")
 end
 
 struct RMSContingencyBatchResult

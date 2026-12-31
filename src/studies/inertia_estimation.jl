@@ -663,7 +663,9 @@ function reconstruct_bess_power(
     time_s::AbstractVector{<:Real},
     frequency_hz::AbstractVector{<:Real},
     f_ref_hz::Real,
-    models::AbstractVector{BESSAttributionModel},
+    models::AbstractVector{BESSAttributionModel};
+    causal_derivative::Bool = false,
+    latch_step::Bool = true,
 )
     n = length(time_s)
     length(frequency_hz) == n || throw(ArgumentError("time_s and frequency_hz must match in length"))
@@ -672,14 +674,21 @@ function reconstruct_bess_power(
     f = Float64.(frequency_hz)
     f0 = Float64(f_ref_hz)
 
-    # Compute smooth finite-difference df/dt for derivative virtual inertia
+    # Compute df/dt: centered (1-sample lookahead latency = +dt) or causal backward (0 lookahead)
     dfdt = zeros(Float64, n)
     if n >= 2
-        dfdt[1] = (f[2] - f[1]) / (t[2] - t[1])
-        for k in 2:(n - 1)
-            dfdt[k] = (f[k + 1] - f[k - 1]) / (t[k + 1] - t[k - 1])
+        if causal_derivative
+            dfdt[1] = 0.0
+            for k in 2:n
+                dfdt[k] = (f[k] - f[k - 1]) / (t[k] - t[k - 1])
+            end
+        else
+            dfdt[1] = (f[2] - f[1]) / (t[2] - t[1])
+            for k in 2:(n - 1)
+                dfdt[k] = (f[k + 1] - f[k - 1]) / (t[k + 1] - t[k - 1])
+            end
+            dfdt[n] = (f[n] - f[n - 1]) / (t[n] - t[n - 1])
         end
-        dfdt[n] = (f[n] - f[n - 1]) / (t[n] - t[n - 1])
     end
 
     p_total = zeros(Float64, n)
@@ -696,13 +705,21 @@ function reconstruct_bess_power(
             else
                 0.0
             end
-            # Step FFR (latched once |df| exceeds step_trigger_hz)
-            if m.step_mw != 0.0 && abs_df >= m.step_trigger_hz && step_latched == 0.0
-                step_latched = -sign(df) * m.step_mw
+            # Step FFR (latched once |df| exceeds step_trigger_hz, or unlatched instantaneous)
+            p_step = 0.0
+            if m.step_mw != 0.0
+                if latch_step
+                    if abs_df >= m.step_trigger_hz && step_latched == 0.0
+                        step_latched = -sign(df) * m.step_mw
+                    end
+                    p_step = step_latched
+                else
+                    p_step = abs_df >= m.step_trigger_hz ? (-sign(df) * m.step_mw) : 0.0
+                end
             end
             # Derivative virtual inertia: P_vi = -K_d * df/dt
             p_vi = -m.virtual_inertia_mws_per_hz * dfdt[k]
-            p_cmd = clamp(p_droop + step_latched + p_vi, -m.rated_mw, m.rated_mw)
+            p_cmd = clamp(p_droop + p_step + p_vi, -m.rated_mw, m.rated_mw)
             if k == 1 || m.time_constant_s <= 0.0
                 p_state = p_cmd
             else

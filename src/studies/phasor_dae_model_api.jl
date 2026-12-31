@@ -112,15 +112,20 @@ struct ScheduledDAEEvent
     time_s::Float64
     priority::Int
     apply!::Function     # (x::Vector{Float64}, y::Vector{Float64}, z::Vector{Float64}, t::Float64) -> Nothing
+    payload_digest::String
 end
+
+ScheduledDAEEvent(id::String, time_s::Float64, priority::Int, apply!::Function) =
+    ScheduledDAEEvent(id, time_s, priority, apply!, "")
 
 function ScheduledDAEEvent(;
     id::AbstractString,
     time_s::Real,
     priority::Integer = 0,
     apply!::Function,
+    payload_digest::AbstractString = "",
 )
-    return ScheduledDAEEvent(String(id), Float64(time_s), Int(priority), apply!)
+    return ScheduledDAEEvent(String(id), Float64(time_s), Int(priority), apply!, String(payload_digest))
 end
 
 struct DAEBlockTriplets
@@ -875,11 +880,16 @@ function _h_model_value!(ctx, buf::Vector{UInt8}, v)
         end
     elseif v === nothing
         _h_u64!(ctx, buf, UInt64(0))
+    elseif v isa Type || v isa Module
+        _h_str!(ctx, buf, string(v))
     else
         T = typeof(v)
         _h_str!(ctx, buf, string(T))
         for fn in fieldnames(T)
-            _h_model_value!(ctx, buf, getfield(v, fn))
+            if isdefined(v, fn)
+                _h_str!(ctx, buf, String(fn))
+                _h_model_value!(ctx, buf, getfield(v, fn))
+            end
         end
     end
     return nothing
@@ -919,6 +929,10 @@ function dae_problem_signature(p::PhasorDAEProblem)::String
         _h_str!(ctx, buf, ev.id)
         _h_f64!(ctx, buf, ev.time_s)
         _h_u64!(ctx, buf, reinterpret(UInt64, Int64(ev.priority)))
+        _h_str!(ctx, buf, ev.payload_digest)
+        # Hash apply! closure type and captured parameters so mutating target/MW
+        # with unchanged ID/time/priority/revision strictly invalidates checkpoints.
+        _h_model_value!(ctx, buf, ev.apply!)
     end
     st = p.settings
     _h_str!(ctx, buf, String(st.method))
