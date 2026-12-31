@@ -40,6 +40,7 @@ include("state_estimation.jl")
 include("dynamic_state_estimation.jl")
 include("short_circuit_iec.jl")
 include("short_circuit_ansi.jl")
+include("short_circuit_unbalanced.jl")
 
 @testset "public package isolation" begin
     for module_name in (
