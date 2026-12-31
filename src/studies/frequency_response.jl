@@ -13,6 +13,7 @@ using ..InertiaEstimationStudy: BESSAttributionModel,
                                 InertiaEstimationSettings,
                                 PMUStream,
                                 RegionalBalanceStreams,
+                                reconstruct_bess_power,
                                 run_inertia_estimation
 
 export FREQUENCY_RESPONSE_CONTRACT_VERSION,
@@ -489,15 +490,25 @@ struct BESSAttributionComparison
     omitted::InertiaEstimationResult
     true_h_post_s::Float64
     true_ke_post_mws::Float64
-    reconstruction_rmse_mw::Float64
-    reconstruction_max_abs_mw::Float64
+    reconstruction_rmse_mw::Float64          # Primary RMSE on actual estimator input series (centered + latched)
+    reconstruction_max_abs_mw::Float64       # Primary max |err| on actual estimator input series
+    estimator_lookahead_latency_s::Float64   # Disclosed 1-sample centered-derivative lookahead (+dt_pmu_s)
+    p_bess_reconstructed_actual_mw::Vector{Float64}
+    actual_reconstruction_error_mw::Vector{Float64}
+    p_bess_reconstructed_causal_mw::Vector{Float64}
+    causal_reconstruction_error_mw::Vector{Float64}
+    causal_reconstruction_rmse_mw::Float64   # Causal backward-difference, unlatched-step comparison (0 lookahead)
+    causal_reconstruction_max_abs_mw::Float64
 end
 
 """
 Run `AIMORA.InertiaEstimationStudy` on the exact same fixed 20 ms simulated PMU
 record under `:measured`, `:reconstructed`, and `:omitted` BESS attribution modes,
-quantifying BESS power reconstruction error and physical vs apparent inertia
-separation.
+retaining both the actual estimator input reconstruction (centered derivative with
+disclosed 1-sample lookahead latency `+dt_pmu_s` and latched step) and a strictly
+causal backward-difference unlatched comparison on the exact same saved record.
+Primary `reconstruction_rmse_mw` and `reconstruction_max_abs_mw` are computed
+strictly on the actual estimator input series (`r_rec.bess_used_mw`).
 """
 function run_bess_attribution_on_pmu_record(
     rec::SimulatedPMU20msRecord,
@@ -548,29 +559,26 @@ function run_bess_attribution_on_pmu_record(
     r_rec  = _run_mode(:reconstructed)
     r_omit = _run_mode(:omitted)
 
-    # Quantify independent BESS power reconstruction error against metered BESS power
-    p_recon = zeros(Float64, length(rec.time_s))
-    dt = rec.dt_pmu_s
-    for bm in bess_models
-        p_st = 0.0
-        for k in eachindex(rec.time_s)
-            df = rec.coi_frequency_hz[k] - rec.nominal_frequency_hz
-            df_dt = k == 1 ? 0.0 : (rec.coi_frequency_hz[k] - rec.coi_frequency_hz[k - 1]) / dt
-            df_db = abs(df) <= bm.deadband_hz ? 0.0 : (df > 0.0 ? df - bm.deadband_hz : df + bm.deadband_hz)
-            p_step = (bm.step_mw != 0.0 && abs(df) >= bm.step_trigger_hz) ? (df < 0.0 ? bm.step_mw : -bm.step_mw) : 0.0
-            p_cmd = clamp(p_step - bm.droop_mw_per_hz * df_db - bm.virtual_inertia_mws_per_hz * df_dt, -bm.rated_mw, bm.rated_mw)
-            if bm.time_constant_s > 0.0 && k > 1
-                a = 1.0 - exp(-dt / bm.time_constant_s)
-                p_st = p_st + a * (p_cmd - p_st)
-            else
-                p_st = p_cmd
-            end
-            p_recon[k] += p_st
-        end
-    end
-    err_mw = p_recon .- rec.p_bess_metered_mw
-    rmse_mw = sqrt(mean(abs2, err_mw))
-    max_mw = maximum(abs, err_mw)
+    # Actual estimator input series (identical to r_rec.bess_used_mw: centered df/dt with +dt_pmu_s lookahead, latched step)
+    p_actual = reconstruct_bess_power(
+        rec.time_s, rec.coi_frequency_hz, rec.nominal_frequency_hz, bess_models;
+        causal_derivative = false, latch_step = true,
+    )
+    err_actual = p_actual .- rec.p_bess_metered_mw
+    rmse_actual = sqrt(mean(abs2, err_actual))
+    max_actual = maximum(abs, err_actual)
+
+    # Strictly causal comparison series (backward df/dt with 0 lookahead, unlatched step)
+    p_causal = reconstruct_bess_power(
+        rec.time_s, rec.coi_frequency_hz, rec.nominal_frequency_hz, bess_models;
+        causal_derivative = true, latch_step = false,
+    )
+    err_causal = p_causal .- rec.p_bess_metered_mw
+    rmse_causal = sqrt(mean(abs2, err_causal))
+    max_causal = maximum(abs, err_causal)
+
+    has_deriv = any(bm -> bm.virtual_inertia_mws_per_hz != 0.0, bess_models)
+    lookahead_s = has_deriv ? rec.dt_pmu_s : 0.0
 
     return BESSAttributionComparison(
         r_meas,
@@ -578,8 +586,15 @@ function run_bess_attribution_on_pmu_record(
         r_omit,
         rec.ke_post_mws / rec.base_mva,
         rec.ke_post_mws,
-        rmse_mw,
-        max_mw,
+        rmse_actual,
+        max_actual,
+        lookahead_s,
+        p_actual,
+        err_actual,
+        p_causal,
+        err_causal,
+        rmse_causal,
+        max_causal,
     )
 end
 

@@ -187,13 +187,22 @@ end
 
 _ibr_state_count(sp::RMSIBRSpec)::Int = sp.control_mode === :gfl ? 7 : 6
 
-function _ibr_ffr_request_mw(
+function _ibr_soc_headroom_weights(sp::RMSIBRSpec, soc::Float64)
+    # Tight C^1 BMS boundary taper (0.2% SoC): delivers full rated power up to
+    # soc_min + dsoc_band, then smoothly gates terminal discharge to exact 0 at soc_min
+    # without lag-induced overshoot below soc_min or above soc_max.
+    dsoc_band = min(0.002, 0.05 * (sp.soc_max - sp.soc_min))
+    u_dis = clamp((soc - sp.soc_min) / dsoc_band, 0.0, 1.0)
+    u_chg = clamp((sp.soc_max - soc) / dsoc_band, 0.0, 1.0)
+    w_dis = u_dis * u_dis * (3.0 - 2.0 * u_dis)
+    w_chg = u_chg * u_chg * (3.0 - 2.0 * u_chg)
+    return (w_dis, w_chg)
+end
+
+function _ibr_ffr_unclamped_mw(
     ffr::RMSFFRControlSpec,
     df_hz::Float64,
     df_dt_hz_s::Float64,
-    soc::Float64,
-    soc_min::Float64,
-    soc_max::Float64,
 )::Float64
     ffr.mode === :none && return 0.0
     db = ffr.deadband_hz
@@ -212,14 +221,102 @@ function _ibr_ffr_request_mw(
         w_over  = 0.5 * (1.0 + tanh((df_hz - trig) / 0.002))
         p_req += ffr.step_mw * (w_under - w_over)
     end
-    p_req = clamp(p_req, -ffr.p_charge_max_mw, ffr.p_discharge_max_mw)
-    # Energy / SoC saturation limits (smooth near boundary)
-    if soc <= soc_min && p_req > 0.0
-        p_req = 0.0
-    elseif soc >= soc_max && p_req < 0.0
-        p_req = 0.0
-    end
     return p_req
+end
+
+function _ibr_ffr_request_mw(
+    sp::RMSIBRSpec,
+    df_hz::Float64,
+    df_dt_hz_s::Float64,
+    soc::Float64,
+)::Float64
+    ffr = sp.ffr
+    ffr.mode === :none && return 0.0
+    p_req = _ibr_ffr_unclamped_mw(ffr, df_hz, df_dt_hz_s)
+    w_dis, w_chg = _ibr_soc_headroom_weights(sp, soc)
+    return clamp(p_req, -ffr.p_charge_max_mw * w_chg, ffr.p_discharge_max_mw * w_dis)
+end
+
+"""
+Closed-loop fleet FFR coordinator for `:shared_coi` BESS sites. Sums the fleet
+command across all active `:shared_coi` sites and allocates it via exact
+capacity-weighted water-filling subject to each site's instantaneous power and
+timewise SoC headroom limits `[p_min_i, p_max_i]`. Under symmetric non-saturated
+conditions this equals proportional allocation; when any site saturates by power
+or SoC depletion, unmet fleet demand is redistributed to unsaturated sites.
+"""
+function _compute_fleet_ffr_dispatch(
+    ibrs::Vector{_IndexedIBR},
+    x_loc::AbstractVector{Float64},
+    omega_coi_pu::Float64,
+    freq_hz::Float64,
+)::Vector{Float64}
+    n = length(ibrs)
+    alloc = fill(NaN, n)
+    fleet_idx = Int[]
+    for i in 1:n
+        ffr = ibrs[i].spec.ffr
+        if ffr.sensing === :shared_coi && ffr.mode !== :none
+            push!(fleet_idx, i)
+        end
+    end
+    isempty(fleet_idx) && return alloc
+
+    m = length(fleet_idx)
+    p_min = Vector{Float64}(undef, m)
+    p_max = Vector{Float64}(undef, m)
+    weights = Vector{Float64}(undef, m)
+    p_tot = 0.0
+    df_hz = freq_hz * (omega_coi_pu - 1.0)
+    @inbounds for (k, ii) in enumerate(fleet_idx)
+        ib = ibrs[ii]
+        sp = ib.spec
+        ffr = sp.ffr
+        x_df = sp.control_mode === :gfl ? x_loc[ib.x_offset + 5] : x_loc[ib.x_offset + 4]
+        soc  = sp.control_mode === :gfl ? x_loc[ib.x_offset + 7] : x_loc[ib.x_offset + 6]
+        df_dt = (df_hz - x_df) / ffr.df_filter_tau_s
+        p_tot += _ibr_ffr_unclamped_mw(ffr, df_hz, df_dt)
+        w_dis, w_chg = _ibr_soc_headroom_weights(sp, soc)
+        p_max[k] = ffr.p_discharge_max_mw * w_dis
+        p_min[k] = -ffr.p_charge_max_mw * w_chg
+        weights[k] = max(sp.p_rated_mw, 1.0e-6)
+    end
+
+    # Clamp total fleet demand to aggregate physically deliverable fleet envelope
+    p_tot_clamped = clamp(p_tot, sum(p_min), sum(p_max))
+    free = fill(true, m)
+    p_site = zeros(Float64, m)
+    p_rem = p_tot_clamped
+    for _ in 1:(m + 1)
+        w_sum = 0.0
+        @inbounds for k in 1:m
+            free[k] && (w_sum += weights[k])
+        end
+        w_sum <= 0.0 && break
+        any_clamped = false
+        @inbounds for k in 1:m
+            free[k] || continue
+            cand = p_rem * (weights[k] / w_sum)
+            if cand >= p_max[k]
+                p_site[k] = p_max[k]
+                p_rem -= p_max[k]
+                free[k] = false
+                any_clamped = true
+            elseif cand <= p_min[k]
+                p_site[k] = p_min[k]
+                p_rem -= p_min[k]
+                free[k] = false
+                any_clamped = true
+            else
+                p_site[k] = cand
+            end
+        end
+        any_clamped || break
+    end
+    @inbounds for (k, ii) in enumerate(fleet_idx)
+        alloc[ii] = p_site[k]
+    end
+    return alloc
 end
 
 function _project_ibr_current(id_cmd::Float64, iq_cmd::Float64, i_max::Float64, priority::Symbol)
@@ -247,7 +344,8 @@ function _eval_ibr_local!(
     Vi::Float64,
     omega_coi_pu::Float64,
     freq_hz::Float64,
-    omega_s::Float64,
+    omega_s::Float64;
+    p_req_override_mw::Float64 = NaN,
 )
     sp = ib.spec
     ffr = sp.ffr
@@ -263,13 +361,18 @@ function _eval_ibr_local!(
         p_ffr_mw = xi[6]
         soc = xi[7]
 
+        w_dis, w_chg = _ibr_soc_headroom_weights(sp, soc)
         omega_meas = ffr.sensing === :shared_coi ? omega_coi_pu : omega_pll
         df_hz = freq_hz * (omega_meas - 1.0)
         df_dt = (df_hz - x_df) / ffr.df_filter_tau_s
-        p_req_mw = _ibr_ffr_request_mw(ffr, df_hz, df_dt, soc, sp.soc_min, sp.soc_max)
+        p_req_mw = isnan(p_req_override_mw) ? _ibr_ffr_request_mw(sp, df_hz, df_dt, soc) :
+            clamp(p_req_override_mw, -ffr.p_charge_max_mw * w_chg, ffr.p_discharge_max_mw * w_dis)
+
+        # Gate actuator FFR output by instantaneous SoC availability (prevents lag overshoot)
+        p_ffr_eff = p_ffr_mw >= 0.0 ? (p_ffr_mw * w_dis) : (p_ffr_mw * w_chg)
 
         # Total power commands on IBR mva_base
-        p_cmd_pu = ib.p0_pu + p_ffr_mw / sp.mva_base
+        p_cmd_pu = ib.p0_pu + p_ffr_eff / sp.mva_base
         q_cmd_pu = ib.q0_pu
         # LVRT reactive current support when voltage dips below v_lvrt_pu
         dq_lvrt_iq = vmag < sp.v_lvrt_pu ? (-sp.k_qv_lvrt * (sp.v_lvrt_pu - vmag)) : 0.0
@@ -296,13 +399,18 @@ function _eval_ibr_local!(
         end
         fx_i[6] = rhs_ffr
 
+        # BMS terminal active-current gate ensures exact energy conservation AND zero SoC violation under lag
+        id0 = ib.p0_pu / v_eff
+        did_st = id_st - id0
+        id_eff = did_st >= 0.0 ? (id0 + did_st * w_dis) : (id0 + did_st * w_chg)
+
         # Network current injection in rectangular (r, i) frame
         st, ct = sincos(theta_pll)
-        Ir_m = id_st * ct - iq_st * st
-        Ii_m = id_st * st + iq_st * ct
+        Ir_m = id_eff * ct - iq_st * st
+        Ii_m = id_eff * st + iq_st * ct
         p_deliv_mw = (Vr * Ir_m + Vi * Ii_m) * sp.mva_base
         q_deliv_mvar = (Vi * Ir_m - Vr * Ii_m) * sp.mva_base
-        # SoC tracks deviation energy from scheduled dispatch (mass = 3600 * energy_mwh)
+        # SoC tracks exact terminal deviation energy from scheduled dispatch (mass = 3600 * energy_mwh)
         fx_i[7] = -(p_deliv_mw - ib.p0_pu * sp.mva_base)
 
         return (
@@ -311,7 +419,7 @@ function _eval_ibr_local!(
             p_req_mw = p_req_mw,
             p_deliv_mw = p_deliv_mw,
             q_deliv_mvar = q_deliv_mvar,
-            i_mag_pu = hypot(id_st, iq_st),
+            i_mag_pu = hypot(id_eff, iq_st),
             soc = soc,
         )
     else
@@ -323,10 +431,13 @@ function _eval_ibr_local!(
         p_ffr_mw = xi[5]
         soc = xi[6]
 
+        w_dis, w_chg = _ibr_soc_headroom_weights(sp, soc)
         omega_meas = ffr.sensing === :shared_coi ? omega_coi_pu : omega_v
         df_hz = freq_hz * (omega_meas - 1.0)
         df_dt = (df_hz - x_df) / ffr.df_filter_tau_s
-        p_req_mw = _ibr_ffr_request_mw(ffr, df_hz, df_dt, soc, sp.soc_min, sp.soc_max)
+        p_req_mw = isnan(p_req_override_mw) ? _ibr_ffr_request_mw(sp, df_hz, df_dt, soc) :
+            clamp(p_req_override_mw, -ffr.p_charge_max_mw * w_chg, ffr.p_discharge_max_mw * w_dis)
+        p_ffr_eff = p_ffr_mw >= 0.0 ? (p_ffr_mw * w_dis) : (p_ffr_mw * w_chg)
 
         st, ct = sincos(theta_v)
         er = ev * ct
@@ -341,9 +452,21 @@ function _eval_ibr_local!(
         Ir_m = Ir_raw * scale_i
         Ii_m = Ii_raw * scale_i
 
+        # Gate active component of terminal current on BMS SoC exhaustion while preserving voltage/reactive support
+        Pe_raw = Vr * Ir_m + Vi * Ii_m
+        Qe_raw = Vi * Ir_m - Vr * Ii_m
+        dP_raw = Pe_raw - ib.p0_pu
+        if (dP_raw > 0.0 && w_dis < 1.0) || (dP_raw < 0.0 && w_chg < 1.0)
+            w_act = dP_raw >= 0.0 ? w_dis : w_chg
+            Pe_eff = ib.p0_pu + dP_raw * w_act
+            v2 = max(Vr * Vr + Vi * Vi, 1.0e-8)
+            Ir_m = (Pe_eff * Vr + Qe_raw * Vi) / v2
+            Ii_m = (Pe_eff * Vi - Qe_raw * Vr) / v2
+        end
+
         Pe_pu = Vr * Ir_m + Vi * Ii_m
         Qe_pu = Vi * Ir_m - Vr * Ii_m
-        p_cmd_pu = ib.p0_pu + p_ffr_mw / sp.mva_base
+        p_cmd_pu = ib.p0_pu + p_ffr_eff / sp.mva_base
 
         # VSM swing + Q-V voltage loop
         fx_i[1] = omega_s * (omega_v - 1.0)
