@@ -51,12 +51,15 @@ export RMS_DYNAMICS_CONTRACT_VERSION,
        RMSInductionMotorSpec,
        RMSFFRControlSpec,
        RMSIBRSpec,
+       SUPPORTED_FACTS_HVDC_FAMILIES,
+       RMSFACTSHVDCSpec,
        RMSEventSpec,
        RMSUFLSSpec,
        RMSDynamicsCase,
        RMSMachineInitPoint,
        RMSMotorInitPoint,
        RMSIBRInitPoint,
+       RMSFACTSHVDCInitPoint,
        RMSInitializationResult,
        RMSNetworkDynamicModel,
        RMSDynamicResult,
@@ -83,9 +86,14 @@ const SUPPORTED_EVENT_KINDS = (
     :branch_reclose,
     :generator_trip,
     :load_step,
+    :facts_block,
+    :facts_unblock,
+    :facts_tap_step,
+    :facts_setpoint_step,
 )
 
 include("rms_ibr_models.jl")
+include("rms_facts_hvdc_models.jl")
 
 # ---------------------------------------------------------------------------
 # Typed Dynamic Equipment Specifications
@@ -304,6 +312,8 @@ struct RMSEventSpec
     delta_p_mw::Float64
     delta_q_mvar::Float64
     priority::Int
+    tap_multiplier::Float64
+    delta_setpoint::Float64
 end
 
 function RMSEventSpec(;
@@ -316,6 +326,8 @@ function RMSEventSpec(;
     delta_p_mw::Real = 0.0,
     delta_q_mvar::Real = 0.0,
     priority::Integer = 0,
+    tap_multiplier::Real = 1.0,
+    delta_setpoint::Real = 0.0,
 )
     return RMSEventSpec(
         String(id),
@@ -327,6 +339,8 @@ function RMSEventSpec(;
         Float64(delta_p_mw),
         Float64(delta_q_mvar),
         Int(priority),
+        Float64(tap_multiplier),
+        Float64(delta_setpoint),
     )
 end
 
@@ -354,6 +368,7 @@ struct RMSDynamicsCase
     machines::Vector{RMSSynchronousMachineSpec}
     motors::Vector{RMSInductionMotorSpec}
     ibrs::Vector{RMSIBRSpec}
+    facts_devices::Vector{RMSFACTSHVDCSpec}
     events::Vector{RMSEventSpec}
     ufls::Vector{RMSUFLSSpec}
     t_start_s::Float64
@@ -369,6 +384,7 @@ function RMSDynamicsCase(;
     machines::AbstractVector{RMSSynchronousMachineSpec},
     motors::AbstractVector{RMSInductionMotorSpec} = RMSInductionMotorSpec[],
     ibrs::AbstractVector{RMSIBRSpec} = RMSIBRSpec[],
+    facts_devices::AbstractVector{RMSFACTSHVDCSpec} = RMSFACTSHVDCSpec[],
     events::AbstractVector{RMSEventSpec} = RMSEventSpec[],
     ufls::AbstractVector{RMSUFLSSpec} = RMSUFLSSpec[],
     t_start_s::Real = 0.0,
@@ -392,6 +408,7 @@ function RMSDynamicsCase(;
         collect(RMSSynchronousMachineSpec, machines),
         collect(RMSInductionMotorSpec, motors),
         collect(RMSIBRSpec, ibrs),
+        collect(RMSFACTSHVDCSpec, facts_devices),
         collect(RMSEventSpec, events),
         collect(RMSUFLSSpec, ufls),
         Float64(t_start_s),
@@ -443,6 +460,7 @@ struct RMSInitializationResult
     machine_points::Vector{RMSMachineInitPoint}
     motor_points::Vector{RMSMotorInitPoint}
     ibr_points::Vector{RMSIBRInitPoint}
+    facts_points::Vector{RMSFACTSHVDCInitPoint}
     x0::Vector{Float64}
     y0::Vector{Float64}
     z0::Vector{Float64}
@@ -528,6 +546,7 @@ struct RMSNetworkDynamicModel <: AbstractPhasorDAEModel
     machines::Vector{_IndexedMachine}
     motors::Vector{_IndexedMotor}
     ibrs::Vector{_IndexedIBR}
+    facts_devices::Vector{_IndexedFACTS}
     ufls::Vector{_IndexedUFLS}
     v_low_zip_pu::Float64
     load_freq_sensitivity::Float64
@@ -619,6 +638,11 @@ function state_inventory(m::RMSNetworkDynamicModel)
             push!(inv, DAEStateDescriptor(name = "$(sp.id).soc", kind = :differential, unit = "pu", lower_limit = sp.soc_min, upper_limit = sp.soc_max))
         end
     end
+    for fc in m.facts_devices
+        for sname in _facts_state_names(fc.spec)
+            push!(inv, DAEStateDescriptor(name = sname, kind = :differential, unit = "pu"))
+        end
+    end
     for bid in m.bus_ids
         push!(inv, DAEStateDescriptor(name = "$(bid).vr", kind = :algebraic, unit = "pu"))
         push!(inv, DAEStateDescriptor(name = "$(bid).vi", kind = :algebraic, unit = "pu"))
@@ -686,6 +710,13 @@ function mass_triplets!(I, J, V, m::RMSNetworkDynamicModel, x_off::Int)
             push!(I, k + 4); push!(J, k + 4); push!(V, sp.ffr.df_filter_tau_s)
             push!(I, k + 5); push!(J, k + 5); push!(V, sp.ffr.response_tau_s)
             push!(I, k + 6); push!(J, k + 6); push!(V, e_mws)
+        end
+    end
+    for fc in m.facts_devices
+        k = x_off + fc.x_offset
+        md = _facts_mass_diag(fc.spec)
+        for j in eachindex(md)
+            push!(I, k + j); push!(J, k + j); push!(V, md[j])
         end
     end
     return nothing
@@ -1020,6 +1051,36 @@ function residual!(fx, fy, m::RMSNetworkDynamicModel, x_loc, y_loc, z_loc, _xg, 
             )
             fy[2 * b - 1] += out.kcl_r
             fy[2 * b]     += out.kcl_i
+        end
+    end
+
+    # 6. FACTS and HVDC dynamic devices (all 8 canonical families)
+    if !isempty(m.facts_devices)
+        @inbounds for fc in m.facts_devices
+            b1 = fc.bus_from_idx
+            b2 = fc.bus_to_idx
+            Vr1 = y_loc[2 * b1 - 1]; Vi1 = y_loc[2 * b1]
+            Vr2 = b2 > 0 ? y_loc[2 * b2 - 1] : 0.0
+            Vi2 = b2 > 0 ? y_loc[2 * b2]     : 0.0
+            xr = (fc.x_offset + 1):(fc.x_offset + fc.nx_local)
+            out = _eval_facts_local!(
+                @view(fx[xr]),
+                fc,
+                @view(x_loc[xr]),
+                Vr1,
+                Vi1,
+                Vr2,
+                Vi2,
+                z_loc[fc.z_block_idx],
+                z_loc[fc.z_tap_idx],
+                z_loc[fc.z_setpoint_idx],
+            )
+            fy[2 * b1 - 1] += out.kcl1_r
+            fy[2 * b1]     += out.kcl1_i
+            if b2 > 0
+                fy[2 * b2 - 1] += out.kcl2_r
+                fy[2 * b2]     += out.kcl2_i
+            end
         end
     end
 
@@ -1389,6 +1450,105 @@ function jacobian_triplets!(
         end
     end
 
+    # Sparse local-block Jacobian for FACTS and HVDC devices
+    if !isempty(m.facts_devices)
+        @inbounds for fc in m.facts_devices
+            nx_f = fc.nx_local
+            b1 = fc.bus_from_idx
+            b2 = fc.bus_to_idx
+            rb1 = y_off + 2 * b1 - 1; ib1 = y_off + 2 * b1
+            Vr1 = y_loc[2 * b1 - 1]; Vi1 = y_loc[2 * b1]
+            Vr2 = b2 > 0 ? y_loc[2 * b2 - 1] : 0.0
+            Vi2 = b2 > 0 ? y_loc[2 * b2]     : 0.0
+            z_blk = z_loc[fc.z_block_idx]
+            z_tap = z_loc[fc.z_tap_idx]
+            z_spd = z_loc[fc.z_setpoint_idx]
+
+            xf = Float64[x_loc[fc.x_offset + j] for j in 1:nx_f]
+            fx0 = zeros(Float64, nx_f)
+            fxp = zeros(Float64, nx_f)
+            o0 = _eval_facts_local!(fx0, fc, xf, Vr1, Vi1, Vr2, Vi2, z_blk, z_tap, z_spd)
+
+            for j in 1:nx_f
+                eps_j = 1.0e-7 * max(1.0, abs(xf[j]))
+                old = xf[j]; xf[j] = old + eps_j
+                op = _eval_facts_local!(fxp, fc, xf, Vr1, Vi1, Vr2, Vi2, z_blk, z_tap, z_spd)
+                xf[j] = old
+                col_x = x_off + fc.x_offset + j
+                for i in 1:nx_f
+                    val = (fxp[i] - fx0[i]) / eps_j
+                    val != 0.0 && (push!(tr.fx_I, x_off + fc.x_offset + i); push!(tr.fx_J, col_x); push!(tr.fx_V, val))
+                end
+                dg1r = (op.kcl1_r - o0.kcl1_r) / eps_j
+                dg1i = (op.kcl1_i - o0.kcl1_i) / eps_j
+                dg1r != 0.0 && (push!(tr.gx_I, rb1); push!(tr.gx_J, col_x); push!(tr.gx_V, dg1r))
+                dg1i != 0.0 && (push!(tr.gx_I, ib1); push!(tr.gx_J, col_x); push!(tr.gx_V, dg1i))
+                if b2 > 0
+                    rb2 = y_off + 2 * b2 - 1; ib2 = y_off + 2 * b2
+                    dg2r = (op.kcl2_r - o0.kcl2_r) / eps_j
+                    dg2i = (op.kcl2_i - o0.kcl2_i) / eps_j
+                    dg2r != 0.0 && (push!(tr.gx_I, rb2); push!(tr.gx_J, col_x); push!(tr.gx_V, dg2r))
+                    dg2i != 0.0 && (push!(tr.gx_I, ib2); push!(tr.gx_J, col_x); push!(tr.gx_V, dg2i))
+                end
+            end
+
+            # Perturb bus_from (Vr1, Vi1)
+            er1 = 1.0e-7 * max(1.0, abs(Vr1))
+            op1r = _eval_facts_local!(fxp, fc, xf, Vr1 + er1, Vi1, Vr2, Vi2, z_blk, z_tap, z_spd)
+            for i in 1:nx_f
+                val = (fxp[i] - fx0[i]) / er1
+                val != 0.0 && (push!(tr.fy_I, x_off + fc.x_offset + i); push!(tr.fy_J, rb1); push!(tr.fy_V, val))
+            end
+            push!(tr.gy_I, rb1); push!(tr.gy_J, rb1); push!(tr.gy_V, (op1r.kcl1_r - o0.kcl1_r) / er1)
+            push!(tr.gy_I, ib1); push!(tr.gy_J, rb1); push!(tr.gy_V, (op1r.kcl1_i - o0.kcl1_i) / er1)
+            if b2 > 0
+                rb2 = y_off + 2 * b2 - 1; ib2 = y_off + 2 * b2
+                push!(tr.gy_I, rb2); push!(tr.gy_J, rb1); push!(tr.gy_V, (op1r.kcl2_r - o0.kcl2_r) / er1)
+                push!(tr.gy_I, ib2); push!(tr.gy_J, rb1); push!(tr.gy_V, (op1r.kcl2_i - o0.kcl2_i) / er1)
+            end
+
+            ei1 = 1.0e-7 * max(1.0, abs(Vi1))
+            op1i = _eval_facts_local!(fxp, fc, xf, Vr1, Vi1 + ei1, Vr2, Vi2, z_blk, z_tap, z_spd)
+            for i in 1:nx_f
+                val = (fxp[i] - fx0[i]) / ei1
+                val != 0.0 && (push!(tr.fy_I, x_off + fc.x_offset + i); push!(tr.fy_J, ib1); push!(tr.fy_V, val))
+            end
+            push!(tr.gy_I, rb1); push!(tr.gy_J, ib1); push!(tr.gy_V, (op1i.kcl1_r - o0.kcl1_r) / ei1)
+            push!(tr.gy_I, ib1); push!(tr.gy_J, ib1); push!(tr.gy_V, (op1i.kcl1_i - o0.kcl1_i) / ei1)
+            if b2 > 0
+                rb2 = y_off + 2 * b2 - 1; ib2 = y_off + 2 * b2
+                push!(tr.gy_I, rb2); push!(tr.gy_J, ib1); push!(tr.gy_V, (op1i.kcl2_r - o0.kcl2_r) / ei1)
+                push!(tr.gy_I, ib2); push!(tr.gy_J, ib1); push!(tr.gy_V, (op1i.kcl2_i - o0.kcl2_i) / ei1)
+            end
+
+            # Perturb bus_to (Vr2, Vi2) for 2-port FACTS/HVDC
+            if b2 > 0
+                rb2 = y_off + 2 * b2 - 1; ib2 = y_off + 2 * b2
+                er2 = 1.0e-7 * max(1.0, abs(Vr2))
+                op2r = _eval_facts_local!(fxp, fc, xf, Vr1, Vi1, Vr2 + er2, Vi2, z_blk, z_tap, z_spd)
+                for i in 1:nx_f
+                    val = (fxp[i] - fx0[i]) / er2
+                    val != 0.0 && (push!(tr.fy_I, x_off + fc.x_offset + i); push!(tr.fy_J, rb2); push!(tr.fy_V, val))
+                end
+                push!(tr.gy_I, rb1); push!(tr.gy_J, rb2); push!(tr.gy_V, (op2r.kcl1_r - o0.kcl1_r) / er2)
+                push!(tr.gy_I, ib1); push!(tr.gy_J, rb2); push!(tr.gy_V, (op2r.kcl1_i - o0.kcl1_i) / er2)
+                push!(tr.gy_I, rb2); push!(tr.gy_J, rb2); push!(tr.gy_V, (op2r.kcl2_r - o0.kcl2_r) / er2)
+                push!(tr.gy_I, ib2); push!(tr.gy_J, rb2); push!(tr.gy_V, (op2r.kcl2_i - o0.kcl2_i) / er2)
+
+                ei2 = 1.0e-7 * max(1.0, abs(Vi2))
+                op2i = _eval_facts_local!(fxp, fc, xf, Vr1, Vi1, Vr2, Vi2 + ei2, z_blk, z_tap, z_spd)
+                for i in 1:nx_f
+                    val = (fxp[i] - fx0[i]) / ei2
+                    val != 0.0 && (push!(tr.fy_I, x_off + fc.x_offset + i); push!(tr.fy_J, ib2); push!(tr.fy_V, val))
+                end
+                push!(tr.gy_I, rb1); push!(tr.gy_J, ib2); push!(tr.gy_V, (op2i.kcl1_r - o0.kcl1_r) / ei2)
+                push!(tr.gy_I, ib1); push!(tr.gy_J, ib2); push!(tr.gy_V, (op2i.kcl1_i - o0.kcl1_i) / ei2)
+                push!(tr.gy_I, rb2); push!(tr.gy_J, ib2); push!(tr.gy_V, (op2i.kcl2_r - o0.kcl2_r) / ei2)
+                push!(tr.gy_I, ib2); push!(tr.gy_J, ib2); push!(tr.gy_V, (op2i.kcl2_i - o0.kcl2_i) / ei2)
+            end
+        end
+    end
+
     return nothing
 end
 
@@ -1466,6 +1626,13 @@ function validate_rms_case(c::RMSDynamicsCase)::Vector{String}
     end
 
     _validate_ibr_specs!(errors, c.ibrs, bus_set, gen_set)
+    _validate_facts_specs!(errors, c.facts_devices, bus_set)
+    facts_set = Set(f.id for f in c.facts_devices)
+    for fc in c.facts_devices
+        if fc.replaces_branch_id !== nothing && !(fc.replaces_branch_id in br_set)
+            push!(errors, "FACTS/HVDC $(fc.id) replaces unknown branch $(fc.replaces_branch_id)")
+        end
+    end
 
     for ev in c.events
         ev.kind in SUPPORTED_EVENT_KINDS || push!(errors, "unsupported event kind $(ev.kind) on $(ev.id)")
@@ -1475,6 +1642,8 @@ function validate_rms_case(c::RMSDynamicsCase)::Vector{String}
             ev.target_id in br_set || push!(errors, "event $(ev.id) targets unknown branch $(ev.target_id)")
         elseif ev.kind === :generator_trip
             ev.target_id in seen_mach || push!(errors, "event $(ev.id) targets unknown machine $(ev.target_id)")
+        elseif ev.kind in (:facts_block, :facts_unblock, :facts_tap_step, :facts_setpoint_step)
+            ev.target_id in facts_set || push!(errors, "event $(ev.id) targets unknown FACTS/HVDC device $(ev.target_id)")
         end
     end
 
@@ -1757,16 +1926,195 @@ function _assemble_network_model_and_init(c::RMSDynamicsCase, op::BalancedOperat
         q_mot_bus_sys[bi] += q0_mvar / base_mva
     end
 
-    # Build final static bus loads (reconciling motor P/Q and exact operating-point static load voltage scaling)
+    # Initialize all 8 FACTS/HVDC families with exact zero-artificial-settling equilibrium
+    # and carve out their steady-state KCL power (net of any replaced PF branch) so bus KCL stays exact
+    idx_facts = _IndexedFACTS[]
+    facts_points = RMSFACTSHVDCInitPoint[]
+    n_ufls = length(c.ufls)
+    z_facts_base = 5 * n_bus + n_br + n_mach + n_ufls
+    replaced_branch_ids = Set{String}()
+    br_idx_by_id = Dict{String,Int}(br.id => i for (i, br) in enumerate(idx_branches))
+
+    p_facts_carve = zeros(Float64, n_bus)
+    q_facts_carve = zeros(Float64, n_bus)
+    facts_z_init = Float64[]
+    x0_facts_temp = Float64[]
+
+    for (fi, sp) in enumerate(c.facts_devices)
+        b1 = bus_idx_map[sp.bus_from]
+        b2 = sp.bus_to === nothing ? 0 : bus_idx_map[sp.bus_to]
+        Vr1 = y0[2 * b1 - 1]; Vi1 = y0[2 * b1]
+        Vr2 = b2 > 0 ? y0[2 * b2 - 1] : 0.0
+        Vi2 = b2 > 0 ? y0[2 * b2]     : 0.0
+        vm1 = hypot(Vr1, Vi1)
+        vm2 = b2 > 0 ? hypot(Vr2, Vi2) : 1.0
+        s_ratio = sp.mva_base / base_mva
+        fam = sp.family
+
+        z_blk_idx = z_facts_base + 3 * (fi - 1) + 1
+        z_tap_idx = z_facts_base + 3 * (fi - 1) + 2
+        z_sp_idx  = z_facts_base + 3 * (fi - 1) + 3
+        z_blk0 = sp.initially_blocked ? 1.0 : 0.0
+        push!(facts_z_init, z_blk0, 1.0, 0.0)
+
+        # If series FACTS replaces a PF branch, subtract that branch's initial KCL power from carve-out
+        # and mark the passive branch open in z0
+        p_br_rep1 = 0.0; q_br_rep1 = 0.0
+        p_br_rep2 = 0.0; q_br_rep2 = 0.0
+        if sp.replaces_branch_id !== nothing
+            push!(replaced_branch_ids, sp.replaces_branch_id)
+            bi_rep = br_idx_by_id[sp.replaces_branch_id]
+            br_r = idx_branches[bi_rep]
+            f_i, t_i = br_r.from_idx, br_r.to_idx
+            vrf, vif = y0[2 * f_i - 1], y0[2 * f_i]
+            vrt, vit = y0[2 * t_i - 1], y0[2 * t_i]
+            if_r = (br_r.y_ff_r * vrf - br_r.y_ff_i * vif) + (br_r.y_ft_r * vrt - br_r.y_ft_i * vit)
+            if_i = (br_r.y_ff_i * vrf + br_r.y_ff_r * vif) + (br_r.y_ft_i * vrt + br_r.y_ft_r * vit)
+            it_r = (br_r.y_tf_r * vrf - br_r.y_tf_i * vif) + (br_r.y_tt_r * vrt - br_r.y_tt_i * vit)
+            it_i = (br_r.y_tf_i * vrf + br_r.y_tf_r * vif) + (br_r.y_tt_i * vrt + br_r.y_tt_r * vit)
+            if f_i == b1 && t_i == b2
+                p_br_rep1 = vrf * if_r + vif * if_i; q_br_rep1 = vif * if_r - vrf * if_i
+                p_br_rep2 = vrt * it_r + vit * it_i; q_br_rep2 = vit * it_r - vrt * it_i
+            elseif f_i == b2 && t_i == b1
+                p_br_rep2 = vrf * if_r + vif * if_i; q_br_rep2 = vif * if_r - vrf * if_i
+                p_br_rep1 = vrt * it_r + vit * it_i; q_br_rep1 = vit * it_r - vrt * it_i
+            end
+        end
+
+        lim_viols = String[]
+        v_ref0 = isnan(sp.v_ref_pu) ? vm1 : sp.v_ref_pu
+        p_ref0 = 0.0
+        q_ref_from0 = sp.q_ref_from_mvar / sp.mva_base
+        q_ref_to0 = isnan(sp.q_ref_to_mvar) ? 0.0 : sp.q_ref_to_mvar / sp.mva_base
+        b0 = 0.0
+        v_dc0 = 1.0
+        i_dc0 = 0.0
+        ca0 = cos(deg2rad(15.0))
+        cg0 = cos(deg2rad(sp.gamma_min_deg))
+        vsd0 = 0.0; vsq0 = 0.0
+        x_loc0 = Float64[]
+
+        if fam === :svc
+            b0 = sp.initially_blocked ? 0.0 : clamp(q_ref_from0 / max(vm1 * vm1, 1.0e-6), sp.b_min_pu, sp.b_max_pu)
+            x_loc0 = [b0, 0.0]
+        elseif fam === :statcom
+            b0 = sp.initially_blocked ? 0.0 : clamp(q_ref_from0 / max(vm1, 1.0e-6), -sp.i_max_pu, sp.i_max_pu)
+            x_loc0 = [b0, 0.0, 1.0]
+        elseif fam === :tcsc
+            r_tot = sp.r_line_pu; x_tot = sp.x_line_pu
+            z2 = r_tot * r_tot + x_tot * x_tot
+            dvr = Vr1 - Vr2; dvi = Vi1 - Vi2
+            Ir12 = (r_tot * dvr + x_tot * dvi) / z2
+            Ii12 = (-x_tot * dvr + r_tot * dvi) / z2
+            p12_0 = Vr1 * Ir12 + Vi1 * Ii12
+            p_ref0 = isnan(sp.p_ref_mw) ? p12_0 : sp.p_ref_mw / sp.mva_base
+            x_loc0 = [0.0, 0.0]
+        elseif fam === :sssc
+            r_s = sp.r_line_pu; x_s = sp.x_line_pu
+            z2 = r_s * r_s + x_s * x_s
+            dvr = Vr1 - Vr2; dvi = Vi1 - Vi2
+            Ir12 = (r_s * dvr + x_s * dvi) / z2
+            Ii12 = (-x_s * dvr + r_s * dvi) / z2
+            p12_0 = Vr1 * Ir12 + Vi1 * Ii12
+            p_ref0 = isnan(sp.p_ref_mw) ? p12_0 : sp.p_ref_mw / sp.mva_base
+            x_loc0 = [0.0, 0.0]
+        elseif fam === :upfc
+            r_s = sp.r_line_pu; x_s = sp.x_line_pu
+            z2 = r_s * r_s + x_s * x_s
+            dvr = Vr1 - Vr2; dvi = Vi1 - Vi2
+            Ir12 = (r_s * dvr + x_s * dvi) / z2
+            Ii12 = (-x_s * dvr + r_s * dvi) / z2
+            p_to0 = Vr2 * Ir12 + Vi2 * Ii12
+            q_to0 = Vi2 * Ir12 - Vr2 * Ii12
+            p_ref0 = isnan(sp.p_ref_mw) ? p_to0 : sp.p_ref_mw / sp.mva_base
+            q_ref_to0 = isnan(sp.q_ref_to_mvar) ? q_to0 : sp.q_ref_to_mvar / sp.mva_base
+            x_loc0 = [0.0, 0.0, 0.0, 1.0]
+        elseif fam === :lcc_hvdc
+            p_ref0 = isnan(sp.p_ref_mw) ? 0.0 : max(0.0, sp.p_ref_mw / sp.mva_base)
+            c_k = 3.0 * sqrt(2.0) / pi
+            x_k = 3.0 / pi
+            vdr0 = c_k * sp.tap_r * vm1
+            vdi0 = c_k * sp.tap_i * vm2
+            cg0 = cos(deg2rad(sp.gamma_min_deg))
+            if sp.initially_blocked || p_ref0 <= 0.0
+                i_dc0 = 0.0
+                ca0 = clamp((vdi0 * cg0) / max(vdr0, 1.0e-6), cos(deg2rad(sp.alpha_max_deg)), cos(deg2rad(sp.alpha_min_deg)))
+                v_dc0 = vdi0 * cg0
+            else
+                # Solve P_ref0 = V_di0*cg0 * I_d + (R_dc - x_k*X_ci) * I_d^2
+                qa = sp.r_dc_pu - x_k * sp.x_ci_pu
+                qb = vdi0 * cg0
+                qc = -p_ref0
+                i_dc0 = if abs(qa) < 1.0e-12
+                    p_ref0 / max(qb, 1.0e-6)
+                else
+                    disc = max(0.0, qb * qb - 4.0 * qa * qc)
+                    (-qb + sqrt(disc)) / (2.0 * qa)
+                end
+                v_di = vdi0 * cg0 - x_k * sp.x_ci_pu * i_dc0
+                v_dr = v_di + sp.r_dc_pu * i_dc0
+                ca_req = (v_dr + x_k * sp.x_cr_pu * i_dc0) / max(vdr0, 1.0e-6)
+                ca_max = cos(deg2rad(sp.alpha_min_deg))
+                ca_min = cos(deg2rad(sp.alpha_max_deg))
+                if ca_req > ca_max || ca_req < ca_min
+                    msg = "LCC-HVDC $(sp.id) required cos(alpha)=$(round(ca_req; digits=4)) outside [$(round(ca_min; digits=4)), $(round(ca_max; digits=4))]"
+                    push!(lim_viols, msg); push!(diags, msg)
+                end
+                ca0 = clamp(ca_req, ca_min, ca_max)
+                v_dc0 = 0.5 * (v_dr + v_di)
+            end
+            x_loc0 = [i_dc0, ca0, cg0, 0.0]
+        else
+            # :vsc_hvdc or :mmc_hvdc
+            p_ref0 = isnan(sp.p_ref_mw) ? 0.0 : sp.p_ref_mw / sp.mva_base
+            p_loss0 = sp.initially_blocked ? 0.0 : (sp.p_loss_pu + sp.r_dc_pu * p_ref0 * p_ref0)
+            p2_0 = sp.initially_blocked ? 0.0 : (p_ref0 - p_loss0)
+            p1_0 = sp.initially_blocked ? 0.0 : p_ref0
+            q1_0 = sp.initially_blocked ? 0.0 : q_ref_from0
+            q2_0 = sp.initially_blocked ? 0.0 : q_ref_to0
+            x_loc0 = fam === :mmc_hvdc ? [p1_0, q1_0, q2_0, 1.0, p2_0, 1.0, 1.0] : [p1_0, q1_0, q2_0, 1.0, p2_0]
+        end
+
+        x_off_f = length(x0) + length(x0_facts_temp)
+        # Defer final x_offset until after IBR x0 assembly below; compute exact KCL power right now
+        fc_tmp = _IndexedFACTS(
+            sp, b1, b2, s_ratio, 0, _facts_state_count(fam),
+            z_blk_idx, z_tap_idx, z_sp_idx,
+            v_ref0, p_ref0, q_ref_from0, q_ref_to0, b0, v_dc0, i_dc0, ca0, cg0, vsd0, vsq0,
+        )
+        fx_chk = zeros(Float64, length(x_loc0))
+        out0 = _eval_facts_local!(fx_chk, fc_tmp, x_loc0, Vr1, Vi1, Vr2, Vi2, z_blk0, 1.0, 0.0)
+        p_kcl1 = Vr1 * out0.kcl1_r + Vi1 * out0.kcl1_i
+        q_kcl1 = Vi1 * out0.kcl1_r - Vr1 * out0.kcl1_i
+        p_facts_carve[b1] += (p_kcl1 - p_br_rep1)
+        q_facts_carve[b1] += (q_kcl1 - q_br_rep1)
+        if b2 > 0
+            p_kcl2 = Vr2 * out0.kcl2_r + Vi2 * out0.kcl2_i
+            q_kcl2 = Vi2 * out0.kcl2_r - Vr2 * out0.kcl2_i
+            p_facts_carve[b2] += (p_kcl2 - p_br_rep2)
+            q_facts_carve[b2] += (q_kcl2 - q_br_rep2)
+        end
+
+        push!(idx_facts, fc_tmp)
+        append!(x0_facts_temp, x_loc0)
+        push!(facts_points, RMSFACTSHVDCInitPoint(
+            sp.id, fam, sp.bus_from, sp.bus_to, v_ref0,
+            out0.p1_mw, out0.q1_mvar, out0.p2_mw, out0.q2_mvar, out0.v_dc_pu, out0.blocked, lim_viols,
+        ))
+    end
+
+    # Build final static bus loads (reconciling motor + FACTS/HVDC P/Q and exact operating-point static load voltage scaling)
     bus_loads = Vector{_IndexedBusLoad}(undef, n_bus)
     for b in 1:n_bus
         Vr, Vi = y0[2 * b - 1], y0[2 * b]
         v2 = Vr * Vr + Vi * Vi
         vmag = sqrt(v2)
-        # Effective static P, Q at operating-point voltage before motor carve-out
+        # Effective static P, Q at operating-point voltage before dynamic equipment carve-out
         p_eff_orig = zz_p[b] * v2 + zi_p[b] * vmag + zp_p[b]
         q_eff_orig = zz_q[b] * v2 + zi_q[b] * vmag + zp_q[b]
-        if p_mot_bus_sys[b] == 0.0 && q_mot_bus_sys[b] == 0.0
+        p_carve = p_mot_bus_sys[b] + p_facts_carve[b]
+        q_carve = q_mot_bus_sys[b] + q_facts_carve[b]
+        if abs(p_carve) < 1.0e-13 && abs(q_carve) < 1.0e-13
             p0_b = p_ld_bus[b]
             q0_b = q_ld_bus[b]
             bus_loads[b] = _IndexedBusLoad(
@@ -1781,8 +2129,8 @@ function _assemble_network_model_and_init(c::RMSDynamicsCase, op::BalancedOperat
             )
         else
             # Remaining static load represented as constant-power remainder so total bus (P, Q) matches PF identically
-            p_rem = p_eff_orig - p_mot_bus_sys[b]
-            q_rem = q_eff_orig - q_mot_bus_sys[b]
+            p_rem = p_eff_orig - p_carve
+            q_rem = q_eff_orig - q_carve
             bus_loads[b] = _IndexedBusLoad(p_rem, q_rem, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0)
         end
     end
@@ -1835,11 +2183,24 @@ function _assemble_network_model_and_init(c::RMSDynamicsCase, op::BalancedOperat
         push!(ibr_points, RMSIBRInitPoint(sp.id, sp.bus, sp.control_mode, theta0, p0_mw, q0_mvar, sp.soc_init, e_ref, lim_viols))
     end
 
+    # Append FACTS/HVDC x0 states after IBR states with exact final x_offset
+    idx_facts_final = _IndexedFACTS[]
+    cur_f_off = length(x0)
+    for fc in idx_facts
+        push!(idx_facts_final, _IndexedFACTS(
+            fc.spec, fc.bus_from_idx, fc.bus_to_idx, fc.s_ratio, cur_f_off, fc.nx_local,
+            fc.z_block_idx, fc.z_tap_idx, fc.z_setpoint_idx,
+            fc.v_ref0_pu, fc.p_ref0_pu, fc.q_ref_from0_pu, fc.q_ref_to0_pu,
+            fc.b0_pu, fc.v_dc0_pu, fc.i_dc0_pu, fc.cos_alpha0, fc.cos_gamma0, fc.v_sd0_pu, fc.v_sq0_pu,
+        ))
+        cur_f_off += fc.nx_local
+    end
+    append!(x0, x0_facts_temp)
+
     # Discrete state z0
-    n_ufls = length(c.ufls)
-    z0 = zeros(Float64, 5 * n_bus + n_br + n_mach + n_ufls)
+    z0 = zeros(Float64, 5 * n_bus + n_br + n_mach + n_ufls + 3 * length(idx_facts_final))
     for (bi, br) in enumerate(idx_branches)
-        z0[2 * n_bus + bi] = br.init_closed ? 1.0 : 0.0
+        z0[2 * n_bus + bi] = (br.init_closed && !(br.id in replaced_branch_ids)) ? 1.0 : 0.0
     end
     for (mi, sp) in enumerate(c.machines)
         go = gen_op_map[sp.generator_id]
@@ -1852,6 +2213,9 @@ function _assemble_network_model_and_init(c::RMSDynamicsCase, op::BalancedOperat
         _IndexedUFLS(u, bus_idx_map[u.bus], 5 * n_bus + n_br + n_mach + ui)
         for (ui, u) in enumerate(c.ufls)
     ]
+    for k in eachindex(facts_z_init)
+        z0[z_facts_base + k] = facts_z_init[k]
+    end
 
     net_model = RMSNetworkDynamicModel(
         "rms_network.$(c.revision)",
@@ -1866,6 +2230,7 @@ function _assemble_network_model_and_init(c::RMSDynamicsCase, op::BalancedOperat
         idx_machines,
         idx_motors,
         idx_ibrs,
+        idx_facts_final,
         idx_ufls,
         c.v_low_zip_pu,
         c.load_freq_sensitivity,
@@ -1897,6 +2262,7 @@ function _assemble_network_model_and_init(c::RMSDynamicsCase, op::BalancedOperat
         mach_points,
         motor_points,
         ibr_points,
+        facts_points,
         x0,
         y0,
         z0,
@@ -1918,6 +2284,7 @@ function _build_scheduled_events(c::RMSDynamicsCase, m::RMSNetworkDynamicModel):
     bus_map = Dict{String,Int}(bid => i for (i, bid) in enumerate(m.bus_ids))
     br_map = Dict{String,Int}(br.id => i for (i, br) in enumerate(m.branches))
     mc_map = Dict{String,Int}(mc.spec.id => i for (i, mc) in enumerate(m.machines))
+    fc_map = Dict{String,_IndexedFACTS}(fc.spec.id => fc for fc in m.facts_devices)
     base_mva = m.base_mva
     out = ScheduledDAEEvent[]
     for ev in c.events
@@ -1950,6 +2317,24 @@ function _build_scheduled_events(c::RMSDynamicsCase, m::RMSNetworkDynamicModel):
             dp_pu = ev.delta_p_mw / base_mva
             dq_pu = ev.delta_q_mvar / base_mva
             push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zdp] += dp_pu; z[zdq] += dq_pu; nothing)))
+        elseif ev.kind === :facts_block
+            fc = fc_map[ev.target_id]
+            zb = fc.z_block_idx
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zb] = 1.0; nothing)))
+        elseif ev.kind === :facts_unblock
+            fc = fc_map[ev.target_id]
+            zb = fc.z_block_idx
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zb] = 0.0; nothing)))
+        elseif ev.kind === :facts_tap_step
+            fc = fc_map[ev.target_id]
+            zt = fc.z_tap_idx
+            tm = ev.tap_multiplier
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zt] = tm; nothing)))
+        elseif ev.kind === :facts_setpoint_step
+            fc = fc_map[ev.target_id]
+            zs = fc.z_setpoint_idx
+            ds = ev.delta_setpoint
+            push!(out, ScheduledDAEEvent(id = ev.id, time_s = ev.time_s, priority = ev.priority, apply! = (_x, _y, z, _t) -> (z[zs] += ds; nothing)))
         end
     end
     return out
@@ -1990,6 +2375,7 @@ struct RMSDynamicResult
     bus_ids::Vector{String}
     machine_ids::Vector{String}
     ibr_ids::Vector{String}
+    facts_ids::Vector{String}
     time_s::Vector{Float64}
     bus_voltage_pu::Matrix{Float64}
     bus_angle_rad::Matrix{Float64}
@@ -2005,6 +2391,12 @@ struct RMSDynamicResult
     ibr_q_delivered_mvar::Matrix{Float64}
     ibr_soc::Matrix{Float64}
     ibr_current_pu::Matrix{Float64}
+    facts_p_from_mw::Matrix{Float64}
+    facts_q_from_mvar::Matrix{Float64}
+    facts_p_to_mw::Matrix{Float64}
+    facts_q_to_mvar::Matrix{Float64}
+    facts_v_dc_pu::Matrix{Float64}
+    facts_blocked::Matrix{Bool}
     total_bess_delivered_mw::Vector{Float64}
     total_bess_energy_mwh::Float64
     online_kinetic_energy_mws::Vector{Float64}
@@ -2030,6 +2422,7 @@ function _extract_rms_result(
     n_bus = length(m.bus_ids)
     n_mach = length(m.machines)
     n_ibr = length(m.ibrs)
+    n_facts = length(m.facts_devices)
 
     bus_v = Matrix{Float64}(undef, n_bus, nt)
     bus_a = Matrix{Float64}(undef, n_bus, nt)
@@ -2045,10 +2438,16 @@ function _extract_rms_result(
     ibr_qdel = Matrix{Float64}(undef, n_ibr, nt)
     ibr_soc = Matrix{Float64}(undef, n_ibr, nt)
     ibr_imag = Matrix{Float64}(undef, n_ibr, nt)
+    fc_p1 = Matrix{Float64}(undef, n_facts, nt)
+    fc_q1 = Matrix{Float64}(undef, n_facts, nt)
+    fc_p2 = Matrix{Float64}(undef, n_facts, nt)
+    fc_q2 = Matrix{Float64}(undef, n_facts, nt)
+    fc_vdc = Matrix{Float64}(undef, n_facts, nt)
+    fc_blk = Matrix{Bool}(undef, n_facts, nt)
     tot_bess_mw = zeros(Float64, nt)
     ke_mws = Vector{Float64}(undef, nt)
     fx_ibr_scratch = zeros(Float64, 7)
-
+    fx_fc_scratch = zeros(Float64, 7)
     min_v = Inf
     max_spread_deg = 0.0
 
@@ -2116,6 +2515,33 @@ function _extract_rms_result(
             bess_sum += (out.p_deliv_mw - ib.p0_pu * ib.spec.mva_base)
         end
         tot_bess_mw[ti] = bess_sum
+
+        for (fi, fc) in enumerate(m.facts_devices)
+            b1 = fc.bus_from_idx
+            b2 = fc.bus_to_idx
+            vr1, vi1 = yt[2 * b1 - 1], yt[2 * b1]
+            vr2 = b2 > 0 ? yt[2 * b2 - 1] : 0.0
+            vi2 = b2 > 0 ? yt[2 * b2]     : 0.0
+            xr = (fc.x_offset + 1):(fc.x_offset + fc.nx_local)
+            out = _eval_facts_local!(
+                @view(fx_fc_scratch[1:fc.nx_local]),
+                fc,
+                @view(xt[xr]),
+                vr1,
+                vi1,
+                vr2,
+                vi2,
+                zt[fc.z_block_idx],
+                zt[fc.z_tap_idx],
+                zt[fc.z_setpoint_idx],
+            )
+            fc_p1[fi, ti] = out.p1_mw
+            fc_q1[fi, ti] = out.q1_mvar
+            fc_p2[fi, ti] = out.p2_mw
+            fc_q2[fi, ti] = out.q2_mvar
+            fc_vdc[fi, ti] = out.v_dc_pu
+            fc_blk[fi, ti] = out.blocked
+        end
     end
 
     # Trapezoidal integral of net delivered BESS energy (MWh)
@@ -2137,6 +2563,7 @@ function _extract_rms_result(
         copy(m.bus_ids),
         [mc.spec.id for mc in m.machines],
         [ib.spec.id for ib in m.ibrs],
+        [fc.spec.id for fc in m.facts_devices],
         dae_res.time_s,
         bus_v,
         bus_a,
@@ -2152,6 +2579,12 @@ function _extract_rms_result(
         ibr_qdel,
         ibr_soc,
         ibr_imag,
+        fc_p1,
+        fc_q1,
+        fc_p2,
+        fc_q2,
+        fc_vdc,
+        fc_blk,
         tot_bess_mw,
         tot_bess_mwh,
         ke_mws,
@@ -2262,6 +2695,7 @@ function compute_critical_clearing_time(
             machines = base_case.machines,
             motors = base_case.motors,
             ibrs = base_case.ibrs,
+            facts_devices = base_case.facts_devices,
             events = evs,
             ufls = base_case.ufls,
             t_start_s = base_case.t_start_s,
