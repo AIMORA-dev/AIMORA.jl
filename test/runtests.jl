@@ -53,6 +53,7 @@ include("equipment_sizing_thermal.jl")
 include("renewable_microgrid_compliance.jl")
 include("unit_commitment_reconfig.jl")
 include("motor_starting_pq.jl")
+include("grounding_planning.jl")
 
 @testset "public package isolation" begin
     for module_name in (
