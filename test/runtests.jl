@@ -48,6 +48,7 @@ include("arc_flash_screening.jl")
 include("harmonic_analysis.jl")
 include("opf_security_hosting.jl")
 include("hybrid_emt_phasor.jl")
+include("reliability_probabilistic.jl")
 
 @testset "public package isolation" begin
     for module_name in (
