@@ -18,7 +18,19 @@ using AIMORA
 
 Use the [study guide](https://aimora-dev.github.io/AIMORAResources/getting-started/) to define the network, operating point, events and outputs. Keep the environment manifest with the study files.
 
-## Selecting a study
+## Find a study
+
+Which calculations describe a line or cable? Query the public catalog after loading AIMORA.
+
+```julia
+studies = AIMORA.StudyCatalog.studies_by_domain(:lines)
+ids = [string(s.id) for s in studies if s.status == :implemented]
+println(join(sort(ids), ", "))
+```
+
+The catalog lists `cable_constants` for buried cables and `line_constants` for overhead lines. The query reads study definitions. To inspect an engineering result, [read the cable impedance scan](https://aimora-dev.github.io/AIMORAResources/generated/cable-scan/) or [explore capacitor bank switching](https://aimora-dev.github.io/switching/) in a browser.
+
+## Plan a calculation
 
 | Task | Where to start |
 | --- | --- |
@@ -41,6 +53,11 @@ This repository's AIMORA-authored content is distributed under the PolyForm Nonc
 
 ## Cooperative simulation runs
 
+<details>
+<summary>Advanced workflow for installations with a compatible backend</summary>
+
+The following fragment assumes a prepared circuit, a working directory and the required project signatures. Check [study availability](https://aimora-dev.github.io/AIMORAResources/generated/availability/) before using it.
+
 Use `AIMORA.SimulationRuns` with a private local directory on a filesystem that supports exclusive locks, atomic rename and durable writes. Only open trusted checkpoints. The receipt and payload hashes detect damage, but they do not authenticate the producer. Keep the original application, inputs, Engine and backend available until migration succeeds.
 
 With an active production backend and a prepared EMT circuit, supply SHA-256 digests of the exact project, model and numerical settings. Supply stable task and event program digests and a fresh workspace factory for hybrid circuits. The portable snapshot owner checks whether the circuit can be reconstructed.
@@ -57,3 +74,5 @@ A separate controller can call `ticket = request_pause!(directory)` during execu
 To migrate, save the approved `simulation_status(directory)` and the receiving installation's `simulation_revision()` independently. Start a fresh process in that installation, recreate the adapter and call `migrate_simulation!(directory, adapter, source_receipt, approved_revision, verify)`. The read-only function `verify(candidate, source_receipt)` must independently check the first successor, including events, state, time, work and study tolerances, and return true only on success. A changed schema, circuit, settings, Julia version or machine fails closed. Native checkpoint restrictions still apply. Battery checkpoints require their original producer. Each accepted step is saved and read back before the receipt changes. A refusal or crash before commit leaves the old receipt resumable. After an interrupted operation, inspect the receipt before choosing the runtime to restart. Never revert over a newer accepted step.
 
 Use `machine_simulation` for a detailed Type 59 workspace after its first accepted dynamic step. Use `converter_simulation` or `battery_simulation` in `AIMORA.EMTStudy` for their corresponding integrators. Other study owners can implement `SimulationAdapter` with one accepted transition, an isolated checkpoint reader and writer, and an inspection function that validates the complete continuation state. A study without a compatible adapter cannot migrate safely. The application owns the decision to retry failed science.
+
+</details>
