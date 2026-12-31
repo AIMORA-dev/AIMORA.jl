@@ -35,6 +35,7 @@ include("voltage_stability.jl")
 include("network_reduction.jl")
 include("parameter_identification.jl")
 include("qsts.jl")
+include("load_allocation.jl")
 
 @testset "public package isolation" begin
     for module_name in (
