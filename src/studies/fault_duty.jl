@@ -57,6 +57,8 @@ struct StandardReference
             :probabilistic,
             :equipment_sizing,
             :thermal_aging,
+            :pv_bess_microgrid,
+            :der_compliance,
         ) || throw(ArgumentError("unsupported standard method_family: $method_family"))
         conformance_claim in (
             :analytical_implementation,
