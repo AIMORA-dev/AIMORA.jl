@@ -31,6 +31,7 @@ include("rms_dynamics.jl")
 include("frequency_response.jl")
 include("facts_hvdc.jl")
 include("small_signal.jl")
+include("voltage_stability.jl")
 
 @testset "public package isolation" begin
     for module_name in (
