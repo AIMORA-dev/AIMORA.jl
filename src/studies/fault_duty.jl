@@ -66,6 +66,9 @@ struct StandardReference
             :power_quality,
             :grounding_design,
             :expansion_planning,
+            :extreme_resilience,
+            :asset_health,
+            :digital_twin,
             :der_compliance,
         ) || throw(ArgumentError("unsupported standard method_family: $method_family"))
         conformance_claim in (
