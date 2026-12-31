@@ -58,6 +58,9 @@ struct StandardReference
             :equipment_sizing,
             :thermal_aging,
             :pv_bess_microgrid,
+            :unit_commitment_economic_dispatch,
+            :feeder_reconfiguration,
+            :service_restoration,
             :der_compliance,
         ) || throw(ArgumentError("unsupported standard method_family: $method_family"))
         conformance_claim in (
