@@ -1,50 +1,48 @@
 # AIMORA.jl
 
-**Analytical Integration for Multiphase Overvoltage and Response Analysis**
+[![Public package CI](https://github.com/AIMORA-dev/AIMORA.jl/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/AIMORA-dev/AIMORA.jl/actions/workflows/ci.yml)
+[Engineering manual](https://aimora-dev.github.io/AIMORAResources/) · [Verification](VERIFICATION.md) · [Examples](https://github.com/AIMORA-dev/AIMORAResources/blob/main/GALLERY.md) · [Release notes](CHANGELOG.md)
 
-AIMORA is a Julia-native power-system engineering platform. The public package owns study contracts, project and asset schemas, validation, model metadata, reporting utilities, and open engineering models. Production numerical capabilities are supplied through separately licensed distributions.
+AIMORA is a **power system simulation platform** for investigating electrical transients, equipment behavior and converter controls. This package provides the engineering API. Use it to prepare study inputs, check a model’s assumptions and inspect time series and results.
 
-## Installation
+## First simulation
+
+The public inverter model runs with Julia 1.10 or later. This example uses a temporary environment and the same revision as the [published comparison](VERIFICATION.md).
 
 ```julia
 using Pkg
-Pkg.add(url = "https://github.com/AIMORA-dev/AIMORA.jl")
+Pkg.activate(; temp=true)
+Pkg.add(url="https://github.com/AIMORA-dev/AIMORA.jl", rev="4748c7fa8559fd1da5111065f556172cf211e33a")
 
 using AIMORA
-AIMORA.solver_status()
+samples = AIMORA.Inverter.simulate_inverter()
+peak, i = findmax(row -> row[6], samples)
+(; peak_pu=peak, time_ms=1000 * samples[i][1])
 ```
 
-The public package loads independently. Project data, study input profiles, asset tables, validation, inverter examples, and future study interfaces remain available. A production-solve request without an explicitly registered backend returns `AIMORA.SolverUnavailableResult`. Installation and explicit activation instructions for licensed capabilities are provided with the corresponding distribution.
+![Recorded inverter active power, with an expanded view of settling after the step](https://raw.githubusercontent.com/AIMORA-dev/.github/main/profile/response.svg)
 
-## Current scientific scope
+At 50 ms the active power command rises from 0.45 to 0.85 pu. The highest sampled output is **0.86531 pu at 51.30 ms**. The second panel enlarges the vertical scale. This average-value model assumes a balanced grid and constant DC voltage. Use it for control response, not switching ripple.
 
-- Julia-only electromagnetic-transient execution for the accepted `aimora_bpa_emtp_replacement_v1` target set in the production distribution
-- Typed project, scenario, study, result, validation, and asset-table APIs
-- Open inverter model and fixed-step demonstration
-- Overhead and cable line-constants implementations in the full engine
-- Explicit architecture contracts for power flow, short circuit, protection, and arc flash; these studies are not yet claimed as implemented
-- Optional CUDA fixed-admittance batching when the numerical backend and a functional CUDA device are present
+To reproduce the plots and export the samples, follow the [case instructions](https://github.com/AIMORA-dev/AIMORAResources/tree/main/AIMORACases/examples/emt/inverter). To work on the current source, clone this repository and use `julia --project=.` from its root.
 
-CPU remains the default. Backend-neutral support for AMD, Intel, and other GPU families is an architectural target, not a current compatibility claim.
+## Selecting a study
 
-## Package layout
+| Task | Where to start |
+| --- | --- |
+| Understand the inverter equations and assumptions | [Inverter source](src/models/inverter.jl) · [Five numerical checks](VERIFICATION.md) |
+| Select an equipment model | [Models](src/models/) · [Model reference](https://aimora-dev.github.io/AIMORAResources/model-reference/) |
+| Check whether a study is available | [Study guide](https://aimora-dev.github.io/AIMORAResources/study-reference/) · [Study implementation](src/studies/) |
+| Prepare project data, layouts and reports | [AIMORAPlatform](https://github.com/AIMORA-dev/AIMORAPlatform) |
+| Review inputs and recorded results | [AIMORAResources](https://github.com/AIMORA-dev/AIMORAResources) |
 
-```text
-src/AIMORA.jl              package entrypoint
-src/solver_api/             public backend contracts and typed availability results
-src/core/            public study, model, table, and validation contracts
-src/models/          public equipment and component implementations
-src/studies/         public study workflows and declared roadmap
-src/io/              public input/output and reporting implementations
-test/                      public and production integration package tests
-check.jl                   package structure and publication-boundary check
-Makefile                   test and check commands
-```
+Run `AIMORA.solver_status()` to inspect the active backend. A public installation supports the standalone model, data preparation and validation. Production network simulations require the corresponding solver capability. Requests without one return an availability result or the documented capability error. [Research and industry access](https://github.com/AIMORA-dev/.github/blob/main/ACCESS.md) is arranged separately.
 
-## Related repositories
+## Development and citation
 
-- [AIMORAResources](https://github.com/AIMORA-dev/AIMORAResources): compiled historical reference, unified documentation, public cases, catalogues, independent reference models, report templates, teaching material, and provenance
-- [AIMORAPlatform](https://github.com/AIMORA-dev/AIMORAPlatform): project, format, layout, service, visual, reporting, and symbol packages
+[Contribution guide](CONTRIBUTING.md) · [Source checks](check.jl) · [Public tests](test/runtests.jl) · [Citation file](CITATION.cff)
+
+Record the full engine commit, case revision, inputs and numerical settings with a study. The package version alone cannot distinguish development revisions.
 
 ## Licence
 
