@@ -42,6 +42,7 @@ include("short_circuit_iec.jl")
 include("short_circuit_ansi.jl")
 include("short_circuit_unbalanced.jl")
 include("short_circuit_dc.jl")
+include("fault_location.jl")
 
 @testset "public package isolation" begin
     for module_name in (
