@@ -30,6 +30,7 @@ include("phasor_dae_model_api.jl")
 include("rms_dynamics.jl")
 include("frequency_response.jl")
 include("facts_hvdc.jl")
+include("small_signal.jl")
 
 @testset "public package isolation" begin
     for module_name in (
