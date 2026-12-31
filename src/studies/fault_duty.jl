@@ -53,6 +53,10 @@ struct StandardReference
             :contingency_security,
             :hosting_capacity,
             :hybrid_emt_phasor,
+            :reliability,
+            :probabilistic,
+            :equipment_sizing,
+            :thermal_aging,
         ) || throw(ArgumentError("unsupported standard method_family: $method_family"))
         conformance_claim in (
             :analytical_implementation,
