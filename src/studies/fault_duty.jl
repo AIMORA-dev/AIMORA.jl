@@ -61,6 +61,9 @@ struct StandardReference
             :unit_commitment_economic_dispatch,
             :feeder_reconfiguration,
             :service_restoration,
+            :motor_starting,
+            :switchgear_duty,
+            :power_quality,
             :der_compliance,
         ) || throw(ArgumentError("unsupported standard method_family: $method_family"))
         conformance_claim in (
