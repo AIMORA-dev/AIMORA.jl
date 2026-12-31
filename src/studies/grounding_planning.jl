@@ -75,8 +75,8 @@ struct GroundingGridCase
         rho_soil_ohm_m::Real,
         rho_bottom_ohm_m::Real = rho_soil_ohm_m,
         top_layer_depth_m::Real = Inf,
-        rho_surface_ohm_m::Real = 2500.0,
         surface_thickness_m::Real = 0.10,
+        rho_surface_ohm_m::Real = (surface_thickness_m <= 1e-9 ? rho_soil_ohm_m : 2500.0),
         fault_current_ka::Real,
         split_factor::Real = 0.60,
         x_over_r::Real = 15.0,
@@ -93,6 +93,8 @@ struct GroundingGridCase
         body_weight_kg in (50, 70) || throw(ArgumentError("body_weight_kg must be 50 or 70"))
         rho_soil_ohm_m > 0 && rho_bottom_ohm_m > 0 && rho_surface_ohm_m > 0 && surface_thickness_m >= 0 ||
             throw(ArgumentError("invalid soil or surface resistivity parameters"))
+        (top_layer_depth_m >= 0 || isinf(top_layer_depth_m)) ||
+            throw(ArgumentError("top_layer_depth_m must be non-negative or Inf"))
         fault_current_ka > 0 && 0 < split_factor <= 1.0 && x_over_r >= 0 && frequency_hz > 0 && fault_duration_s > 0 ||
             throw(ArgumentError("invalid fault current, split factor, or duration"))
         return new(

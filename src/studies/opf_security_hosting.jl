@@ -268,6 +268,8 @@ struct ContingencySettings
     emergency_rating_factor::Float64
     v_min_emerg_pu::Float64
     v_max_emerg_pu::Float64
+    base_opf_max_iterations::Int
+    base_dispatch::Union{Nothing, EconomicScheduleResult}
 
     function ContingencySettings(;
         verify_ac::Bool = true,
@@ -276,10 +278,16 @@ struct ContingencySettings
         emergency_rating_factor::Real = 1.0,
         v_min_emerg_pu::Real = 0.90,
         v_max_emerg_pu::Real = 1.08,
+        base_opf_max_iterations::Integer = 80,
+        base_dispatch::Union{Nothing, EconomicScheduleResult} = nothing,
     )
-        emergency_rating_factor > 0 && v_min_emerg_pu > 0 && v_max_emerg_pu > v_min_emerg_pu ||
-            throw(ArgumentError("invalid emergency limits"))
-        return new(verify_ac, include_all_n1, Int(max_ac_verifications), Float64(emergency_rating_factor), Float64(v_min_emerg_pu), Float64(v_max_emerg_pu))
+        emergency_rating_factor > 0 && v_min_emerg_pu > 0 && v_max_emerg_pu > v_min_emerg_pu && base_opf_max_iterations >= 1 ||
+            throw(ArgumentError("invalid emergency limits or base_opf_max_iterations"))
+        return new(
+            verify_ac, include_all_n1, Int(max_ac_verifications),
+            Float64(emergency_rating_factor), Float64(v_min_emerg_pu), Float64(v_max_emerg_pu),
+            Int(base_opf_max_iterations), base_dispatch,
+        )
     end
 end
 
