@@ -1,0 +1,40 @@
+name: Public inverter checks
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  public-example:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: engine
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: AIMORA-dev/AIMORAResources
+          ref: 5c4c791d6bc0278a43962ff109e6b8f85cad67f0
+          path: resources
+          persist-credentials: false
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: '1.10'
+      - name: Reproduce the archived power trace and check the controller
+        env:
+          JULIA_LOAD_PATH: '@:@stdlib'
+        run: |
+          mkdir evidence
+          git -C engine rev-parse HEAD > evidence/engine.txt
+          git -C resources rev-parse HEAD > evidence/resources.txt
+          julia --version > evidence/environment.txt
+          lscpu >> evidence/environment.txt
+          julia --startup-file=no --project=engine engine/test/public_example.jl resources/AIMORACases/examples/emt/inverter/outputs/inverter_timeseries.csv evidence
+          cat evidence/comparison.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inverter-evidence
+          path: evidence/
+          retention-days: 14
