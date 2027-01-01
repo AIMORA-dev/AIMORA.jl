@@ -836,10 +836,15 @@ end
         software_target,
         [input_channel, output_channel],
     )
-    @test preparation isa realtime.RealtimePreparation
-    @test preparation.profile == :linux_in_process_soft
-    @test !preparation.hard_realtime
-    @test !preparation.physical_hardware
+    if Sys.islinux()
+        @test preparation isa realtime.RealtimePreparation
+        @test preparation.profile == :linux_in_process_soft
+        @test !preparation.hard_realtime
+        @test !preparation.physical_hardware
+    else
+        @test preparation isa realtime.RealtimeUnavailableResult
+        @test preparation.code == :unsupported_operating_system
+    end
     @test_throws ArgumentError realtime.prepare_realtime_target(
         software_target,
         [input_channel, input_channel],
@@ -930,209 +935,222 @@ end
     @test safety.latched
     @test safety.failure_code == :deadline_overrun
 
-    controller! = function (
-        destination_inputs,
-        source_outputs,
-        _controller_state,
-        _logical_step,
-        _logical_time_ns,
-    )
-        destination_inputs[1] = 1.0 - 0.1 * source_outputs[1]
-        return nothing
-    end
-    model_step! = function (
-        state,
-        inputs,
-        outputs,
-        _logical_step,
-        _logical_time_s,
-        step_s,
-    )
-        state[1] += inputs[1] * step_s
-        outputs[1] = state[1]
-        return nothing
-    end
-    capture_state! = (checkpoint, state) -> copyto!(checkpoint, state)
-    restore_state! = (state, checkpoint) -> copyto!(state, checkpoint)
-    paced_target = realtime.RealtimeTarget(
-        :paced_in_process,
-        realtime.NativeLinuxSoftwareTarget;
-        period_ns=10_000_000,
-        step_count=5,
-        overrun_policy=realtime.FailSafeOnOverrun,
-    )
-    paced_preparation = realtime.prepare_realtime_target(
-        paced_target,
-        [input_channel, output_channel],
-    )
-    paced_interface = realtime.InProcessControllerInterface(
-        controller!,
-        nothing,
-        paced_preparation.channels,
-    )
-    paced_state = [0.0]
-    paced_result = realtime.run_paced_realtime!(
-        model_step!,
-        paced_state,
-        paced_interface,
-        paced_preparation;
-        checkpoint=[0.0],
-        capture_state!,
-        restore_state!,
-        input_values=[1.0],
-        output_values=[0.0],
-    )
-    @test paced_result.failure === nothing
-    @test paced_result.accepted_steps == 5
-    @test length(paced_result.timing_samples) == 5
-    @test paced_result.timing_summary.overruns == 0
-    @test paced_interface.sequence == 5
-    @test paced_result.metadata.interface_kind == :in_process
-    @test paced_result.metadata.clock == :CLOCK_MONOTONIC
-    @test occursin(r"^[0-9a-f]{64}$", paced_result.metadata.configuration_sha256)
-    @test !paced_result.metadata.hard_realtime
-    @test !paced_result.metadata.physical_hardware
+    if Sys.islinux()
+        controller! = function (
+            destination_inputs,
+            source_outputs,
+            _controller_state,
+            _logical_step,
+            _logical_time_ns,
+        )
+            destination_inputs[1] = 1.0 - 0.1 * source_outputs[1]
+            return nothing
+        end
+        model_step! = function (
+            state,
+            inputs,
+            outputs,
+            _logical_step,
+            _logical_time_s,
+            step_s,
+        )
+            state[1] += inputs[1] * step_s
+            outputs[1] = state[1]
+            return nothing
+        end
+        capture_state! = (checkpoint, state) -> copyto!(checkpoint, state)
+        restore_state! = (state, checkpoint) -> copyto!(state, checkpoint)
+        paced_target = realtime.RealtimeTarget(
+            :paced_in_process,
+            realtime.NativeLinuxSoftwareTarget;
+            period_ns=10_000_000,
+            step_count=5,
+            overrun_policy=realtime.FailSafeOnOverrun,
+        )
+        paced_preparation = realtime.prepare_realtime_target(
+            paced_target,
+            [input_channel, output_channel],
+        )
+        paced_interface = realtime.InProcessControllerInterface(
+            controller!,
+            nothing,
+            paced_preparation.channels,
+        )
+        paced_state = [0.0]
+        paced_result = realtime.run_paced_realtime!(
+            model_step!,
+            paced_state,
+            paced_interface,
+            paced_preparation;
+            checkpoint=[0.0],
+            capture_state!,
+            restore_state!,
+            input_values=[1.0],
+            output_values=[0.0],
+        )
+        @test paced_result.failure === nothing
+        @test paced_result.accepted_steps == 5
+        @test length(paced_result.timing_samples) == 5
+        @test paced_result.timing_summary.overruns == 0
+        @test paced_interface.sequence == 5
+        @test paced_result.metadata.interface_kind == :in_process
+        @test paced_result.metadata.clock == :CLOCK_MONOTONIC
+        @test occursin(r"^[0-9a-f]{64}$", paced_result.metadata.configuration_sha256)
+        @test !paced_result.metadata.hard_realtime
+        @test !paced_result.metadata.physical_hardware
 
-    udp_target = realtime.RealtimeTarget(
-        :paced_local_udp,
-        realtime.LocalUDPControllerTarget;
-        period_ns=10_000_000,
-        step_count=5,
-        overrun_policy=realtime.FailSafeOnOverrun,
-    )
-    udp_unbound = realtime.prepare_realtime_target(
-        udp_target,
-        [input_channel, output_channel],
-    )
-    @test udp_unbound isa realtime.RealtimeUnavailableResult
-    @test udp_unbound.code == :local_udp_interface_not_bound
-    udp_controller! = function (
-        destination_inputs,
-        source_outputs,
-        controller_state,
-        _logical_step,
-        _logical_time_ns,
-    )
-        destination_inputs[1] = 1.0 - 0.1 * source_outputs[1]
-        return controller_state + 1
-    end
-    udp_interface = realtime.open_local_udp_controller(
-        udp_controller!,
-        0,
-        [input_channel, output_channel],
-    )
-    udp_preparation = realtime.prepare_realtime_target(
-        udp_target,
-        [input_channel, output_channel],
-        udp_interface,
-    )
-    @test udp_preparation isa realtime.RealtimePreparation
-    @test udp_preparation.profile == :linux_local_udp_soft
-    udp_state = [0.0]
-    udp_result = realtime.run_paced_realtime!(
-        model_step!,
-        udp_state,
-        udp_interface,
-        udp_preparation;
-        checkpoint=[0.0],
-        capture_state!,
-        restore_state!,
-        input_values=[1.0],
-        output_values=[0.0],
-    )
-    @test udp_result.failure === nothing
-    @test udp_result.accepted_steps == 5
-    @test udp_result.timing_summary.overruns == 0
-    @test udp_interface.sequence == 5
-    @test udp_interface.controller_state == 5
-    @test realtime.close_realtime_interface!(udp_interface) === udp_interface
-    @test udp_interface.closed
+        udp_target = realtime.RealtimeTarget(
+            :paced_local_udp,
+            realtime.LocalUDPControllerTarget;
+            period_ns=10_000_000,
+            step_count=5,
+            overrun_policy=realtime.FailSafeOnOverrun,
+        )
+        udp_unbound = realtime.prepare_realtime_target(
+            udp_target,
+            [input_channel, output_channel],
+        )
+        @test udp_unbound isa realtime.RealtimeUnavailableResult
+        @test udp_unbound.code == :local_udp_interface_not_bound
+        udp_controller! = function (
+            destination_inputs,
+            source_outputs,
+            controller_state,
+            _logical_step,
+            _logical_time_ns,
+        )
+            destination_inputs[1] = 1.0 - 0.1 * source_outputs[1]
+            return controller_state + 1
+        end
+        udp_interface = realtime.open_local_udp_controller(
+            udp_controller!,
+            0,
+            [input_channel, output_channel],
+        )
+        udp_preparation = realtime.prepare_realtime_target(
+            udp_target,
+            [input_channel, output_channel],
+            udp_interface,
+        )
+        @test udp_preparation isa realtime.RealtimePreparation
+        @test udp_preparation.profile == :linux_local_udp_soft
+        udp_state = [0.0]
+        udp_result = realtime.run_paced_realtime!(
+            model_step!,
+            udp_state,
+            udp_interface,
+            udp_preparation;
+            checkpoint=[0.0],
+            capture_state!,
+            restore_state!,
+            input_values=[1.0],
+            output_values=[0.0],
+        )
+        @test udp_result.failure === nothing
+        @test udp_result.accepted_steps == 5
+        @test udp_result.timing_summary.overruns == 0
+        @test udp_interface.sequence == 5
+        @test udp_interface.controller_state == 5
+        @test realtime.close_realtime_interface!(udp_interface) === udp_interface
+        @test udp_interface.closed
 
-    slow_model_step! = function (
-        state,
-        inputs,
-        outputs,
-        logical_step,
-        logical_time_s,
-        step_s,
-    )
-        model_step!(state, inputs, outputs, logical_step, logical_time_s, step_s)
-        realtime.wait_until_monotonic_ns(realtime.monotonic_time_ns() + 2_000_000)
-        return nothing
-    end
-    overrun_target = realtime.RealtimeTarget(
-        :fail_safe_overrun,
-        realtime.NativeLinuxSoftwareTarget;
-        period_ns=1_000_000,
-        step_count=2,
-    )
-    overrun_preparation = realtime.prepare_realtime_target(
-        overrun_target,
-        [input_channel, output_channel],
-    )
-    overrun_interface = realtime.InProcessControllerInterface(
-        controller!,
-        nothing,
-        overrun_preparation.channels,
-    )
-    overrun_state = [0.0]
-    overrun_output = [0.0]
-    overrun_result = realtime.run_paced_realtime!(
-        slow_model_step!,
-        overrun_state,
-        overrun_interface,
-        overrun_preparation;
-        checkpoint=[0.0],
-        capture_state!,
-        restore_state!,
-        input_values=[1.0],
-        output_values=overrun_output,
-    )
-    @test overrun_result.failure.code == :deadline_overrun
-    @test overrun_result.accepted_steps == 0
-    @test overrun_interface.sequence == 0
-    @test overrun_result.final_input_values == [1.0]
-    @test overrun_state == [0.0]
-    @test overrun_result.safety.latched
-    @test overrun_interface.output_values == [0.0]
-    @test overrun_result.final_output_values == overrun_output == overrun_interface.output_values
+        slow_model_step! = function (
+            state,
+            inputs,
+            outputs,
+            logical_step,
+            logical_time_s,
+            step_s,
+        )
+            model_step!(state, inputs, outputs, logical_step, logical_time_s, step_s)
+            realtime.wait_until_monotonic_ns(realtime.monotonic_time_ns() + 2_000_000)
+            return nothing
+        end
+        overrun_target = realtime.RealtimeTarget(
+            :fail_safe_overrun,
+            realtime.NativeLinuxSoftwareTarget;
+            period_ns=1_000_000,
+            step_count=2,
+        )
+        overrun_preparation = realtime.prepare_realtime_target(
+            overrun_target,
+            [input_channel, output_channel],
+        )
+        overrun_interface = realtime.InProcessControllerInterface(
+            controller!,
+            nothing,
+            overrun_preparation.channels,
+        )
+        overrun_state = [0.0]
+        overrun_output = [0.0]
+        overrun_result = realtime.run_paced_realtime!(
+            slow_model_step!,
+            overrun_state,
+            overrun_interface,
+            overrun_preparation;
+            checkpoint=[0.0],
+            capture_state!,
+            restore_state!,
+            input_values=[1.0],
+            output_values=overrun_output,
+        )
+        @test overrun_result.failure.code == :deadline_overrun
+        @test overrun_result.accepted_steps == 0
+        @test overrun_interface.sequence == 0
+        @test overrun_result.final_input_values == [1.0]
+        @test overrun_state == [0.0]
+        @test overrun_result.safety.latched
+        @test overrun_interface.output_values == [0.0]
+        @test overrun_result.final_output_values == overrun_output == overrun_interface.output_values
 
-    multi_channels = [input_channel,
-        realtime.RealtimeChannel(:first_output, :output, "1", 1.0, 0.0, -10.0, 10.0, -2.0),
-        realtime.RealtimeChannel(:second_output, :output, "1", 1.0, 0.0, -10.0, 10.0, 1.25),
-    ]
-    failure_target = realtime.RealtimeTarget(
-        :multichannel_rejected_step, realtime.NativeLinuxSoftwareTarget;
-        period_ns=10_000_000, step_count=3, overrun_policy=realtime.MeasureOnlyOverrun,
-    )
-    failure_preparation = realtime.prepare_realtime_target(failure_target, multi_channels)
-    failure_interface = realtime.InProcessControllerInterface(
-        controller!, nothing, failure_preparation.channels,
-    )
-    function multichannel_step!(state, inputs, outputs, step, time_s, step_s)
-        model_step!(state, inputs, outputs, step, time_s, step_s)
-        step == 1 && (inputs[1] = -4.0)
-        outputs[2] = step == 1 ? NaN : -state[1]
-        return nothing
+        multi_channels = [input_channel,
+            realtime.RealtimeChannel(:first_output, :output, "1", 1.0, 0.0, -10.0, 10.0, -2.0),
+            realtime.RealtimeChannel(:second_output, :output, "1", 1.0, 0.0, -10.0, 10.0, 1.25),
+        ]
+        failure_target = realtime.RealtimeTarget(
+            :multichannel_rejected_step, realtime.NativeLinuxSoftwareTarget;
+            period_ns=10_000_000, step_count=3, overrun_policy=realtime.MeasureOnlyOverrun,
+        )
+        failure_preparation = realtime.prepare_realtime_target(failure_target, multi_channels)
+        failure_interface = realtime.InProcessControllerInterface(
+            controller!, nothing, failure_preparation.channels,
+        )
+        function multichannel_step!(state, inputs, outputs, step, time_s, step_s)
+            model_step!(state, inputs, outputs, step, time_s, step_s)
+            step == 1 && (inputs[1] = -4.0)
+            outputs[2] = step == 1 ? NaN : -state[1]
+            return nothing
+        end
+        failure_state = [0.0]
+        failure_output = [0.0, 0.0]
+        failure_result = realtime.run_paced_realtime!(
+            multichannel_step!, failure_state, failure_interface, failure_preparation;
+            checkpoint=[0.0], capture_state!, restore_state!,
+            input_values=[1.0], output_values=failure_output,
+        )
+        @test failure_result.failure.code == :execution_failure
+        @test failure_result.failure.logical_step == 1
+        @test failure_result.accepted_steps == failure_interface.sequence == 1
+        @test failure_state == [0.01]
+        @test failure_result.final_input_values == failure_interface.input_values == [1.0 - 0.1 * 0.01]
+        @test_throws ArgumentError realtime.prepare_realtime_target(
+            failure_target, reverse(multi_channels), failure_interface,
+        )
+        @test failure_result.safety.latched
+        @test !failure_interface.prepared
+        @test failure_result.safety.safe_output_values == [-2.0, 1.25]
+        @test failure_result.final_output_values == failure_output == failure_interface.output_values ==
+            [-2.0, 1.25]
+    else
+        udp_target = realtime.RealtimeTarget(
+            :paced_local_udp,
+            realtime.LocalUDPControllerTarget;
+            period_ns=10_000_000,
+            step_count=5,
+            overrun_policy=realtime.FailSafeOnOverrun,
+        )
+        udp_result = realtime.prepare_realtime_target(udp_target, [input_channel, output_channel])
+        @test udp_result isa realtime.RealtimeUnavailableResult
+        @test udp_result.code == :unsupported_operating_system
     end
-    failure_state = [0.0]
-    failure_output = [0.0, 0.0]
-    failure_result = realtime.run_paced_realtime!(
-        multichannel_step!, failure_state, failure_interface, failure_preparation;
-        checkpoint=[0.0], capture_state!, restore_state!,
-        input_values=[1.0], output_values=failure_output,
-    )
-    @test failure_result.failure.code == :execution_failure
-    @test failure_result.failure.logical_step == 1
-    @test failure_result.accepted_steps == failure_interface.sequence == 1
-    @test failure_state == [0.01]
-    @test failure_result.final_input_values == failure_interface.input_values == [1.0 - 0.1 * 0.01]
-    @test_throws ArgumentError realtime.prepare_realtime_target(
-        failure_target, reverse(multi_channels), failure_interface,
-    )
-    @test failure_result.safety.latched
-    @test !failure_interface.prepared
-    @test failure_result.safety.safe_output_values == [-2.0, 1.25]
-    @test failure_result.final_output_values == failure_output == failure_interface.output_values ==
-        [-2.0, 1.25]
 end
