@@ -47,5 +47,34 @@ const PC = AIMORA.ProtectionCoordinationStudy
         @test res.bus_results[3].method_used == :dc_maximum_power
         @test res.bus_results[4].method_used == :dc_stokes_oppenlander
         @test res.worst_incident_energy_cal_cm2 > 0.0
+        @test res.all_clearing_resolved
+
+        # Non-pickup / unresolved clearing: nominal clears, I_arc_min does NOT pick up
+        rel_min_only = PC.OvercurrentRelaySpec(id = "R_MIN_MISS", bus_id = "MCC_MIN", curve_family = :iec_standard_inverse, pickup_ka = 17.5, tms = 0.1, breaker_time_s = 0.05)
+        # Non-pickup / unresolved clearing: neither I_arc_nom nor I_arc_min picks up
+        rel_both_miss = PC.OvercurrentRelaySpec(id = "R_BOTH_MISS", bus_id = "MCC_BOTH", curve_family = :iec_standard_inverse, pickup_ka = 30.0, tms = 0.1, breaker_time_s = 0.05)
+        for cap_flag in (false, true)
+            s_af = AF.ArcFlashScreeningSettings(apply_two_second_cap = cap_flag)
+            r_min = AF.run_arc_flash_screening(AF.ArcFlashScreeningCase(ac_buses = [
+                AF.ACArcFlashBusSpec(bus_id = "MCC_MIN", nominal_kv = 0.48, bolted_fault_ka = 25.0, protecting_device = rel_min_only, source_device_id = "R_MIN_MISS"),
+            ]); settings = s_af)
+            @test AF.validate_arc_flash_result(r_min)
+            @test r_min.status == :unresolved_clearing && !r_min.converged && !r_min.all_clearing_resolved
+            b_m = r_min.bus_results[1]
+            @test !b_m.clearing_resolved && b_m.nominal_arc_cleared && !b_m.min_arc_cleared
+            @test b_m.governing_scenario == :unresolved_clearing_min_arc
+            @test b_m.advisory_energy_band == :unresolved_no_clearing
+            @test !b_m.two_second_cap_applied && !isfinite(b_m.incident_energy_cal_cm2)
+
+            r_both = AF.run_arc_flash_screening(AF.ArcFlashScreeningCase(ac_buses = [
+                AF.ACArcFlashBusSpec(bus_id = "MCC_BOTH", nominal_kv = 0.48, bolted_fault_ka = 25.0, protecting_device = rel_both_miss, source_device_id = "R_BOTH_MISS"),
+            ]); settings = s_af)
+            @test AF.validate_arc_flash_result(r_both)
+            @test r_both.status == :unresolved_clearing && !r_both.converged && !r_both.all_clearing_resolved
+            b_b = r_both.bus_results[1]
+            @test !b_b.clearing_resolved && !b_b.nominal_arc_cleared && !b_b.min_arc_cleared
+            @test b_b.governing_scenario == :unresolved_clearing_both
+            @test !b_b.two_second_cap_applied && !isfinite(b_b.incident_energy_cal_cm2)
+        end
     end
 end

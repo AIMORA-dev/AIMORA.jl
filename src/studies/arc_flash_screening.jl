@@ -237,6 +237,9 @@ struct ArcFlashBusResult
     within_standard_domain::Bool
     two_second_cap_applied::Bool
     arc_sustained::Bool
+    clearing_resolved::Bool
+    nominal_arc_cleared::Bool
+    min_arc_cleared::Bool
     source_device_id::String
     warnings::Vector{String}
 end
@@ -250,6 +253,7 @@ struct ArcFlashScreeningResult
     worst_incident_energy_cal_cm2::Float64
     worst_bus_id::String
     all_within_domain::Bool
+    all_clearing_resolved::Bool
     source_fault_duty_hash::String
     source_protection_hash::String
     input_signature::String
@@ -353,14 +357,42 @@ function validate_arc_flash_result(res::ArcFlashScreeningResult)
     res.standard.conformance_claim == :analytical_implementation ||
         throw(ArgumentError("arc-flash screening must declare conformance_claim = :analytical_implementation"))
     !isempty(res.non_certification_notice) || throw(ArgumentError("non_certification_notice must be non-empty"))
+    expected_all_resolved = all(b -> b.clearing_resolved, res.bus_results)
+    res.all_clearing_resolved == expected_all_resolved ||
+        throw(ArgumentError("all_clearing_resolved flag inconsistent with bus_results"))
+    if !res.all_clearing_resolved
+        res.status == :unresolved_clearing ||
+            throw(ArgumentError("unresolved arc-flash clearing must set status = :unresolved_clearing"))
+        !res.converged ||
+            throw(ArgumentError("unresolved arc-flash clearing must set converged = false"))
+        !isfinite(res.worst_incident_energy_cal_cm2) ||
+            throw(ArgumentError("unresolved arc-flash clearing must report non-finite worst_incident_energy_cal_cm2"))
+    end
     for b in res.bus_results
-        if b.arc_sustained
+        if !b.clearing_resolved
+            !isfinite(b.governing_clearing_time_s) ||
+                throw(ArgumentError("unresolved clearing on $(b.bus_id) must have non-finite governing_clearing_time_s"))
+            !isfinite(b.incident_energy_cal_cm2) ||
+                throw(ArgumentError("unresolved clearing on $(b.bus_id) must have non-finite incident_energy_cal_cm2"))
+            !isfinite(b.arc_flash_boundary_mm) ||
+                throw(ArgumentError("unresolved clearing on $(b.bus_id) must have non-finite arc_flash_boundary_mm"))
+            b.advisory_energy_band == :unresolved_no_clearing ||
+                throw(ArgumentError("unresolved clearing on $(b.bus_id) must set advisory_energy_band = :unresolved_no_clearing"))
+            !b.two_second_cap_applied ||
+                throw(ArgumentError("unresolved clearing on $(b.bus_id) must not claim two_second_cap_applied = true"))
+            b.governing_scenario in (:unresolved_clearing_nominal, :unresolved_clearing_min_arc, :unresolved_clearing_both) ||
+                throw(ArgumentError("invalid unresolved governing_scenario $(b.governing_scenario) on $(b.bus_id)"))
+            !isempty(b.warnings) ||
+                throw(ArgumentError("unresolved clearing on $(b.bus_id) must emit explicit warnings"))
+        elseif b.arc_sustained
             (isfinite(b.incident_energy_j_cm2) && b.incident_energy_j_cm2 >= 0.0) ||
                 throw(ArgumentError("invalid incident_energy_j_cm2 on $(b.bus_id)"))
             abs(b.incident_energy_cal_cm2 - b.incident_energy_j_cm2 / 4.184) <= 1e-10 * max(1.0, b.incident_energy_cal_cm2) ||
                 throw(ArgumentError("inconsistent J/cm^2 vs cal/cm^2 conversion on $(b.bus_id)"))
             (isfinite(b.arc_flash_boundary_mm) && b.arc_flash_boundary_mm >= 0.0) ||
                 throw(ArgumentError("invalid arc_flash_boundary_mm on $(b.bus_id)"))
+            b.advisory_energy_band != :unresolved_no_clearing ||
+                throw(ArgumentError("resolved bus $(b.bus_id) cannot use :unresolved_no_clearing band"))
         end
     end
     return true

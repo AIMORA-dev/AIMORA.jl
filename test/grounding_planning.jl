@@ -48,6 +48,29 @@ using AIMORA
         @test rg.overall_safe
         @test rg.e_mesh_v <= rg.e_touch_tolerable_v
 
+        # Bare-soil invariance & safety verdict flip (100 ohm-m, 70 kg, 0.5 s => Et_tol = 255.34 V regardless of rho_surface)
+        g_bare_100 = GP.GroundingGridCase(;
+            name = "bare_100", lx_m = 40.0, ly_m = 40.0, spacing_d_m = 8.0, burial_depth_h_m = 0.5,
+            conductor_area_mm2 = 120.0, rho_soil_ohm_m = 100.0,
+            surface_thickness_m = 0.0, rho_surface_ohm_m = 100.0,
+            fault_current_ka = 3.0, split_factor = 0.60, x_over_r = 15.0, fault_duration_s = 0.50, body_weight_kg = 70,
+        )
+        g_bare_2500 = GP.GroundingGridCase(;
+            name = "bare_2500", lx_m = 40.0, ly_m = 40.0, spacing_d_m = 8.0, burial_depth_h_m = 0.5,
+            conductor_area_mm2 = 120.0, rho_soil_ohm_m = 100.0,
+            surface_thickness_m = 0.0, rho_surface_ohm_m = 2500.0,
+            fault_current_ka = 3.0, split_factor = 0.60, x_over_r = 15.0, fault_duration_s = 0.50, body_weight_kg = 70,
+        )
+        rb1 = GP.run_substation_grounding(g_bare_100)
+        rb2 = GP.run_substation_grounding(g_bare_2500)
+        @test abs(rb1.e_touch_tolerable_v - 255.3362571199) < 1e-4
+        @test abs(rb1.e_touch_tolerable_v - rb2.e_touch_tolerable_v) < 1e-12
+        @test abs(rb1.e_step_tolerable_v - rb2.e_step_tolerable_v) < 1e-12
+        @test rb1.surface_derating_cs == 1.0 && rb2.surface_derating_cs == 1.0
+        @test 255.34 < rb1.e_mesh_v < 1054.65
+        @test !rb1.overall_safe && !rb2.overall_safe && rb1.status == :unsafe && rb2.status == :unsafe
+        @test rb2.diagnostics["bare_soil"] == true && rb2.diagnostics["effective_contact_rho_ohm_m"] == 100.0
+
         rp = GP.run_capacitor_der_placement(p_case)
         @test rp.converged
         @test rp.optimized_loss_kw < rp.base_loss_kw
