@@ -2012,9 +2012,15 @@ function deck_coupled_dq_machine_parameters(
     else
         raw_speed_tolerance
     end
+    coil_inductances = Float64[row.inductance * inductance_scale for row in coils]
+    if card1.machine_type in (6, 7) && section.initialization_mode == :automatic
+        # The generated series branch already carries this part of winding 3.
+        # Neither the internal step nor the initial phasor may count it twice.
+        coil_inductances[3] -= min(coil_inductances[2], coil_inductances[3])
+    end
     return InductionMachineParameters(
         Float64[row.resistance for row in coils],
-        Float64[row.inductance * inductance_scale for row in coils];
+        coil_inductances;
         time_step_s = time_step_s,
         d_axis_unsaturated_inductance = Float64(card2.value2) * inductance_scale,
         q_axis_unsaturated_inductance = Float64(card3.value2) * inductance_scale,
@@ -3400,10 +3406,10 @@ function _deck_single_phase_excitation_steady_state_impedance(
     parsed::DeckParser.DeckParseResult,
     field_node::Int,
 )
-    physical_resistance_ohm =
-        _deck_single_phase_excitation_resistance_ohm(parsed, field_node)
-    excitation_resistance_base_ohm = 1.0e6
-    return complex(physical_resistance_ohm / excitation_resistance_base_ohm, 0.0)
+    # The prescribed source holds the excitation node. Its grounded connectivity
+    # resistance is in parallel with that source and adds no series impedance.
+    _deck_single_phase_excitation_resistance_ohm(parsed, field_node)
+    return 0.0 + 0.0im
 end
 
 function _deck_single_phase_induction_initialization(
@@ -3414,6 +3420,10 @@ function _deck_single_phase_induction_initialization(
     card1.machine_type in (6, 7) ||
         throw(ArgumentError("single-phase induction initialization requires machine type 6 or 7"))
     parameters = deck_coupled_dq_machine_parameters(parsed; machine_index)
+    parameters.d_axis_saturation_mode == parameters.q_axis_saturation_mode == 0 ||
+        throw(ArgumentError("Single-phase automatic start requires unsaturated axes."))
+    iszero(parameters.d_axis_remanent_flux) && iszero(parameters.q_axis_remanent_flux) ||
+        throw(ArgumentError("Single-phase automatic start requires zero remanent flux."))
     expected_terminal_count = card1.machine_type == 6 ? 4 : 5
     kinematics = deck_coupled_dq_machine_state(
         parsed,
@@ -3430,6 +3440,19 @@ function _deck_single_phase_induction_initialization(
     length(terminal_rows) == expected_terminal_count ||
         throw(ArgumentError("type-$(card1.machine_type) single-phase induction initialization requires $expected_terminal_count terminals"))
     power_terminal_node = Int(terminal_rows[3].terminal_node_value)
+    # Without XOPT the general deck seed uses the first nonzero source,
+    # which may be an unrelated mechanical drive. Check the winding itself.
+    frequency = _deck_steady_state_frequency_hz(parsed)
+    partition = DeckParser.deck_steady_state_frequency_partition(parsed)
+    # The generated leakage node may inherit the default frequency even
+    # when the actual external winding connects to a different source.
+    winding = only(row for row in DeckParser.deck_universal_machine_coil_rows(parsed)
+        if row.machine_index == machine_index && row.coil_index == 3)
+    winding_node = parsed.node_map[winding.terminal_node]
+    operating = _steady_state_terminal_frequency_hz(partition, [winding_node], frequency)
+    isapprox(frequency, operating; rtol=1e-10) || throw(ArgumentError(
+        "Single-phase automatic start requires XOPT or the first AC source to match the power winding frequency.",
+    ))
     power_thevenin = _deck_external_steady_state_thevenin(parsed, power_terminal_node)
     network_nodes = _deck_universal_machine_network_nodes(parsed, machine_index)
     field_source = network_nodes.field_source
@@ -3463,7 +3486,7 @@ function _deck_single_phase_induction_initialization(
                 Int(network_nodes.q_axis_field),
             ) : 0.0 + 0.0im,
         coil_resistances = Float64[row.resistance for row in coil_rows],
-        coil_inductances = Float64[row.inductance for row in coil_rows],
+        coil_inductances = parameters.coil_reactances,
         d_axis_main_inductance = parameters.d_axis_unsaturated_inductance,
         q_axis_main_inductance = parameters.q_axis_unsaturated_inductance,
         slip = slip,

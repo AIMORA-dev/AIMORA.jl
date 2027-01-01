@@ -89,8 +89,21 @@ active_solver_backend() = _ACTIVE_SOLVER_BACKEND[]
 _check_study_access(::Nothing) = nothing
 _check_study_access(::AbstractAIMORASolverBackend) = nothing
 
-"""Return `true` only after a backend has completed explicit runtime activation."""
-solver_available() = active_solver_backend() !== nothing
+# A loaded backend can outlive its license. Keep status inspection safe while
+# require_solver and the private study entry points propagate the actual error.
+function _access_available(backend)
+    backend === nothing && return false
+    try
+        _check_study_access(backend)
+        return true
+    catch err
+        err isa InterruptException && rethrow()
+        return false
+    end
+end
+
+"""Return whether this process has an active backend with current access."""
+solver_available() = _access_available(active_solver_backend())
 
 """Capabilities implemented by a backend. Backend packages extend this method."""
 solver_capabilities(::AbstractAIMORASolverBackend) = SolverCapability[]
@@ -133,7 +146,10 @@ end
 """Report the backward-compatible open-core or full-engine solver state."""
 function solver_status()
     backend = active_solver_backend()
-    available = backend !== nothing
+    available = _access_available(backend)
+    if backend !== nothing && !available
+        return (available=false, mode=:open_core, source=:access_denied, backend=nothing)
+    end
     return (
         available = available,
         mode = available ? :full_engine : :open_core,
@@ -144,17 +160,21 @@ end
 
 """Return `nothing` for an active backend or throw the established installation error."""
 function require_solver()
-    solver_available() && return nothing
+    backend = active_solver_backend()
+    if backend !== nothing
+        _check_study_access(backend)
+        return nothing
+    end
     error(
         "The licensed AIMORA numerical component is not active. " *
-        "Use the installation and activation instructions supplied with your distribution.",
+        "Install the customer runtime and use AIMORA.activate_license!() followed by AIMORA.run_licensed(script).",
     )
 end
 
 """Return the active backend capabilities without exposing implementation details."""
 function solver_capabilities()
     backend = active_solver_backend()
-    return backend === nothing ? SolverCapability[] : solver_capabilities(backend)
+    return _access_available(backend) ? solver_capabilities(backend) : SolverCapability[]
 end
 
 """Return active backend metadata or a typed unavailable result."""

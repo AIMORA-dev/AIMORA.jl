@@ -35,7 +35,8 @@ export ConductanceBranch,
 
 abstract type EMTElement end
 
-refresh_accepted_dependents!(::EMTElement, _voltages, _dt_s::Float64) = nothing
+# User-defined devices are not EMTElements, so the default covers every element type.
+refresh_accepted_dependents!(_element, _voltages, _dt_s::Float64) = nothing
 
 @enum CompanionIntegrationMethod begin
     TrapezoidalCompanion

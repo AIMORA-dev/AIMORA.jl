@@ -1599,6 +1599,8 @@ function _induction_machine_generated_torque(
     ) * parameters.pole_pair_count
 end
 
+const OPEN_ORTHOGONAL_PHASE_RESISTANCE_OHM = 1.0e9
+
 function _induction_machine_voltage_context(
     parameters::InductionMachineParameters,
     mechanical_angle_rad::Float64,
@@ -1618,6 +1620,11 @@ function _induction_machine_voltage_context(
         3,
         3,
     )
+    if parameters.machine_type == 7
+        # The phase at right angles to the single power winding does not exist.
+        rotor_thevenin = copy(rotor_thevenin)
+        rotor_thevenin[2, 2] += OPEN_ORTHOGONAL_PHASE_RESISTANCE_OHM
+    end
     power_transform = _induction_machine_power_transform(
         parameters.pole_pair_count * mechanical_angle_rad,
         parameters.machine_type,

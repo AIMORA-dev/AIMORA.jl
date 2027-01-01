@@ -816,18 +816,18 @@ function _extended_vsc_linear_system(runtime::ExtendedVSCRuntime)
     return nonlinear_linear_system(runtime.nonlinear_system)
 end
 
+# Current from the converter filter into the grid node, positive toward the grid.
 function _extended_vsc_grid_current(runtime, phase, time_s)
     runtime.grid_filters === nothing || return runtime.grid_filters[phase].i_last
     p = runtime.parameters
     p.filter.family === SwitchDetailedVSC.SeriesLFilter &&
         return runtime.converter_filters[phase].i_last
     source = runtime.grid_sources[phase]
-    _extended_vsc_grid_source_connected(source, time_s) || return 0.0
     system = _extended_vsc_linear_system(runtime)
     neutral_voltage = source.neutral_node == 0 ? 0.0 : system.v[source.neutral_node]
-    terminal_voltage = system.v[source.phase_node] - neutral_voltage
-    return (_extended_vsc_grid_source_voltage(source, time_s) - terminal_voltage) /
-        source.resistance_ohm
+    load_current = (system.v[source.phase_node] - neutral_voltage) /
+        p.grid_load_resistance_ohm
+    return load_current - _extended_vsc_grid_source_current(runtime, phase, time_s)
 end
 
 function _extended_vsc_grid_source_current(runtime, phase, time_s)
@@ -960,7 +960,11 @@ struct ExtendedVSCControlComputer end
 function (::ExtendedVSCControlComputer)(runtime, measurement, _time_s, _sample_index)
     if runtime.bridge_topology.blocked
         command = _extended_vsc_initial_command(runtime.parameters)
-        runtime.control_state.mode = SwitchDetailedVSC.VSCBlockedOperation
+        SwitchDetailedVSC.track_blocked_extended_vsc!(
+            runtime.control_state,
+            measurement,
+            runtime.parameters,
+        )
         return SwitchDetailedVSC.ExtendedVSCControlCommand(
             command.controller_family,
             command.wire_form,

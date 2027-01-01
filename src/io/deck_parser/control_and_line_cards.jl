@@ -774,7 +774,15 @@ function finalize_universal_machine_machine_rows!(
     end
     branch_reactance = universal_machine_generated_branch_reactance(coils)
     allocation_frequency_hz = deck_fixed_time_horizon_options(result).x_frequency_hz
-    if branch_reactance !== missing &&
+    if branch_reactance !== missing && state.machine_type in (6, 7) &&
+       state.initialization_mode == :automatic
+        leakage_h = min(coils[2].inductance, coils[3].inductance)
+        if last(result.universal_machine_section_rows).parameter_basis == :power_frequency_normalized
+            leakage_h /= 2.0 * pi * _deck_nominal_steady_state_frequency_hz(result)
+        end
+        branch_reactance = allocation_frequency_hz > 0.0 ?
+            2.0 * pi * allocation_frequency_hz * leakage_h : 1000.0 * leakage_h
+    elseif branch_reactance !== missing &&
        state.machine_type in (3, 4) && state.initialization_mode == :automatic &&
        last(result.universal_machine_section_rows).parameter_basis == :physical_si &&
        allocation_frequency_hz > 0.0

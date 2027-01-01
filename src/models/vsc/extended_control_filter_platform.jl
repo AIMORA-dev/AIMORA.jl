@@ -1014,6 +1014,62 @@ function _advance_resonator!(state, error, frequency_rad_per_s, order, control)
     return state.derivative_state
 end
 
+"""
+    track_blocked_extended_vsc!(state, measurement, parameters)
+
+Keep the phase reference and the sequence window moving while the bridge is
+blocked. Grid-following families keep tracking the measured voltage and
+grid-forming families advance at their last frequency. Current, voltage and
+resonant integrators are cleared, so a restart does not reuse stale values.
+"""
+function track_blocked_extended_vsc!(
+    state::ExtendedVSCControlState,
+    measurement::ExtendedVSCMeasurement,
+    parameters::ExtendedVSCParameters,
+)
+    control = parameters.controller
+    dt = control.control_period_s
+    sequence = advance_vsc_sequence_extractor!(
+        state.sequence,
+        measurement.phase_voltage_v,
+        state.angle_rad,
+    )
+    power = instantaneous_three_phase_power(
+        measurement.phase_voltage_v,
+        measurement.grid_current_a,
+        state.angle_rad,
+    )
+    state.filtered_active_power_w = _filtered_power_update(
+        state.filtered_active_power_w, power.active_w,
+        control.power_filter_time_constant_s, dt,
+    )
+    state.filtered_reactive_power_var = _filtered_power_update(
+        state.filtered_reactive_power_var, power.reactive_var,
+        control.power_filter_time_constant_s, dt,
+    )
+    if control.family in (SynchronousPLLGridFollowing, StationaryResonantGridFollowing)
+        _advance_pll!(state, sequence.positive, sequence.settled, parameters)
+    else
+        state.angle_rad = rem2pi(
+            state.angle_rad + dt * state.frequency_rad_per_s,
+            RoundNearest,
+        )
+    end
+    state.direct_current_integral_v = 0.0
+    state.quadrature_current_integral_v = 0.0
+    state.zero_current_integral_v = 0.0
+    state.direct_voltage_integral_a = 0.0
+    state.quadrature_voltage_integral_a = 0.0
+    for axis in (state.resonant_alpha, state.resonant_beta, state.resonant_zero)
+        for resonator in axis
+            resonator.derivative_state = 0.0
+            resonator.integral_state = 0.0
+        end
+    end
+    state.mode = VSCBlockedOperation
+    return sequence
+end
+
 function _validated_request(
     state::ExtendedVSCControlState,
     request::ExtendedVSCPlantRequest,

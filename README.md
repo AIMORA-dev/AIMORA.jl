@@ -30,6 +30,24 @@ println(join(sort(ids), ", "))
 
 The catalog lists `cable_constants` for buried cables and `line_constants` for overhead lines. The query reads study definitions. To inspect an engineering result, [read the cable impedance scan](https://aimora-dev.github.io/AIMORAResources/generated/cable-scan/) or [explore capacitor bank switching](https://aimora-dev.github.io/switching/) in a browser.
 
+## Activate and run a licensed study
+
+`using AIMORA` loads the public package without signing in. A separate, licensed desktop installation supplies the production runtime. Windows, Linux and macOS integration is under test. Customer downloads remain on hold. After installing it, restart Julia and run the following from the folder containing your study.
+
+```julia
+using AIMORA
+AIMORA.activate_license!()       # First activation on this device
+AIMORA.run_licensed("study.jl")
+```
+
+Sign in to Center, check the matching code and accept the approved agreement. On Windows, if you already have a signed license file, use `AIMORA.activate_license!(file="aimora.lic")` instead. For subsequent studies, call only `run_licensed`. The study script should contain the calculation itself, with no passwords or activation calls.
+
+After accepting a renewal in Center, run `AIMORA.activate_license!(renew=true)` to retain the same device binding, even if the previous term has ended. For a new agreement, use ordinary activation. Interactive launches check the installed license before starting. For batch jobs, activate in advance and set `AIMORA_UNATTENDED=1`.
+
+The study can use the installed runtime project and Julia standard libraries. Packages from the calling project are unavailable in that process. Save the results to disk for plotting or post-processing in your original environment.
+
+The public Julia session stays open. The study runs in a separate process that checks the license before reading the script. `solver_status()` describes the current process. It can still report `open_core` in the public session after successful device activation.
+
 ## Plan a calculation
 
 | Task | Where to start |
@@ -46,6 +64,10 @@ Run `AIMORA.solver_status()` to inspect the active backend. A public installatio
 [Contribution guide](CONTRIBUTING.md) · [Source checks](check.jl) · [Public tests](test/runtests.jl) · [Citation file](CITATION.cff)
 
 Record the full engine commit, case revision, inputs and numerical settings with a study. The package version alone cannot distinguish development revisions.
+
+## Using AI tools
+
+AI tools and agents may help you learn AIMORA, run studies and build noncommercial projects. Commercial use, including commercial AI training, needs written permission. Keep license and attribution notices, and do not use AI to bypass activation or obtain the private solver. See the [AI use policy](https://github.com/AIMORA-dev/.github/blob/main/AI-USE.md).
 
 ## Licence
 

@@ -488,11 +488,6 @@ function run_deck_universal_machine_horizon(
     active_power_positions = network_nodes.active_power_positions
     active_power_count = length(active_power_positions)
     stator_count = coil_count - 3
-    single_phase_excitation_impedances = single_phase_machine ?
-        Float64[
-            _deck_single_phase_excitation_resistance_ohm(parsed, node)
-            for node in excitation_nodes
-        ] : Float64[]
     stored_power_voltages(values) = Float64[
         node > 0 ? values[node] : 0.0 for node in network_nodes.power
     ]
@@ -509,6 +504,10 @@ function run_deck_universal_machine_horizon(
         stored_power_voltages(steady_state.node_voltage_values)
     end
     initial_machine_power_voltages = copy(initial_power_voltages)
+    if single_phase_initialization !== nothing && parameters.machine_type == 7
+        initial_machine_power_voltages[2] =
+            real(single_phase_initialization.open_phase_voltage_phasor)
+    end
     initial_machine_rotor_thevenin = zeros(Float64, 3, 3)
     if automatic_direct_machine_initialization !== nothing &&
        parameters.machine_type in (9, 10, 11, 12)
@@ -752,21 +751,16 @@ function run_deck_universal_machine_horizon(
             else
                 Float64[]
             end
-            excitation_voltages = single_phase_machine ?
-                zeros(Float64, stator_count) : external_field ?
+            # Each excitation node is held by its prescribed source, so the
+            # machine sees that voltage with no series impedance.
+            excitation_voltages = external_field ?
                 vcat(
-                    -open_circuit_voltage[network_nodes.field],
-                    zeros(Float64, stator_count - 1),
+                    -open_circuit_voltage[excitation_nodes],
+                    zeros(Float64, stator_count - length(excitation_nodes)),
                 ) : zeros(Float64, stator_count)
-            excitation_thevenin = if single_phase_machine
-                Matrix(Diagonal(single_phase_excitation_impedances))
-            elseif external_field
-                zeros(Float64, stator_count, stator_count)
-            else
-                zeros(Float64, stator_count, stator_count)
-            end
+            excitation_thevenin = zeros(Float64, stator_count, stator_count)
             rotor_thevenin_matrix = zeros(Float64, 3, 3)
-            if !single_phase_machine && !predicted_current_coupling
+            if !predicted_current_coupling
                 rotor_thevenin_matrix[active_power_positions, active_power_positions] .=
                     impedance[
                         1:length(power_compensation_nodes),
@@ -845,7 +839,7 @@ function run_deck_universal_machine_horizon(
                     terminal_voltages[position, index]
             end
         end
-        if !single_phase_machine && !predicted_current_coupling
+        if !predicted_current_coupling
             rotor_thevenin[active_power_positions, active_power_positions, index] .=
                 network_result.compensation_impedance[
                     1:length(power_compensation_nodes),
@@ -861,13 +855,6 @@ function run_deck_universal_machine_horizon(
                 mechanical_position,
             ] * impedance_rad_s_per_Nm_per_network_unit
         compensated_voltages[:, index] .= network_result.voltage
-        if single_phase_machine
-            for source_index in eachindex(excitation_nodes)
-                compensated_voltages[excitation_nodes[source_index], index] =
-                    result.output_values[6 + source_index] *
-                    single_phase_excitation_impedances[source_index]
-            end
-        end
         context.step_index = index - 1
         context.t_s = time_s
         voltage_values = @view compensated_voltages[:, index]
