@@ -701,3 +701,42 @@ end
         end
     end
 end
+
+@testset "blocked extended VSC keeps its phase reference" begin
+    for family in (
+        ExtendedVSC.SynchronousPLLGridFollowing,
+        ExtendedVSC.StationaryResonantGridFollowing,
+        ExtendedVSC.PowerDroopGridForming,
+        ExtendedVSC.VirtualSynchronousGridForming,
+    )
+        parameters = ExtendedVSC.ExtendedVSCParameters(
+            controller=ExtendedVSC.ExtendedVSCControlParameters(family=family),
+        )
+        state = ExtendedVSC.ExtendedVSCControlState(parameters)
+        step = parameters.controller.control_period_s
+        omega = 2.0 * pi * parameters.frequency_hz
+        state.direct_current_integral_v = 12.0
+        state.resonant_alpha[1].derivative_state = 3.0
+        sample_count = length(state.sequence.samples) + 60
+        for sample_index in 0:(sample_count - 1)
+            phase_voltage = sequence_phase_sample(
+                omega * step * sample_index;
+                positive_magnitude_v=325.0,
+                negative_magnitude_v=0.0,
+            )
+            ExtendedVSC.track_blocked_extended_vsc!(
+                state,
+                ExtendedVSC.ExtendedVSCMeasurement(
+                    phase_voltage, (0.0, 0.0, 0.0), (0.0, 0.0, 0.0),
+                    phase_voltage, 0.0, 800.0, sample_index * step,
+                ),
+                parameters,
+            )
+        end
+        # A frozen angle would be 54 degrees behind after 3 ms.
+        @test abs(rem2pi(state.angle_rad - omega * step * sample_count, RoundNearest)) < 1.0e-6
+        @test state.mode === ExtendedVSC.VSCBlockedOperation
+        @test state.direct_current_integral_v == 0.0
+        @test state.resonant_alpha[1].derivative_state == 0.0
+    end
+end
