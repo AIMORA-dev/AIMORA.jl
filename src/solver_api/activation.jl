@@ -26,6 +26,10 @@ the approved agreement, or import an already issued license using `file`.
 The public Julia session stays open. Use `AIMORA.run_licensed` to launch a study.
 """
 function activate_license!(; file::Union{Nothing,AbstractString}=nothing, renew::Bool=false)
+    return _activate_windows(; file, renew)
+end
+
+function _activate_windows(; file=nothing, renew=false, ensure=false)
     _unattended() && error("Activate before starting an unattended job.")
     installation = _customer_installation()
     system = get(ENV, "SystemRoot", "")
@@ -36,6 +40,7 @@ function activate_license!(; file::Union{Nothing,AbstractString}=nothing, renew:
         isfile(file) || throw(ArgumentError("Choose an existing license file."))
         append!(args, ["-LicensePath", abspath(file)])
     end
+    ensure && push!(args, "-Ensure")
     renew && push!(args, "-Renew")
     run(Cmd(args))
     return nothing
@@ -56,10 +61,10 @@ function run_licensed(script::AbstractString, args::AbstractString...)
     localdir = get(ENV, "LOCALAPPDATA", "")
     isabspath(localdir) || error("Windows profile directory unavailable.")
     folder = joinpath(localdir, "AIMORA")
-    if !isfile(joinpath(folder, "aimora.lic"))
-        !_unattended() && (isinteractive() || stdin isa Base.TTY) ||
-            error("Run AIMORA.activate_license!() before this study.")
-        activate_license!()
+    if !_unattended() && (isinteractive() || stdin isa Base.TTY)
+        _activate_windows(; ensure=true)
+    elseif !isfile(joinpath(folder, "aimora.lic"))
+        error("Run AIMORA.activate_license!() before this study.")
     end
     guard = joinpath(@__DIR__, "licensed_entry.jl")
     command = Cmd(String[installation.exe, "--startup-file=no", "--history-file=no",

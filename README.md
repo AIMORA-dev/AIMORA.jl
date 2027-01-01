@@ -36,11 +36,13 @@ The catalog lists `cable_constants` for buried cables and `line_constants` for o
 
 ```julia
 using AIMORA
-AIMORA.activate_license!()       # Once per device or renewed agreement
+AIMORA.activate_license!()       # First activation on this device
 AIMORA.run_licensed("study.jl")
 ```
 
 Sign in to Center, check the matching code and accept the approved agreement. If you already have a signed license file, use `AIMORA.activate_license!(file="aimora.lic")` instead. For subsequent studies, call only `run_licensed`. The study script should contain the calculation itself, with no passwords or activation calls.
+
+After accepting a renewal in Center, run `AIMORA.activate_license!(renew=true)` to retain the same device binding, even if the previous term has ended. For a new agreement, use ordinary activation. Interactive launches check the installed license before starting. For batch jobs, activate in advance and set `AIMORA_UNATTENDED=1`.
 
 The study can use the installed runtime project and Julia standard libraries. Packages from the calling project are unavailable in that process. Save the results to disk for plotting or post-processing in your original environment.
 
