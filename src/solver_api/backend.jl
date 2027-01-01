@@ -84,6 +84,11 @@ end
 """Return the explicitly activated solver backend, or `nothing` in the open core."""
 active_solver_backend() = _ACTIVE_SOLVER_BACKEND[]
 
+# Direct EMT calls can start a study without passing through execute_study!.
+# Backends may revalidate access here, outside the time-step loop.
+_check_study_access(::Nothing) = nothing
+_check_study_access(::AbstractAIMORASolverBackend) = nothing
+
 """Return `true` only after a backend has completed explicit runtime activation."""
 solver_available() = active_solver_backend() !== nothing
 

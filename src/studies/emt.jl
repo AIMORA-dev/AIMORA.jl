@@ -1,4 +1,5 @@
 module EMTStudy
+using ..AIMORA: active_solver_backend, _check_study_access
 using Printf
 using SHA
 using Serialization

@@ -514,6 +514,7 @@ function _run_deck_emt(
     synchronous_machine_output_runtime_enabled::Bool = false,
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
 ) where {C}
+    _check_study_access(active_solver_backend())
     _require_supported_semlyen_setup(parsed)
     _reject_clock_pair_emt(parsed)
     time_horizon in (:arguments, :deck) ||
@@ -923,6 +924,7 @@ function prepare_emt_study(
     source_signal_provider::AbstractSourceSignalProvider = IdentitySourceSignalProvider(),
     external_current_injection_provider = nothing,
 )
+    _check_study_access(active_solver_backend())
     _require_supported_semlyen_setup(parsed)
     if initial_voltage_sample !== nothing &&
        any(element -> element isa HistoricalMartiLine && _marti_uses_real_projection(element),
@@ -1730,6 +1732,7 @@ function run_deck_emt(
     initial_voltage_sample = nothing,
     current_injection_samples = nothing,
 )
+    _check_study_access(active_solver_backend())
     current_samples = _current_injection_samples_for_context(
         current_injection_samples,
         context.system.node_count,
