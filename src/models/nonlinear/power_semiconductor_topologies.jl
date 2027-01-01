@@ -301,13 +301,16 @@ function _bridge_topology_apply_due_gate_transitions!(
     time_s;
     defer_conduction::Bool=false,
     include_localized::Bool=true,
+    exact_clock::Bool=false,
 )
     count = 0
     for valve in bridge.valves
         !include_localized && valve.event_localization_enabled && continue
         transition_time = power_semiconductor_gate_transition_time(valve)
         transition_time === nothing && continue
-        transition_time <= time_s + 16 * eps(max(1.0, abs(time_s))) &&
+        due = exact_clock ? (transition_time <= time_s) :
+            (transition_time <= time_s + 16 * eps(max(1.0, abs(time_s))))
+        due &&
             (count += apply_power_semiconductor_gate_transition!(
                 valve, time_s; defer_conduction,
             ))
@@ -328,8 +331,9 @@ apply_power_semiconductor_bridge_gate_transitions!(
     bridge::PowerSemiconductorBridgeTopology,
     time_s::Real,
     ; defer_conduction::Bool=false,
+    exact_clock::Bool=false,
 ) = _bridge_topology_apply_due_gate_transitions!(
-    bridge, Float64(time_s); defer_conduction,
+    bridge, Float64(time_s); defer_conduction, exact_clock,
 )
 
 function _stamp_power_semiconductor_bridge_topology!(admittance, rhs,

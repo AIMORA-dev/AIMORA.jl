@@ -14,7 +14,7 @@ export ExtendedVSCBoundaryOccurrence,
        read_extended_vsc_checkpoint
 
 const _EXTENDED_VSC_CHECKPOINT_MAGIC = collect(codeunits("AIMORA-EXTENDED-VSC"))
-const _EXTENDED_VSC_CHECKPOINT_SCHEMA = UInt32(1)
+const _EXTENDED_VSC_CHECKPOINT_SCHEMA = UInt32(2)
 const _EXTENDED_VSC_TASK_PROGRAM_SIGNATURE_SHA256 = bytes2hex(sha256(codeunits(join((
     "aimora.extended_vsc.task_program.v1",
     "protection:ExtendedVSCProtectionTask",
@@ -269,6 +269,8 @@ mutable struct ExtendedVSCRuntime{S,T,L,C,G,D,N}
     last_nonlinear_kcl_residual_a::Float64
     cumulative_energy_residual_j::Float64
     cumulative_linear_companion_energy_residual_j::Float64
+    certified_state_hi::Vector{Float64}
+    certified_state_lo::Vector{Float64}
 end
 
 struct ExtendedVSCRuntimeCheckpoint{N,C,M,H,P}
@@ -286,6 +288,8 @@ struct ExtendedVSCRuntimeCheckpoint{N,C,M,H,P}
     last_nonlinear_kcl_residual_a::Float64
     cumulative_energy_residual_j::Float64
     cumulative_linear_companion_energy_residual_j::Float64
+    certified_state_hi::Vector{Float64}
+    certified_state_lo::Vector{Float64}
 end
 
 function _extended_vsc_runtime_checkpoint(runtime::ExtendedVSCRuntime)
@@ -304,6 +308,8 @@ function _extended_vsc_runtime_checkpoint(runtime::ExtendedVSCRuntime)
         runtime.last_nonlinear_kcl_residual_a,
         runtime.cumulative_energy_residual_j,
         runtime.cumulative_linear_companion_energy_residual_j,
+        copy(runtime.certified_state_hi),
+        copy(runtime.certified_state_lo),
     )
 end
 
@@ -328,6 +334,10 @@ function _restore_extended_vsc_runtime!(runtime, checkpoint)
     runtime.cumulative_energy_residual_j = checkpoint.cumulative_energy_residual_j
     runtime.cumulative_linear_companion_energy_residual_j =
         checkpoint.cumulative_linear_companion_energy_residual_j
+    resize!(runtime.certified_state_hi, length(checkpoint.certified_state_hi))
+    copyto!(runtime.certified_state_hi, checkpoint.certified_state_hi)
+    resize!(runtime.certified_state_lo, length(checkpoint.certified_state_lo))
+    copyto!(runtime.certified_state_lo, checkpoint.certified_state_lo)
     return runtime
 end
 
@@ -452,6 +462,10 @@ function _capture_extended_vsc_runtime!(
     restore_timestep_state!(checkpoint.protection, runtime.protection, restorer)
     resize!(checkpoint.boundary_occurrences, length(runtime.boundary_occurrences))
     copyto!(checkpoint.boundary_occurrences, runtime.boundary_occurrences)
+    resize!(checkpoint.certified_state_hi, length(runtime.certified_state_hi))
+    copyto!(checkpoint.certified_state_hi, runtime.certified_state_hi)
+    resize!(checkpoint.certified_state_lo, length(runtime.certified_state_lo))
+    copyto!(checkpoint.certified_state_lo, runtime.certified_state_lo)
     return ExtendedVSCRuntimeCheckpoint(
         restored_nonlinear,
         checkpoint.control_state,
@@ -467,6 +481,8 @@ function _capture_extended_vsc_runtime!(
         runtime.last_nonlinear_kcl_residual_a,
         runtime.cumulative_energy_residual_j,
         runtime.cumulative_linear_companion_energy_residual_j,
+        checkpoint.certified_state_hi,
+        checkpoint.certified_state_lo,
     )
 end
 
@@ -809,6 +825,8 @@ function _extended_vsc_runtime(parameters, plant_request; initial_dc_link_voltag
         0.0,
         0.0,
         0.0,
+        Float64[],
+        Float64[],
     )
 end
 
@@ -1077,16 +1095,18 @@ function _restore_extended_vsc_task_states!(integrator, states, occurrence_count
     return integrator
 end
 
-function _apply_extended_vsc_boundaries!(integrator, time_s)
+function _apply_extended_vsc_boundaries!(integrator, time_s; exact_clock::Bool=true)
     runtime = integrator.runtime
-    tolerance = 64.0 * eps(Float64) * max(1.0, abs(time_s))
+    tolerance = exact_clock ? 0.0 : 0.0
+    drained_time = nothing
     while runtime.next_boundary_index <= length(runtime.boundary_plan)
         name, boundary_time, topology_invalidating =
             runtime.boundary_plan[runtime.next_boundary_index]
-        boundary_time > time_s + tolerance && break
+        boundary_time > time_s && break
         boundary_time < time_s - tolerance && throw(ArgumentError(
             "extended VSC boundary $name was missed before $time_s s",
         ))
+        drained_time !== nothing && boundary_time != drained_time && break
         if name === :commanded_block
             _extended_vsc_block!(runtime, time_s, name)
         elseif name === :commanded_restart
@@ -1094,6 +1114,7 @@ function _apply_extended_vsc_boundaries!(integrator, time_s)
         else
             _extended_vsc_record_boundary!(runtime, name, time_s, topology_invalidating)
         end
+        drained_time = boundary_time
         runtime.next_boundary_index += 1
     end
     return runtime
@@ -1120,11 +1141,17 @@ function _extended_vsc_source_boundary_changed(occurrences, previous_count::Int)
     end
 end
 
-function _next_extended_vsc_boundary(runtime, current_time_s, endpoint_time_s)
+function _next_extended_vsc_boundary(
+    runtime,
+    current_time_s,
+    endpoint_time_s;
+    exact_clock::Bool=false,
+)
     runtime.next_boundary_index <= length(runtime.boundary_plan) || return Inf
     boundary_time = runtime.boundary_plan[runtime.next_boundary_index][2]
-    boundary_time < current_time_s - runtime.parameters.scheduler_tick_s * 1.0e-9 &&
-        throw(ArgumentError("extended VSC boundary precedes the active interval"))
+    missed = exact_clock ? (boundary_time < current_time_s) :
+        (boundary_time < current_time_s - runtime.parameters.scheduler_tick_s * 1.0e-9)
+    missed && throw(ArgumentError("extended VSC boundary precedes the active interval"))
     return boundary_time <= endpoint_time_s ? boundary_time : Inf
 end
 
@@ -1317,7 +1344,8 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
     tolerance = runtime.parameters.scheduler_tick_s * 1.0e-9
     use_certified_filter = certified_filter_flow && private_network_step === nothing
     use_scheduled_window = scheduled_commutation || use_certified_filter
-    while current_time < endpoint_time_s - tolerance
+    while use_certified_filter ? (current_time < endpoint_time_s) :
+            (current_time < endpoint_time_s - tolerance)
         if scheduled_commutation && !use_certified_filter
             before = _vsc_conduction_modes(runtime.bridge_topology)
             _resolve_vsc_boundary_conduction!(runtime.bridge_topology, current_time)
@@ -1328,39 +1356,62 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
             integrator.scheduler,
             current_time,
             endpoint_time_s;
-            tolerance_s=tolerance,
+            tolerance_s=use_certified_filter ? 0.0 : tolerance,
         )
-        boundary_time = _next_extended_vsc_boundary(runtime, current_time, endpoint_time_s)
+        boundary_time = _next_extended_vsc_boundary(
+            runtime,
+            current_time,
+            endpoint_time_s;
+            exact_clock=use_certified_filter,
+        )
         gate_time = use_scheduled_window ?
             Nonlinear.power_semiconductor_bridge_gate_transition_time(runtime.bridge_topology) :
             nothing
-        if use_certified_filter && isfinite(task_time) &&
-                task_time <= min(endpoint_time_s, boundary_time) && gate_time == prevfloat(task_time)
-            gate_time = task_time
-        end
         segment_endpoint = min(endpoint_time_s, task_time, boundary_time, something(gate_time, Inf))
         segment_step = segment_endpoint - current_time
-        segment_step > tolerance || throw(ArgumentError(
+        (use_certified_filter ? (segment_step > 0.0) : (segment_step > tolerance)) || throw(ArgumentError(
             "extended VSC scheduler produced a nonadvancing interval",
         ))
         if use_certified_filter
-            source_boundary = _extended_vsc_source_boundary_at(runtime, segment_endpoint)
+            boundary_due = isfinite(boundary_time) && segment_endpoint >= boundary_time
+            task_due = isfinite(task_time) && segment_endpoint >= task_time
+            source_boundary = boundary_due && _extended_vsc_source_boundary_at(runtime, segment_endpoint)
             elapsed_endpoint = source_boundary ? prevfloat(segment_endpoint) : segment_endpoint
             _require_extended_vsc_channel_mode!(runtime, current_time)
-            committed = _extended_vsc_filter_affine_flow!(
-                runtime, current_time, elapsed_endpoint; gate_time=something(gate_time, Inf),
-            )
-            committed === nothing && throw(EMTHybridGuardCertificationError(
-                :filter_flow, current_time, elapsed_endpoint,
-                "the requested certified filter span left its admitted constitutive domain",
-            ))
+            if elapsed_endpoint > current_time
+                committed = _extended_vsc_filter_affine_flow!(
+                    runtime, current_time, elapsed_endpoint; gate_time=something(gate_time, Inf),
+                )
+                committed === nothing && throw(EMTHybridGuardCertificationError(
+                    :filter_flow, current_time, elapsed_endpoint,
+                    "the requested certified filter span left its admitted constitutive domain",
+                ))
+            end
             before = _vsc_conduction_modes(runtime.bridge_topology)
-            _apply_extended_vsc_boundaries!(integrator, segment_endpoint)
-            run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint)
-            Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
-                runtime.bridge_topology, segment_endpoint,
+            boundary_due && _apply_extended_vsc_boundaries!(
+                integrator, segment_endpoint; exact_clock=true,
             )
-            if source_boundary || before != _vsc_conduction_modes(runtime.bridge_topology)
+            if source_boundary
+                # Protection observes the exact left state before resolving the changed source;
+                # measurement, control, and PWM observe the resolved right-side source.
+                task_due && run_due_sampled_tasks!(
+                    integrator.scheduler, runtime, segment_endpoint;
+                    tolerance_s=0.0, max_priority=-35,
+                )
+                _resolve_extended_vsc_boundary!(runtime, segment_endpoint)
+                before = _vsc_conduction_modes(runtime.bridge_topology)
+                task_due && run_due_sampled_tasks!(
+                    integrator.scheduler, runtime, segment_endpoint; tolerance_s=0.0,
+                )
+            else
+                task_due && run_due_sampled_tasks!(
+                    integrator.scheduler, runtime, segment_endpoint; tolerance_s=0.0,
+                )
+            end
+            Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
+                runtime.bridge_topology, segment_endpoint; exact_clock=true,
+            )
+            if before != _vsc_conduction_modes(runtime.bridge_topology)
                 _resolve_extended_vsc_boundary!(runtime, segment_endpoint)
             end
             _require_extended_vsc_channel_mode!(runtime, segment_endpoint)
@@ -1382,7 +1433,7 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
                 initial_accounting.bridge.companion_energy_residual_j
             initial_linear_companion = _extended_vsc_linear_companion_accounting(runtime)
             _apply_extended_vsc_boundaries!(integrator, segment_endpoint)
-            run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint)
+            run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint; tolerance_s=0.0)
             Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
                 runtime.bridge_topology,
                 segment_endpoint,
@@ -1449,7 +1500,7 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
             any(v -> v.last_transition_time_s == current_time, runtime.bridge_topology.valves)
         if !scheduled_commutation
             _apply_extended_vsc_boundaries!(integrator, segment_endpoint)
-            run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint)
+            run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint; tolerance_s=0.0)
             Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
                 runtime.bridge_topology, segment_endpoint,
             )
@@ -1503,11 +1554,17 @@ function _extended_vsc_network_window!(integrator, start_time_s, endpoint_time_s
                 )
             end
             _apply_extended_vsc_boundaries!(integrator, segment_endpoint)
-            run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint)
+            run_due_sampled_tasks!(integrator.scheduler, runtime, segment_endpoint; tolerance_s=0.0)
             before == _vsc_conduction_modes(runtime.bridge_topology) ||
                 _refresh_vsc_edge_history!(runtime, segment_endpoint)
         end
         current_time = segment_endpoint
+    end
+    if !use_certified_filter && runtime.next_boundary_index <= length(runtime.boundary_plan)
+        next_name, next_boundary_time, _ = runtime.boundary_plan[runtime.next_boundary_index]
+        next_boundary_time <= endpoint_time_s && throw(ArgumentError(
+            "extended VSC boundary $next_name at $next_boundary_time s could not be resolved before $endpoint_time_s s",
+        ))
     end
     return runtime
 end
@@ -1752,7 +1809,7 @@ function configure_extended_vsc(
     occurrence_count = length(scheduler.occurrences)
     _begin_extended_vsc_transaction!(integrator.transaction)
     try
-        _apply_extended_vsc_boundaries!(integrator, 0.0)
+        _apply_extended_vsc_boundaries!(integrator, 0.0; exact_clock=true)
         run_due_sampled_tasks!(scheduler, runtime, 0.0)
         Nonlinear.apply_power_semiconductor_bridge_gate_transitions!(
             runtime.bridge_topology,
@@ -1813,6 +1870,9 @@ function advance_extended_vsc!(integrator::ExtendedVSCIntegrator;
         "extended VSC integrator is terminally failed: $(integrator.last_failure)",
     ))
     integrator.completed && return false
+    if certified_filter_flow && private_network_step === nothing
+        _require_certified_filter_backend!()
+    end
     p = integrator.runtime.parameters
     final_step = round(Int, p.scenario.end_time_s / p.timestep_s)
     integrator.accepted_step_index >= final_step && begin

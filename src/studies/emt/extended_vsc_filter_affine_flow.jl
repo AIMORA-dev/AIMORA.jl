@@ -83,9 +83,43 @@ function _vsc_filter_sqrt(x::_VSCAffineInterval)
     return _VSCAffineInterval(prevfloat(sqrt(x.lo)),nextfloat(sqrt(x.hi)))
 end
 
+const _CERTIFIED_FILTER_PRECISION_CAPABILITY_ID = :certified_filter_flow_precision_carry
+const _CERTIFIED_FILTER_PRECISION_MIN_VERSION = v"1.0.0"
+
+function _certified_filter_backend_compatible(backend)
+    backend === nothing && return false
+    aimora = parentmodule(@__MODULE__)
+    for cap in aimora.solver_capabilities(backend)
+        if cap.id === _CERTIFIED_FILTER_PRECISION_CAPABILITY_ID &&
+           cap.representation === :double_double_endpoint_carry &&
+           cap.fidelity === :production &&
+           cap.version >= _CERTIFIED_FILTER_PRECISION_MIN_VERSION
+            return true
+        end
+    end
+    return false
+end
+
+function _require_certified_filter_backend!()
+    aimora = parentmodule(@__MODULE__)
+    backend = aimora.active_solver_backend()
+    backend === nothing && throw(ArgumentError(
+        "certified_filter_flow requires an active AIMORA solver backend providing " *
+        "capability $(_CERTIFIED_FILTER_PRECISION_CAPABILITY_ID) >= $(_CERTIFIED_FILTER_PRECISION_MIN_VERSION)",
+    ))
+    _certified_filter_backend_compatible(backend) || throw(ArgumentError(
+        "active solver backend $(typeof(backend)) is incompatible with certified_filter_flow: " *
+        "missing required capability $(_CERTIFIED_FILTER_PRECISION_CAPABILITY_ID) " *
+        "(:double_double_endpoint_carry, :production, >= $(_CERTIFIED_FILTER_PRECISION_MIN_VERSION)); " *
+        "upgrade the solver backend to a compatible paired revision before running certified_filter_flow",
+    ))
+    return nothing
+end
+
 function _extended_vsc_filter_affine_flow!(r,left,right;
         gate_time=something(Nonlinear.power_semiconductor_bridge_gate_transition_time(
             r.bridge_topology),Inf))
+    _require_certified_filter_backend!()
     p=r.parameters
     series=p.filter.family===SwitchDetailedVSC.SeriesLFilter && p.wire_form===SwitchDetailedVSC.ThreeWireForm
     lcl=p.filter.family===SwitchDetailedVSC.LCLFilter && p.wire_form===SwitchDetailedVSC.FourWireForm
@@ -177,6 +211,92 @@ function _extended_vsc_filter_affine_flow!(r,left,right;
     return _vsc_filter_affine_commit!(r,winding,poles,result,right,lcl)
 end
 
+@inline function _vsc_filter_midpoint_lo(z::_VSCAffineInterval)
+    center = z.lo + (z.hi - z.lo) / 2
+    hi = Float64(center)
+    return Float64(center - BigFloat(hi))
+end
+
+function _vsc_filter_current_state_hi(r, winding, voltage, direct, rc, lcl)
+    legs = length(winding)
+    x = Float64[r.dc_link_capacitor.v_prev]
+    for j in 1:legs
+        push!(x, voltage[2j])
+    end
+    append!(x, direct)
+    if lcl || r.shunt_capacitors !== nothing
+        for c in something(r.shunt_capacitors, ())
+            push!(x, c.v_prev)
+        end
+    end
+    if lcl && r.grid_filters !== nothing
+        for b in r.grid_filters
+            push!(x, b.i_prev)
+        end
+    end
+    append!(x, rc)
+    return x
+end
+
+function _vsc_filter_active_state_lo(r, state_hi::Vector{Float64})
+    n = length(state_hi)
+    if hasproperty(r, :certified_state_hi) && hasproperty(r, :certified_state_lo) &&
+            length(r.certified_state_hi) == n && length(r.certified_state_lo) == n &&
+            r.certified_state_hi == state_hi
+        return copy(r.certified_state_lo)
+    end
+    return zeros(Float64, n)
+end
+
+function _vsc_filter_junction_energy_bf(junction, v::BigFloat)
+    c0 = BigFloat(junction.zero_bias_capacitance_f)
+    v >= 0 && return (c0 * v * v) / 2
+    vj = BigFloat(junction.junction_voltage_v)
+    m = BigFloat(junction.grading_exponent)
+    z = log1p((-v) / vj)
+    return c0 * vj * vj * (
+        expm1((BigFloat(2) - m) * z) / (BigFloat(2) - m) -
+        expm1((BigFloat(1) - m) * z) / (BigFloat(1) - m)
+    )
+end
+
+function _vsc_filter_stored_energy_bf(r, winding, x_hi::Vector{Float64}, x_lo::Vector{Float64}, lcl::Bool)
+    legs = length(winding)
+    valves = r.bridge_topology.valves
+    x_bf(k) = BigFloat(x_hi[k]) + BigFloat(x_lo[k])
+    v_dc = x_bf(1)
+    energy = (BigFloat(r.dc_link_capacitor.c) * v_dc * v_dc) / 2
+    for j in 1:legs
+        iw = x_bf(1 + legs + j)
+        energy += (BigFloat(winding[j].l) * iw * iw) / 2
+    end
+    idx = 1 + 2legs
+    if lcl || r.shunt_capacitors !== nothing
+        shunts = something(r.shunt_capacitors, ())
+        for cap in shunts
+            idx += 1
+            vs = x_bf(idx)
+            energy += (BigFloat(cap.c) * vs * vs) / 2
+        end
+    end
+    if lcl && r.grid_filters !== nothing
+        for branch in r.grid_filters
+            idx += 1
+            ig = x_bf(idx)
+            energy += (BigFloat(branch.l) * ig * ig) / 2
+        end
+    end
+    snub_offset = length(x_hi) - length(valves)
+    for (j, valve) in enumerate(valves)
+        vp = x_bf(1 + (j + 1) ÷ 2)
+        vj = isodd(j) ? (v_dc - vp) : vp
+        energy += _vsc_filter_junction_energy_bf(valve.extended_fidelity.junction_charge, vj)
+        vs = x_bf(snub_offset + j)
+        energy += (BigFloat(valve.snubber.capacitance_f) * vs * vs) / 2
+    end
+    return energy
+end
+
 function _vsc_filter_affine_chart(r,winding,voltage,direct,rc,left,lcl;
                                   opened=0,reversed=0,mode_override=nothing)
     Z=_VSCAffineInterval
@@ -184,14 +304,9 @@ function _vsc_filter_affine_chart(r,winding,voltage,direct,rc,left,lcl;
     scenario=p.scenario
     valves=r.bridge_topology.valves
     legs=length(winding)
-    initial=Z[r.dc_link_capacitor.v_prev]
-    append!(initial, (initial[1]-Z(v) for v in voltage[1:2:end]))
-    append!(initial,Z.(direct))
-    if lcl
-        append!(initial,map(c->Z(c.v_prev),r.shunt_capacitors))
-        append!(initial,map(b->Z(b.i_prev),r.grid_filters))
-    end
-    append!(initial,Z.(rc))
+    state_hi=_vsc_filter_current_state_hi(r,winding,voltage,direct,rc,lcl)
+    state_lo=_vsc_filter_active_state_lo(r,state_hi)
+    initial=[Z(state_hi[k])+Z(state_lo[k]) for k in eachindex(state_hi)]
     physical=length(initial)
     orders=(1,scenario.harmonic_orders...)
     n=physical+2length(orders)+1
@@ -320,6 +435,7 @@ function _vsc_filter_affine_solution(r,winding,voltage,direct,rc,left,right,lcl)
     endpoint=_vsc_affine_matvec(_vsc_affine_exponential(generator,duration),state)
     represent(v)=Float64(v.lo+(v.hi-v.lo)/2)
     endings=map(represent,endpoint[1:physical])
+    endings_lo=map(_vsc_filter_midpoint_lo,endpoint[1:physical])
     endpoint_grid=map(row->represent(sum(row.*endpoint)),grid)
     v_end=map(row->sum(row.*endpoint),volt)
     for j in eachindex(valves)
@@ -331,7 +447,7 @@ function _vsc_filter_affine_solution(r,winding,voltage,direct,rc,left,right,lcl)
     work_scale=max(sum(abs,work_values),eps())
     sum(nextfloat(Float64(_vsc_absmax(v-Z(x)))) for (v,x) in zip(integrals,work_values))<=1e-6*work_scale ||
         return nothing
-    return (;endings,endpoint_grid,work=work_values,channels_first,snubbers_first)
+    return (;endings,endings_lo,endpoint_grid,work=work_values,channels_first,snubbers_first)
 end
 
 function _vsc_filter_set_storage!(r,winding,poles,result,lcl)
@@ -408,23 +524,52 @@ function _vsc_filter_commit_event!(r,winding,poles,event,lcl)
 end
 
 function _vsc_filter_affine_commit!(r,winding,poles,result,right,lcl)
-    stored=_extended_vsc_stored_energy(r)
+    valves=r.bridge_topology.valves
+    start_voltage=map(v->v.extended_fidelity.junction_charge.previous_voltage_v,valves)
+    start_direct=map(b->b.i_prev,winding)
+    start_rc=map(v->v.snubber.capacitor_voltage_v,valves)
+    start_hi=_vsc_filter_current_state_hi(r,winding,start_voltage,start_direct,start_rc,lcl)
+    start_lo=_vsc_filter_active_state_lo(r,start_hi)
     events=map(event->_vsc_filter_commit_event!(r,winding,poles,event,lcl),get(result,:events,()))
     _vsc_filter_set_storage!(r,winding,poles,result,lcl)
     work=result.work
-    for (j,valve) in enumerate(r.bridge_topology.valves)
+    for (j,valve) in enumerate(valves)
         valve.semiconductor_dissipated_energy_j+=work[result.channels_first+j-1]
         valve.snubber.dissipated_energy_j+=work[result.snubbers_first+j-1]
     end
     _resolve_extended_vsc_boundary!(r,right)
     _require_extended_vsc_channel_mode!(r,right)
-    delta=_extended_vsc_stored_energy(r)-stored
-    external=sum(view(work,1:4))
-    losses=sum(view(work,5:length(work)))
-    residual=external-losses-delta
+    end_hi=Float64.(result.endings)
+    hasproperty(result,:endings_lo) || throw(EMTHybridGuardCertificationError(
+        :junction_channel,right,right,
+        "certified filter backend returned endpoint state without double-double carry (`endings_lo`)",
+    ))
+    end_lo=Float64.(result.endings_lo)
+    length(end_lo)==length(end_hi) || throw(EMTHybridGuardCertificationError(
+        :junction_channel,right,right,
+        "certified filter backend returned mismatched `endings_lo` length",
+    ))
+    delta_bf,external_bf,losses_bf,residual_bf = setprecision(BigFloat,160) do
+        e0=_vsc_filter_stored_energy_bf(r,winding,start_hi,start_lo,lcl)
+        e1=_vsc_filter_stored_energy_bf(r,winding,end_hi,end_lo,lcl)
+        d_bf=e1-e0
+        ext_bf=sum(BigFloat,view(work,1:4))
+        los_bf=sum(BigFloat,view(work,5:length(work)))
+        return d_bf,ext_bf,los_bf,ext_bf-los_bf-d_bf
+    end
+    delta=Float64(delta_bf)
+    external=Float64(external_bf)
+    losses=Float64(losses_bf)
+    residual=Float64(residual_bf)
     abs(residual)<=1e-6*max(abs(external),abs(losses)+abs(delta),eps()) ||
         throw(EMTHybridGuardCertificationError(:junction_channel,right,right,
             "affine filter work fails stored-energy balance"))
+    if hasproperty(r,:certified_state_hi) && hasproperty(r,:certified_state_lo)
+        resize!(r.certified_state_hi,length(end_hi))
+        copyto!(r.certified_state_hi,end_hi)
+        resize!(r.certified_state_lo,length(end_lo))
+        copyto!(r.certified_state_lo,end_lo)
+    end
     r.cumulative_energy_residual_j+=residual
     return (;events,work,delta,method=get(result,:method,isempty(events) ? :certified_filter_affine : :certified_filter_natural))
 end
