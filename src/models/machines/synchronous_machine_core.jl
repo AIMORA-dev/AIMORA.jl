@@ -525,7 +525,7 @@ end
 """
 Initialize a linear single-phase machine with a passive rotor. Type 7 requires
 symmetric rotor axes. Independently driven windings can add other frequencies
-to the network and need a multi-frequency or manually specified initial state.
+to the network and fall outside this automatic initialization model.
 """
 function single_phase_induction_steady_state_initialization(;
     power_thevenin_voltage_phasor::Complex,
@@ -601,7 +601,7 @@ function single_phase_induction_steady_state_initialization(;
         field = -excitation_voltages[1] / (excitation_impedances[1] +
             resistances[4] + abs(slip_value) * jw * (inductances[4] + d_main))
         abs(speed * d_main * field) <= budget || throw(ArgumentError(
-            "Type 6 automatic start requires negligible field speed voltage. Use manual initialization for an excited field.",
+            "Type 6 automatic start requires negligible field speed voltage.",
         ))
         terminal_current_phasor = -power_voltage / (power_impedance +
             resistances[3] + jw * (inductances[3] + q_main))
@@ -619,7 +619,7 @@ function single_phase_induction_steady_state_initialization(;
         excitation_bound = (angular_frequency + abs(speed)) * d_main *
             norm(excitation_voltages) / resistances[4]
         excitation_bound <= budget || throw(ArgumentError(
-            "Type 7 automatic start requires negligible rotor excitation. Use manual initialization for driven rotor windings.",
+            "Type 7 automatic start requires negligible rotor excitation.",
         ))
         derivative = ComplexF64[jw -speed; speed jw]
         mutual = Diagonal([d_main, q_main])

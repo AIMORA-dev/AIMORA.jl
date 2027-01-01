@@ -3440,14 +3440,19 @@ function _deck_single_phase_induction_initialization(
     length(terminal_rows) == expected_terminal_count ||
         throw(ArgumentError("type-$(card1.machine_type) single-phase induction initialization requires $expected_terminal_count terminals"))
     power_terminal_node = Int(terminal_rows[3].terminal_node_value)
-    xopt = DeckParser.deck_fixed_time_horizon_options(parsed).x_frequency_hz
-    if xopt > 0
-        partition = DeckParser.deck_steady_state_frequency_partition(parsed)
-        operating = _steady_state_terminal_frequency_hz(partition, [power_terminal_node], xopt)
-        isapprox(xopt, operating; rtol=1e-10) || throw(ArgumentError(
-            "Single-phase automatic start requires XOPT to match the power source frequency.",
-        ))
-    end
+    # Without XOPT the general deck seed uses the first nonzero source,
+    # which may be an unrelated mechanical drive. Check the winding itself.
+    frequency = _deck_steady_state_frequency_hz(parsed)
+    partition = DeckParser.deck_steady_state_frequency_partition(parsed)
+    # The generated leakage node may inherit the default frequency even
+    # when the actual external winding connects to a different source.
+    winding = only(row for row in DeckParser.deck_universal_machine_coil_rows(parsed)
+        if row.machine_index == machine_index && row.coil_index == 3)
+    winding_node = parsed.node_map[winding.terminal_node]
+    operating = _steady_state_terminal_frequency_hz(partition, [winding_node], frequency)
+    isapprox(frequency, operating; rtol=1e-10) || throw(ArgumentError(
+        "Single-phase automatic start requires XOPT or the first AC source to match the power winding frequency.",
+    ))
     power_thevenin = _deck_external_steady_state_thevenin(parsed, power_terminal_node)
     network_nodes = _deck_universal_machine_network_nodes(parsed, machine_index)
     field_source = network_nodes.field_source
