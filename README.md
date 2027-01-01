@@ -65,6 +65,10 @@ Run `AIMORA.solver_status()` to inspect the active backend. A public installatio
 
 Record the full engine commit, case revision, inputs and numerical settings with a study. The package version alone cannot distinguish development revisions.
 
+## Using AI tools
+
+AI tools and agents may help you learn AIMORA, run studies and build noncommercial projects. Commercial use, including commercial AI training, needs written permission. Keep license and attribution notices, and do not use AI to bypass activation or obtain the private solver. See the [AI use policy](https://github.com/AIMORA-dev/.github/blob/main/AI-USE.md).
+
 ## Licence
 
 This repository's AIMORA-authored content is distributed under the PolyForm Noncommercial License 1.0.0. Research, education, personal study, public-interest noncommercial use, and other purposes permitted by that licence are free; commercial use requires a separate written agreement with Ahmed Elkholy. Contact AIMORA at https://aimora-access.ahmelkholy.workers.dev/contact. There is no licence key, telemetry, or technical feature restriction in this public package. Clearly identified third-party material retains its own terms, and copies received under an earlier licence retain those prior grants.
