@@ -42,6 +42,8 @@ AIMORA.run_licensed("study.jl")
 
 Sign in to Center, check the matching code and accept the approved agreement. If you already have a signed license file, use `AIMORA.activate_license!(file="aimora.lic")` instead. For subsequent studies, call only `run_licensed`. The study script should contain the calculation itself, with no passwords or activation calls.
 
+The study can use the installed runtime project and Julia standard libraries. Packages from the calling project are unavailable in that process. Save the results to disk for plotting or post-processing in your original environment.
+
 The public Julia session stays open. The study runs in a separate process that checks the license before reading the script. `solver_status()` describes the current process. It can still report `open_core` in the public session after successful device activation.
 
 ## Plan a calculation

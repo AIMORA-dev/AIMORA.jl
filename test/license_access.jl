@@ -1,6 +1,9 @@
 struct AccessProbe <: AIMORA.AbstractAIMORASolverBackend
     granted::Ref{Bool}
 end
+AIMORA.solver_capabilities(::AccessProbe) =
+    [AIMORA.SolverCapability(:probe, :test, :test, v"1.0.0")]
+
 function AIMORA._check_study_access(backend::AccessProbe)
     backend.granted[] || error("Test license expired")
     return nothing
@@ -22,7 +25,9 @@ end
             AIMORA._ACTIVE_SOLVER_BACKEND[] = AccessProbe(access)
             @test AIMORA.require_solver() === nothing
             @test AIMORA.solver_status().available
+            @test only(AIMORA.solver_capabilities()).id == :probe
             access[] = false
+            @test isempty(AIMORA.solver_capabilities())
             @test !AIMORA.solver_available()
             @test AIMORA.solver_status().source == :access_denied
             @test_throws ErrorException AIMORA.require_solver()

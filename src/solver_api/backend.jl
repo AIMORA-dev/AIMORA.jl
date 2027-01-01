@@ -174,7 +174,7 @@ end
 """Return the active backend capabilities without exposing implementation details."""
 function solver_capabilities()
     backend = active_solver_backend()
-    return backend === nothing ? SolverCapability[] : solver_capabilities(backend)
+    return _access_available(backend) ? solver_capabilities(backend) : SolverCapability[]
 end
 
 """Return active backend metadata or a typed unavailable result."""
