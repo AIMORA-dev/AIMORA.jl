@@ -3420,6 +3420,10 @@ function _deck_single_phase_induction_initialization(
     card1.machine_type in (6, 7) ||
         throw(ArgumentError("single-phase induction initialization requires machine type 6 or 7"))
     parameters = deck_coupled_dq_machine_parameters(parsed; machine_index)
+    parameters.d_axis_saturation_mode == parameters.q_axis_saturation_mode == 0 ||
+        throw(ArgumentError("Single-phase automatic start requires unsaturated axes."))
+    iszero(parameters.d_axis_remanent_flux) && iszero(parameters.q_axis_remanent_flux) ||
+        throw(ArgumentError("Single-phase automatic start requires zero remanent flux."))
     expected_terminal_count = card1.machine_type == 6 ? 4 : 5
     kinematics = deck_coupled_dq_machine_state(
         parsed,
@@ -3436,6 +3440,14 @@ function _deck_single_phase_induction_initialization(
     length(terminal_rows) == expected_terminal_count ||
         throw(ArgumentError("type-$(card1.machine_type) single-phase induction initialization requires $expected_terminal_count terminals"))
     power_terminal_node = Int(terminal_rows[3].terminal_node_value)
+    xopt = DeckParser.deck_fixed_time_horizon_options(parsed).x_frequency_hz
+    if xopt > 0
+        partition = DeckParser.deck_steady_state_frequency_partition(parsed)
+        operating = _steady_state_terminal_frequency_hz(partition, [power_terminal_node], xopt)
+        isapprox(xopt, operating; rtol=1e-10) || throw(ArgumentError(
+            "Single-phase automatic start requires XOPT to match the power source frequency.",
+        ))
+    end
     power_thevenin = _deck_external_steady_state_thevenin(parsed, power_terminal_node)
     network_nodes = _deck_universal_machine_network_nodes(parsed, machine_index)
     field_source = network_nodes.field_source

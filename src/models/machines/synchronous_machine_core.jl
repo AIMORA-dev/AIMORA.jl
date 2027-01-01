@@ -522,6 +522,11 @@ function induction_machine_initial_state(
     )
 end
 
+"""
+Initialize a linear single-phase machine with a passive rotor. Type 7 requires
+symmetric rotor axes. Independently driven windings can add other frequencies
+to the network and need a multi-frequency or manually specified initial state.
+"""
 function single_phase_induction_steady_state_initialization(;
     power_thevenin_voltage_phasor::Complex,
     power_thevenin_impedance::Complex,
@@ -586,10 +591,18 @@ function single_phase_induction_steady_state_initialization(;
     # Use peak phasors like the external network. The only power winding is
     # terminal 3. Its current is an injection into the external Thevenin port.
     jw = im * angular_frequency
+    # Bound the voltage induced by a nominally shorted field (some decks
+    # use tiny nonzero sources for connectivity). One part per million is
+    # the maximum relative contribution accepted for single-frequency starts.
+    speed = pole_pair_count * Float64(mechanical_speed_rad_s)
+    budget = 1e-6 * abs(power_voltage)
     if excitation_count == 1
         # The type-6 field and power winding lie on orthogonal fixed axes.
         field = -excitation_voltages[1] / (excitation_impedances[1] +
             resistances[4] + abs(slip_value) * jw * (inductances[4] + d_main))
+        abs(speed * d_main * field) <= budget || throw(ArgumentError(
+            "Type 6 automatic start requires negligible field speed voltage. Use manual initialization for an excited field.",
+        ))
         terminal_current_phasor = -power_voltage / (power_impedance +
             resistances[3] + jw * (inductances[3] + q_main))
         phasors = ComplexF64[0, 0, terminal_current_phasor, field]
@@ -600,7 +613,14 @@ function single_phase_induction_steady_state_initialization(;
         # Differentiation in the rotating frame adds electrical speed times J.
         angle = pole_pair_count * Float64(mechanical_angle_rad)
         axis = _induction_machine_power_transform(angle, 7)[2:3, 3]
-        speed = pole_pair_count * Float64(mechanical_speed_rad_s)
+        d_main == q_main && resistances[4] == resistances[5] &&
+            inductances[4] == inductances[5] && excitation_impedances[1] == excitation_impedances[2] ||
+            throw(ArgumentError("Type 7 automatic start requires symmetric rotor axes."))
+        excitation_bound = (angular_frequency + abs(speed)) * d_main *
+            norm(excitation_voltages) / resistances[4]
+        excitation_bound <= budget || throw(ArgumentError(
+            "Type 7 automatic start requires negligible rotor excitation. Use manual initialization for driven rotor windings.",
+        ))
         derivative = ComplexF64[jw -speed; speed jw]
         mutual = Diagonal([d_main, q_main])
         coupled = mutual * axis
