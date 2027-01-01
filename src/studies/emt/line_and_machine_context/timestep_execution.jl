@@ -545,6 +545,21 @@ function step_with_over16_boundary!(
             step_config...,
         )
     end
+    # Without a seeded steady state there is no pre-solve update, so the accepted
+    # update above chooses the segment and writes its companion current. The next
+    # assembly must use the slope of that same segment.
+    if nonlinear_current_compensation_enabled &&
+       nonlinear_pre_solve_update === nothing &&
+       !dense_primary_nonlinear_compensation &&
+       _has_pseudo_nonlinear_inductor_current(nonlinear_current_config) &&
+       _has_live_saturated_transformer_nonlinear_slope_branch(context)
+        nonlinear_slope_sync_result =
+            _sync_saturated_transformer_nonlinear_slope_branches!(
+                context,
+                nonlinear_current_config,
+                over16_state,
+            )
+    end
     if dense_primary_nonlinear_compensation
         switched_topology_applied =
             sparse_switch_state_flow_result !== nothing ||
