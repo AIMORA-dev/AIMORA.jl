@@ -2012,9 +2012,15 @@ function deck_coupled_dq_machine_parameters(
     else
         raw_speed_tolerance
     end
+    coil_inductances = Float64[row.inductance * inductance_scale for row in coils]
+    if card1.machine_type in (6, 7) && section.initialization_mode == :automatic
+        # The generated series branch already carries this part of winding 3.
+        # Neither the internal step nor the initial phasor may count it twice.
+        coil_inductances[3] -= min(coil_inductances[2], coil_inductances[3])
+    end
     return InductionMachineParameters(
         Float64[row.resistance for row in coils],
-        Float64[row.inductance * inductance_scale for row in coils];
+        coil_inductances;
         time_step_s = time_step_s,
         d_axis_unsaturated_inductance = Float64(card2.value2) * inductance_scale,
         q_axis_unsaturated_inductance = Float64(card3.value2) * inductance_scale,
@@ -3400,10 +3406,10 @@ function _deck_single_phase_excitation_steady_state_impedance(
     parsed::DeckParser.DeckParseResult,
     field_node::Int,
 )
-    physical_resistance_ohm =
-        _deck_single_phase_excitation_resistance_ohm(parsed, field_node)
-    excitation_resistance_base_ohm = 1.0e6
-    return complex(physical_resistance_ohm / excitation_resistance_base_ohm, 0.0)
+    # The prescribed source holds the excitation node. Its grounded connectivity
+    # resistance is in parallel with that source and adds no series impedance.
+    _deck_single_phase_excitation_resistance_ohm(parsed, field_node)
+    return 0.0 + 0.0im
 end
 
 function _deck_single_phase_induction_initialization(
@@ -3463,7 +3469,7 @@ function _deck_single_phase_induction_initialization(
                 Int(network_nodes.q_axis_field),
             ) : 0.0 + 0.0im,
         coil_resistances = Float64[row.resistance for row in coil_rows],
-        coil_inductances = Float64[row.inductance for row in coil_rows],
+        coil_inductances = parameters.coil_reactances,
         d_axis_main_inductance = parameters.d_axis_unsaturated_inductance,
         q_axis_main_inductance = parameters.q_axis_unsaturated_inductance,
         slip = slip,

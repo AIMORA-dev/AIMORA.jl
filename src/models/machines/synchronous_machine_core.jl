@@ -583,113 +583,43 @@ function single_phase_induction_steady_state_initialization(;
     ) || throw(ArgumentError("single-phase steady-state phasors must be finite"))
 
     angular_frequency = 2.0 * pi * frequency
-    power_d_reactance = angular_frequency * inductances[2]
-    power_q_reactance = angular_frequency * inductances[3]
-    positive_sequence_reactance =
-        imag(power_impedance) + power_q_reactance +
-        (power_d_reactance - power_q_reactance) / 2.0
-    positive_sequence_resistance = real(power_impedance) + resistances[3]
-    positive_sequence_denominator = 2.0 * (
-        positive_sequence_reactance^2 + positive_sequence_resistance^2
-    )
-    positive_sequence_denominator > 0.0 ||
-        throw(ArgumentError("single-phase positive-sequence impedance is singular"))
-
-    function currents_from_flux(flux_values::AbstractVector{<:Real})
-        d_flux_real, d_flux_imag, q_flux_real, q_flux_imag = Float64.(flux_values)
-        induced_power_real = angular_frequency * (d_flux_real + q_flux_imag)
-        induced_power_imag = angular_frequency * (d_flux_imag - q_flux_real)
-        power_rhs_real = -sqrt(2.0) * real(power_voltage) + induced_power_real
-        power_rhs_imag = -sqrt(2.0) * imag(power_voltage) + induced_power_imag
-        d_power_real = (
-            power_rhs_imag * positive_sequence_resistance -
-            power_rhs_real * positive_sequence_reactance
-        ) / positive_sequence_denominator
-        q_power_real = (
-            power_rhs_real * positive_sequence_resistance +
-            power_rhs_imag * positive_sequence_reactance
-        ) / positive_sequence_denominator
-        d_power_imag = -q_power_real
-        q_power_imag = d_power_real
-
-        excitation_real_currents = Float64[]
-        excitation_imaginary_currents = Float64[]
-        axis_fluxes = [(d_flux_real, d_flux_imag), (q_flux_real, q_flux_imag)]
-        for excitation_index in 1:excitation_count
-            coil_index = 3 + excitation_index
-            excitation_voltage = excitation_voltages[excitation_index]
-            excitation_impedance = excitation_impedances[excitation_index]
-            axis_flux_real, axis_flux_imag = axis_fluxes[excitation_index]
-            excitation_conductance = inv(resistances[coil_index])
-            slip_reactance_ratio = slip_value * angular_frequency *
-                                    inductances[coil_index] * excitation_conductance
-            excitation_factor = inv(1.0 + slip_reactance_ratio^2)
-            excitation_admittance = excitation_conductance * excitation_factor
-            flux_excitation_admittance = slip_value * angular_frequency *
-                                         excitation_conductance * excitation_factor
-            excitation_real = -excitation_admittance * (
-                real(excitation_voltage) +
-                slip_reactance_ratio * imag(excitation_voltage)
-            ) + flux_excitation_admittance * (
-                axis_flux_imag - slip_reactance_ratio * axis_flux_real
-            )
-            excitation_imag = -excitation_admittance * (
-                imag(excitation_voltage) -
-                slip_reactance_ratio * real(excitation_voltage)
-            ) - flux_excitation_admittance * (
-                slip_reactance_ratio * axis_flux_imag + axis_flux_real
-            )
-
-            excitation_network_real =
-                excitation_admittance * real(excitation_impedance) +
-                slip_reactance_ratio * excitation_admittance *
-                imag(excitation_impedance)
-            excitation_network_imag =
-                excitation_admittance * imag(excitation_impedance) -
-                slip_reactance_ratio * excitation_admittance *
-                real(excitation_impedance)
-            excitation_matrix = [
-                1.0 + excitation_network_real -excitation_network_imag
-                excitation_network_imag 1.0 + excitation_network_real
-            ]
-            excitation_real, excitation_imag =
-                excitation_matrix \ [excitation_real, excitation_imag]
-            push!(excitation_real_currents, excitation_real)
-            push!(excitation_imaginary_currents, excitation_imag)
-        end
-
-        real_currents = vcat(
-            0.0,
-            d_power_real,
-            q_power_real,
-            excitation_real_currents,
-        )
-        imaginary_currents = vcat(
-            0.0,
-            d_power_imag,
-            q_power_imag,
-            excitation_imaginary_currents,
-        )
-        axis_currents = [
-            d_power_real + excitation_real_currents[1],
-            d_power_imag + excitation_imaginary_currents[1],
-            q_power_real + get(excitation_real_currents, 2, 0.0),
-            q_power_imag + get(excitation_imaginary_currents, 2, 0.0),
-        ]
-        return axis_currents, real_currents, imaginary_currents
+    # Use peak phasors like the external network. The only power winding is
+    # terminal 3. Its current is an injection into the external Thevenin port.
+    jw = im * angular_frequency
+    if excitation_count == 1
+        # The type-6 field and power winding lie on orthogonal fixed axes.
+        field = -excitation_voltages[1] / (excitation_impedances[1] +
+            resistances[4] + abs(slip_value) * jw * (inductances[4] + d_main))
+        terminal_current_phasor = -power_voltage / (power_impedance +
+            resistances[3] + jw * (inductances[3] + q_main))
+        phasors = ComplexF64[0, 0, terminal_current_phasor, field]
+        d_flux = d_main * field
+        q_flux = q_main * terminal_current_phasor
+    else
+        # Resolve the rotor currents in axes fixed at the initial position.
+        # Differentiation in the rotating frame adds electrical speed times J.
+        angle = pole_pair_count * Float64(mechanical_angle_rad)
+        axis = _induction_machine_power_transform(angle, 7)[2:3, 3]
+        speed = pole_pair_count * Float64(mechanical_speed_rad_s)
+        derivative = ComplexF64[jw -speed; speed jw]
+        mutual = Diagonal([d_main, q_main])
+        coupled = mutual * axis
+        system = zeros(ComplexF64, 3, 3)
+        system[1, 1] = power_impedance + resistances[3] +
+            jw * (inductances[3] + dot(axis, coupled))
+        system[1, 2:3] .= jw .* coupled
+        system[2:3, 1] .= derivative * coupled
+        system[2:3, 2:3] .= Diagonal(resistances[4:5] .+ excitation_impedances) +
+            derivative * (Diagonal(inductances[4:5]) + mutual)
+        solution = system \ -vcat(power_voltage, excitation_voltages)
+        terminal_current_phasor = solution[1]
+        power = axis .* terminal_current_phasor
+        rotor = solution[2:3]
+        phasors = vcat(0.0im, power, rotor)
+        d_flux, q_flux = mutual * (power + rotor)
     end
-
-    base_axis_currents = first(currents_from_flux(zeros(4)))
-    flux_sensitivity = hcat([
-        first(currents_from_flux([index == probe ? 1.0 : 0.0 for index in 1:4])) .-
-        base_axis_currents for probe in 1:4
-    ]...)
-    main_inductances = Diagonal([d_main, d_main, q_main, q_main])
-    flux_phasor_values = (
-        Matrix{Float64}(I, 4, 4) - main_inductances * flux_sensitivity
-    ) \ (main_inductances * base_axis_currents)
-    _, real_currents, imaginary_currents = currents_from_flux(flux_phasor_values)
-
+    real_currents = real.(phasors)
+    imaginary_currents = imag.(phasors)
     state = InductionMachineState(
         real_currents,
         vcat(real_currents[1:3], -real_currents[4:end]);
@@ -697,12 +627,8 @@ function single_phase_induction_steady_state_initialization(;
         previous_mechanical_speed_rad_s = mechanical_speed_rad_s,
         mechanical_angle_rad = mechanical_angle_rad,
     )
-    state.d_axis_flux = flux_phasor_values[1]
-    state.q_axis_flux = flux_phasor_values[3]
-    terminal_current_phasor = complex(
-        -imaginary_currents[2] + real_currents[3],
-        real_currents[2] + imaginary_currents[3],
-    )
+    state.d_axis_flux = real(d_flux)
+    state.q_axis_flux = real(q_flux)
     terminal_voltage_phasor =
         power_voltage + power_impedance * terminal_current_phasor
     return (
@@ -710,13 +636,17 @@ function single_phase_induction_steady_state_initialization(;
         state = state,
         power_terminal_voltage_phasor = terminal_voltage_phasor,
         power_terminal_current_phasor = terminal_current_phasor,
+        # The open phase has zero current, but generally has a nonzero EMF.
+        # Its initial voltage supplies the trapezoidal history of the rotating axes.
+        open_phase_voltage_phasor = excitation_count == 2 ?
+            -jw * (cos(angle) * d_flux + sin(angle) * q_flux) : 0.0im,
         excitation_current_phasor = complex(real_currents[4], imaginary_currents[4]),
         d_axis_excitation_current_phasor =
             complex(real_currents[4], imaginary_currents[4]),
         q_axis_excitation_current_phasor = excitation_count == 2 ?
             complex(real_currents[5], imaginary_currents[5]) : 0.0 + 0.0im,
-        d_axis_flux_phasor = complex(flux_phasor_values[1], flux_phasor_values[2]),
-        q_axis_flux_phasor = complex(flux_phasor_values[3], flux_phasor_values[4]),
+        d_axis_flux_phasor = d_flux,
+        q_axis_flux_phasor = q_flux,
         real_current_values = real_currents,
         imaginary_current_values = imaginary_currents,
         initialized = true,
@@ -770,6 +700,13 @@ function InductionMachineParameters(
         throw(ArgumentError("type-$machine_type coupled d/q machine parameters require $coil_count coils"))
     resistances = _machine_real_vector("coil_resistances", coil_resistances, coil_count)
     reactances = _machine_real_vector("coil_inductances", coil_inductances, coil_count)
+    if machine_type == 7
+        # Both rotor-frame axes carry the projection of the same power winding.
+        resistances = copy(resistances)
+        reactances = copy(reactances)
+        resistances[2] = resistances[3]
+        reactances[2] = reactances[3]
+    end
     if power_leakage_owned_by_network &&
        machine_type ∉ (6, 7, 8, 9, 10, 11, 12)
         leakage_shift = min(reactances[2], reactances[3])
