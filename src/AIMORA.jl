@@ -1,6 +1,7 @@
 module AIMORA
 
 include("solver_api/backend.jl")
+include("solver_api/activation.jl")
 include("core/simulation_runs.jl")
 include("performance_execution.jl")
 include("studies/emt/portable_snapshot_io.jl")

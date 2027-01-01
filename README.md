@@ -30,6 +30,20 @@ println(join(sort(ids), ", "))
 
 The catalog lists `cable_constants` for buried cables and `line_constants` for overhead lines. The query reads study definitions. To inspect an engineering result, [read the cable impedance scan](https://aimora-dev.github.io/AIMORAResources/generated/cable-scan/) or [explore capacitor bank switching](https://aimora-dev.github.io/switching/) in a browser.
 
+## Activate and run a licensed study
+
+`using AIMORA` loads the public package without signing in. The separate Windows installation supplies the production runtime. After installing it, restart Julia and run the following from the folder containing your study.
+
+```julia
+using AIMORA
+AIMORA.activate_license!()       # Once per device or renewed agreement
+AIMORA.run_licensed("study.jl")
+```
+
+Sign in to Center, check the matching code and accept the approved agreement. If you already have a signed license file, use `AIMORA.activate_license!(file="aimora.lic")` instead. For subsequent studies, call only `run_licensed`. The study script should contain the calculation itself, with no passwords or activation calls.
+
+The public Julia session stays open. The study runs in a separate process that checks the license before reading the script. `solver_status()` describes the current process. It can still report `open_core` in the public session after successful device activation.
+
 ## Plan a calculation
 
 | Task | Where to start |
