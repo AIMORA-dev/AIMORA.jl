@@ -38,3 +38,20 @@ end
         end
     end
 end
+
+@testset "Installed desktop runtime layout" begin
+    mktempdir(; prefix="aimora desktop ") do home
+        withenv("AIMORA_RUNTIME_HOME" => home) do
+            @test_throws ErrorException AIMORA._customer_installation()
+            bin = mkpath(joinpath(home, "runtime", "bin"))
+            project = mkpath(joinpath(home, "environment"))
+            exe = joinpath(bin, Sys.iswindows() ? "julia.exe" : "julia")
+            image = joinpath(bin, Sys.iswindows() ? "aimora.dll" : Sys.isapple() ? "aimora.dylib" : "aimora.so")
+            assistant = joinpath(home, Sys.iswindows() ? "Activate.ps1" : "AIMORA")
+            foreach(touch, (exe, image, assistant, joinpath(project, "Project.toml")))
+            @test AIMORA._customer_installation() == (; exe, image, project, assistant)
+            rm(image)
+            @test_throws ErrorException AIMORA._customer_installation()
+        end
+    end
+end
