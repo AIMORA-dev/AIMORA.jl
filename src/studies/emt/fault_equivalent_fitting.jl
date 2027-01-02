@@ -4,8 +4,6 @@ export FaultSequenceBranch,
        fit_fault_generator_equivalent,
        fitted_generator_equivalent_history_injection
 
-include("fault_fitting.jl")
-
 function fitted_generator_equivalent_history_injection(
     from_nodes::AbstractVector{<:Integer},
     to_nodes::AbstractVector{<:Integer},

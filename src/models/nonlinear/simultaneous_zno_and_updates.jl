@@ -393,8 +393,6 @@ function _over16_simultaneous_zno_column_status(zthevenin::AbstractMatrix{Float6
     return singular, dependent
 end
 
-include("zno_current.jl")
-
 function _over16_simultaneous_nonlinear_current_and_derivative(
     element_type::Int,
     voltage::Float64,

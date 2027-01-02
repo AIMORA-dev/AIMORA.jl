@@ -9,6 +9,7 @@ using ..Sources: AnalyticSourceSignal
 import ..CoupledLineRuntime: _coupled_line_runtime_clock, _coupled_line_substep_clock_valid
 import ..Lines
 
+include(joinpath(@__DIR__, "emt", "signal_interpolation.jl"))
 include(joinpath(@__DIR__, "emt", "source_signal_program.jl"))
 include(joinpath(@__DIR__, "emt", "types_and_horizons.jl"))
 include(joinpath(@__DIR__, "emt", "nonlinear_network_execution.jl"))
@@ -19,6 +20,7 @@ include(joinpath(@__DIR__, "emt", "deck_context_initialization", "harmonic_netwo
 include(joinpath(@__DIR__, "emt", "deck_context_initialization", "steady_state_samples.jl"))
 include(joinpath(@__DIR__, "emt", "deck_context_initialization", "line_histories.jl"))
 include(joinpath(@__DIR__, "emt", "fixed_source_load_flow.jl"))
+include(joinpath(@__DIR__, "emt", "fault_fitting.jl"))
 include(joinpath(@__DIR__, "emt", "fault_equivalent_fitting.jl"))
 include(joinpath(@__DIR__, "emt", "line_and_machine_context", "source_and_nonlinear_context.jl"))
 include(joinpath(@__DIR__, "emt", "line_and_machine_context", "timestep_execution.jl"))

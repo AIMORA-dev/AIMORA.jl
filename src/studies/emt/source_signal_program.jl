@@ -1,5 +1,3 @@
-include("signal_interpolation.jl")
-
 struct SourceSignalStageSample
     step_index::Int
     time_s::Float64
