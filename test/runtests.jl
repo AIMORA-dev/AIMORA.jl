@@ -4,6 +4,7 @@ using LinearAlgebra
 using Printf
 
 include("license_access.jl")
+include("public_calculations.jl")
 include("simulation_runs.jl")
 include("nonlinear_network.jl")
 include("native_extensions.jl")
