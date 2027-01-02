@@ -11,6 +11,7 @@ using LinearAlgebra
 include("../models/generator_modal_branch.jl")
 include("../models/source_values.jl")
 include("../models/analytic_source_value.jl")
+include("../models/nonlinear/zno_current.jl")
 include("../models/nonlinear/preprocessing.jl")
 include("emt/signal_interpolation.jl")
 include("emt/fault_fitting.jl")
